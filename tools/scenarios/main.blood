@@ -54,8 +54,8 @@ priv fn expect(root: str, args: Vec<str>, success: bool, needle: str) -> bool ne
 /// Exercise real seeded failures and pure successes outside the tracked test suite.
 priv fn repeat_fixture(root: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Stdio }
     fails { std.sys.IoError } {
-    let file = "tools/check/sample_tests.blood"
-    let source = "namespace check\n"
+    let file = "tools/rules/sample_tests.blood"
+    let source = "namespace rules\n"
     source.push("test \"alternates\" (seed: u64) { assert seed % 2 == 0 }\n")
     source.push("test \"steady\" { assert \"fixture\".starts_with(\"fix\") }\n")
     std.sys.write_text("$root/$file", source)?
@@ -70,9 +70,9 @@ priv fn repeat_fixture(root: str) -> bool needs { std.sys.Fs, std.sys.Process, s
     std.sys.Fs.remove("$root/$file")?
     let log = result.stdout
     if result.status == (.Code { code: 1 })
-        && log.contains("flaky: check.alternates: 10 passed, 10 failed, 0 timed out")
-        && log.contains("reliable: check.steady: 20 passed, 0 failed, 0 timed out")
-        && log.contains("'check.alternates' --seed 19") { return true }
+        && log.contains("flaky: rules.alternates: 10 passed, 10 failed, 0 timed out")
+        && log.contains("reliable: rules.steady: 20 passed, 0 failed, 0 timed out")
+        && log.contains("'rules.alternates' --seed 19") { return true }
     std.sys.Stdio.eprintln("unexpected repeat results: $log${result.stderr}")
     false
 }

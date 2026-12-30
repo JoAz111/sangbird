@@ -1,5 +1,5 @@
 /// Repeat compiler-discovered tests without reusing a successful verdict.
-namespace check
+namespace rules
 
 priv const ROUNDS: u64 = 10
 priv const RUN_NS: u64 = 120_000_000_000

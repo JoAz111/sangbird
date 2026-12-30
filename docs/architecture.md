@@ -1,6 +1,6 @@
 # Browser architecture
 
-Plan · 30 December 2026 · [Blood 0.0.25](../workspace.blood)
+Plan · 30 December 2026 · [Blood 0.0.28](../workspace.blood)
 
 > **Superseded in part.** Sangbird now uses Ladybird's engine for real websites. See
 > [Building on Ladybird](ladybird.md). This document still describes our own experimental engine
@@ -127,7 +127,7 @@ so the upstream `html` entity library keeps its name. Paths are distinct from pa
 
 Each row gives proposed direct dependencies. Blood uses qualified names, so a package must
 name even a transitive dependency when it uses its types directly. Only the five tool rows in
-[`policy.blood`](../tools/check/policy.blood) are currently approved.
+[`policy.blood`](../tools/rules/policy.blood) are currently approved.
 The checker validates this proposed graph separately. A row here grants no build permissions.
 
 <!-- proposed packages -->
@@ -331,7 +331,7 @@ even within the pure code. Keep the small-project workflow: one local entry poin
 answers, the same gate in CI and a quick hook. The [guardrail report](guardrails.md) records
 the implemented checks and their limits. The following are ongoing acceptance criteria.
 
-Use one policy table in `tools/check` keyed by the complete workspace member path. Each row
+Use one policy table in `tools/rules` keyed by the complete workspace member path. Each row
 names the package, permitted direct dependencies, host capabilities and any native access.
 Use the table to print a dependency diagram as well as to check the graph.
 

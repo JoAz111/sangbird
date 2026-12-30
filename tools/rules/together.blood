@@ -1,5 +1,5 @@
 /// Tie each source to one namespace and measure assertion density per logic package.
-namespace check
+namespace rules
 
 /// Keep literal values only in manifests. A string in a function cannot count as an assertion.
 pub struct Source {

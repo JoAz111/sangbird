@@ -1,5 +1,5 @@
 /// Blanks out strings and comments, so that rules about code only see code.
-namespace check
+namespace rules
 
 @derive(Copy, Eq)
 priv enum Inside { Code, Comment, Text }

@@ -1,5 +1,5 @@
 /// The rules a machine can hold us to and Blood itself does not. Pure: text in, findings out.
-namespace check
+namespace rules
 
 pub const LINE_CHARACTERS_MAX: u64 = 100
 pub const FUNCTION_LINES_MAX: u64 = 70
@@ -150,7 +150,7 @@ pub fn inspect_path(path: str) -> Vec<Finding> {
     let lower_path = std.text.ascii_lower_str(path)
     let roots: Vec<str> = ["app", "browser", "engine", "protocol", "services", "platform", "tools"]
     if roots.contains(std.text.ascii_lower_str(parts[0])) && !path.ends_with(".blood")
-        && !path.ends_with(".md") && path != "tools/check/exceptions.txt"
+        && !path.ends_with(".md") && path != "tools/rules/exceptions.txt"
         && path != "platform/transport_macos/blocks.m" {
         report(mut found, .ForeignSource, path, 0)
     }

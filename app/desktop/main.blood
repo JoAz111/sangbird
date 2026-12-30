@@ -189,16 +189,16 @@ priv fn window(s: State, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
     let side = s.view.side
     let width = if side.visible { shell.sidebar_edge(side.width, side.swiping) } else { 0.0 }
     let theme: ui.tokens.Theme = if s.snap.space.theme.dark { .Dark } else { .Light }
-    let size = ui.app.Size.new(INITIAL.width.to_f32(), INITIAL.height.to_f32())
+    let size = ui.Size.new(INITIAL.width.to_f32(), INITIAL.height.to_f32())
     let origin: Option<ui.app.Point> = .None
     if s.frame is .Some(f) {
-        size = ui.app.Size.new(f.width, f.height)
+        size = ui.Size.new(f.width, f.height)
         origin = .Some(ui.app.Point.new(f.x, f.y))
     }
     sh.window_with(ui.app.MAIN, "Blood", ui.app.WindowSpec {
         kind: .Standard {
             initial_size: size, initial_origin: origin,
-            min: .Some(ui.app.Size.new(640.0, 420.0)),
+            min: .Some(ui.Size.new(640.0, 420.0)),
             toolbar: .Unified { sidebar_w: width.to_f32() }
         },
         theme, capacity: 12288, motion: if s.animate { .Full } else { .Instant }

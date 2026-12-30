@@ -1,6 +1,6 @@
 /// Blood 0.0.25 drops edges with identical endpoints from `show --callers`. Check those
 /// locally on masked source, including calls made from an interpolated expression.
-namespace check
+namespace rules
 
 priv fn name_byte(b: u8) -> bool {
     b == '_' || (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')

@@ -1,5 +1,5 @@
 /// Every fixture has exactly one reader and a separate answer. Neither can silently disappear.
-namespace check
+namespace rules
 
 pub const CHECKS: str = "goldens/check"
 pub const PAGES: str = "goldens/page"

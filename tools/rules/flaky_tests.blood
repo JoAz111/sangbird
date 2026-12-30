@@ -1,5 +1,5 @@
 /// Protect conservative selection and distinct failure modes with plain inputs.
-namespace check
+namespace rules
 
 test "a helper edit selects all inline tests and no sibling files" {
     let path = "app/example/window.blood"

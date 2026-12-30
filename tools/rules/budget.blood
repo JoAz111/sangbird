@@ -1,5 +1,5 @@
 /// Measure shipping code, including generated source, without imposing an unapproved ceiling.
-namespace check
+namespace rules
 
 /// Lines of code in the browser. `code` has its comments and strings blanked out already, so
 /// a line with nothing left on it is empty, a comment, or the inside of a long string.

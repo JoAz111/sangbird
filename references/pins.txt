@@ -2,7 +2,7 @@
 # A row with only an entry file checks out the whole revision.
 
 # Toolchain sources, library catalog and development conventions.
-blood anomalyco/blood 427981f4d5a53da52eaa1f70b75170bd23c2de46 pkg/README.md LICENSE README.md docs/ std/ pkg/ compiler/drive/read/
+blood anomalyco/blood c3b7430d145ebedb7248e0b92a86780d14c8c211 pkg/README.md LICENSE README.md docs/ std/ pkg/ compiler/drive/read/
 tigerstyle tigerbeetle/tigerbeetle aea893f0298328321d57015d84717082358c2d2d docs/TIGER_STYLE.md LICENSE README.md
 
 # Desktop shell, browser engines and the exact V8 gitlink in Chromium.

@@ -26,7 +26,7 @@ and source inspections.
      `references/src/cra/Packages/CraCore/`, `Sources/Cra/UI/` and `Tests/Scenarios/`.
 2. **No vertical-slice shortcuts or reward hacking.**
    - Implement general spec algorithms, never fixture-specific hacks or hardcoded test rows.
-   - Never weaken `tools/check/`, add unreviewed waivers to `tools/check/exceptions.txt`,
+   - Never weaken `tools/rules/`, add unreviewed waivers to `tools/rules/exceptions.txt`,
      modify `goldens/` to fit broken code, or write tautological assertions (`assert true`).
    - Every subagent works in an isolated sandbox and must pass line-by-line manager audit,
      independent spec/test verification, `blood --frozen lint` (0 findings), `blood --frozen test`

@@ -1,5 +1,5 @@
 /// A successful compiler process can still return the wrong scope or an incomplete answer.
-namespace check
+namespace rules
 
 priv fn empty_uses(name: str) -> Uses {
     Uses {
@@ -48,13 +48,14 @@ test "a trait implementation is distinct from its bounds" {
 test "the compiler and Git must agree on all workspace inputs" {
     let members: Vec<Member> = [
         Member { name: "a", path: "engine/a" },
-        Member { name: "verify", path: ".blood/pkgs/leaf" },
+        Member { name: "verify", path: "/cache/v1/pkgs/leaf" },
     ]
     let local = Symbol {
         name: "a.one", kind: "fn", file: "engine/a/lib.blood", sig: "pub fn one()",
     }
     let external = Symbol {
-        name: "verify.spec", kind: "fn", file: ".blood/pkgs/leaf/model.blood", sig: "pub fn spec()",
+        name: "verify.spec", kind: "fn", file: "/cache/v1/pkgs/leaf/model.blood",
+        sig: "pub fn spec()",
     }
     let files = Set.new<str>()
     assert files.insert(local.file.clone())

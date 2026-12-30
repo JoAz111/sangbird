@@ -7,10 +7,10 @@ Package {
     deps: [
         Dep { name: "address", caps: [] }
         Dep { name: "browser_navigation", caps: [] }
-        Dep { name: "check", caps: [.Clock, .Env, .Fs, .Process, .Stdio] }
         Dep { name: "identity", caps: [] }
         Dep { name: "navigation", caps: [] }
         Dep { name: "policy", caps: [] }
+        Dep { name: "rules", caps: [.Clock, .Env, .Fs, .Process, .Stdio] }
         Dep { name: "verify", source: .Blood, caps: [] }
     ]
 }

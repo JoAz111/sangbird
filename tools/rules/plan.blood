@@ -1,5 +1,5 @@
 /// Validate the proposed graph in the architecture document without activating any package.
-namespace check
+namespace rules
 
 priv const PLAN: str = "docs/architecture.md"
 priv const MARKER: str = "<!-- proposed packages -->\n```text\n"

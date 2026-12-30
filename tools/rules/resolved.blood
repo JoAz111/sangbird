@@ -1,5 +1,5 @@
 /// Validate the compiler's complete direct reference reports against the files Git sees.
-namespace check
+namespace rules
 
 priv const BATCH_MAX: u64 = 128
 
@@ -67,10 +67,10 @@ priv struct Outline {
     targets: Vec<str> = []
 }
 
-priv fn is_local(m: Member) -> bool { !m.path.starts_with(".blood/pkgs/") }
+priv fn is_local(m: Member) -> bool { !m.path.starts_with("/") }
 
 /// Include private declarations, tests as callers and compiler-generated implementations.
-/// External Blood packages live under `.blood/pkgs/` with content-addressed paths.
+/// External Blood packages have absolute, content-addressed paths in the shared cache.
 priv fn outline(symbols: Vec<Symbol>, members: Vec<Member>, inputs: Set<str>) -> Outline fails {
     std.sys.IoError
 } {
@@ -246,7 +246,7 @@ priv fn inspect_symbols(
 }
 
 /// Recheck the workspace before reading the outline. A read-only store is not always
-/// available after `blood run` on 0.0.25, so each query uses the current source tree.
+/// available after `blood run`, so each query uses the current source tree.
 priv fn resolved(members: Vec<Member>, inputs: Set<str>) -> Vec<Finding> needs {
     std.sys.Env, std.sys.Process
 } fails { std.sys.IoError, std.sys.Nonzero, std.json.Bad } {
@@ -255,24 +255,25 @@ priv fn resolved(members: Vec<Member>, inputs: Set<str>) -> Vec<Finding> needs {
     }
     let _ = query(["check"])?
     let found: Vec<Finding> = []
-    let args: Vec<str> = ["map", "--all", "--json", "--in", ".blood/pkgs"]
+    let args: Vec<str> = ["map", "--all", "--json"]
     for m in members {
         let info = query(["pkg", "info", m.name.clone(), "--json"])?
         found.append_move(inspect_metadata(m, info)?)
         args.append_move(["--in", m.path.clone()])
     }
-    let externals = active_externals(members)
-    for ext in externals {
+    let owners = members.clone()
+    for ext in active_externals(members) {
         let leaf = query(["pkg", "info", ext.name.clone(), "--json"])?
-        if !approved_external(ext, std.json.decode<Metadata>(leaf)?) {
+        let info = std.json.decode<Metadata>(leaf)?
+        let path = info.cache_path ?? ""
+        if !approved_external(ext, info) || !path.starts_with("/")
+            || !path.ends_with("/v1/pkgs/${ext.hash}") {
             report(mut found, .Authority, "package.lock", 0)
         }
+        args.append_move(["--in", path.clone()])
+        owners.push(Member { path: path.clone(), name: ext.name.clone() })
     }
     if !found.is_empty() { return found }
-    let owners = members.clone()
-    for ext in externals {
-        owners.push(Member { path: ".blood/pkgs/${ext.hash}", name: ext.name.clone() })
-    }
     let symbols = std.json.decode<Vec<Symbol>>(query(args)?)?
     inspect_symbols(symbols, owners, inputs)?
 }

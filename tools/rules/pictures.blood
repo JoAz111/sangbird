@@ -1,5 +1,5 @@
 /// The few pictures of the README are the only files that are not text.
-namespace check
+namespace rules
 
 /// Pictures belong to the project's face. Test images are generated or stay outside Git.
 pub fn may_be_picture(path: str) -> bool {

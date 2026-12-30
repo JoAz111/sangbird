@@ -32,7 +32,7 @@ priv fn project(mut s: State) {
 /// Re-read on activation without introducing a polling timer in a settled window.
 priv fn refresh_preferences(mut s: State) needs { std.sys.Process, ui.WindowHost } {
     s.refresh = false
-    s.opaque = !ui.host_capabilities().has(ui.CAP_GLASS)
+    s.opaque = !ui.host_capabilities().has(ui.CAP_QUAD_FROST)
         || preference("com.apple.universalaccess", "reduceTransparency") == "1"
     s.animate = preference("com.apple.universalaccess", "reduceMotion") != "1"
     if !s.animate { s.slide = .None }

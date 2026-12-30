@@ -1,5 +1,5 @@
-/// Reviewed Blood 0.0.25 first-party packages and their exact hashes and allowed consumers.
-namespace check
+/// Reviewed Blood 0.0.28 first-party packages and their exact hashes and allowed consumers.
+namespace rules
 
 priv struct External {
     name: str
@@ -16,27 +16,27 @@ priv fn approved_externals() -> Vec<External> {
     [
         External {
             name: "abi", path: "pkg/abi",
-            hash: "504053c41a4cdbc3600268c9678470df893da9ffd66adb06ddb5c4b5badd6106",
+            hash: "225aaaf7474bcd8243d80a69d574614750f04d1ecf27556d259b7eae036213ea",
         },
         External {
             name: "color", path: "pkg/color",
-            hash: "4e9d1afb0cf5799e6a700e3724412e211031b3ce37aa2a5ae4a3024f2fbf1aea",
+            hash: "d1ed38cae69bceefd571c1647327a6146c5f1c13ccf3ae5ead16b9911e5b60ff",
         },
         External {
             name: "gpu", path: "pkg/gpu",
-            hash: "f70998f96a2e72c7369e3a3abe2e533e41d3e46b9f6ebeb4503918e69de629e1",
+            hash: "14f987f5e5e323d6b967e596dc8ad8fe59b2482de8b419df4a7c73a579993510",
         },
         External {
             name: "image", path: "pkg/image", direct: true, consumer: "services/images",
-            hash: "bee8780476b76997296784ad15dbf615c57e1adab89f4223d501029fb91e6af0",
+            hash: "8aaa27cadfc5679d94e1f2318e46d7585da73fc8a3e0a0219c65487ca7d1b53b",
         },
         External {
             name: "motion", path: "pkg/motion",
-            hash: "476683addcae8391cecd627aca49806035c7c1797df3788368155657e2fed84f",
+            hash: "6fb0f5da531019b97c23129cc178972262011f2e20a328733b8b3fd3f49b716a",
         },
         External {
             name: "ui", path: "pkg/ui", direct: true, allow_ffi: true, consumer: "app/desktop",
-            hash: "76cd50b4243a624dffbf2b08739b90cfe4658b4565032c868d433acd2d46a374",
+            hash: "7cda25d0f2e611193ac7998adc1b53ac2fc0fe71621ee56f2705c575b18e3605",
             callbacks: ["blood_ui_live_relayout_cb"],
             deps: [
                 "abi", "color", "gpu", "motion", "ui.authority", "ui.doc", "ui.handoff",
@@ -46,16 +46,16 @@ priv fn approved_externals() -> Vec<External> {
         External {
             name: "ui.app", path: "pkg/ui/app", direct: true, allow_ffi: true,
             consumer: "app/desktop",
-            hash: "192820fcac6611d0439e8e563a4ff69e26f6d62774452c70ce0fdad3c306f006",
+            hash: "ec85a5fee10504e11992bad1c6a0310f76ec1b1c49a1f3f93a3bdaf1062fc7c5",
             deps: ["ui", "ui.tokens"],
         },
         External {
             name: "ui.authority", path: "pkg/ui/authority",
-            hash: "2b0f2c4c65a3e813548918157e3f0b3cba0f321af500e9c5000ffcd8ef093507",
+            hash: "03a9a861fa9041a69aee4f439762f7b5bbb8444fdbf477a6d15b9d01f0764974",
         },
         External {
             name: "ui.doc", path: "pkg/ui/doc",
-            hash: "5a256273de621ef107e04fe75eec9117c6cfd1810fd47785e746a64a4e2b39cc",
+            hash: "8a7de6e42ff28a701c5145590b059b4c9d581cc603f8b1aa90e731148d2a9095",
         },
         External {
             name: "ui.handoff", path: "pkg/ui/handoff",
@@ -63,12 +63,12 @@ priv fn approved_externals() -> Vec<External> {
         },
         External {
             name: "ui.render_plan", path: "pkg/ui/render_plan",
-            hash: "0cfcb6d2f1c6e4b2ae5d6670d687c077071ce1ff00c7b20812d2d4a5213d7b08",
+            hash: "5e5fc37e6b5f9264c57dd13f5239fdd6ccf05be56ab323d97057b21afbd81771",
             deps: ["gpu"],
         },
         External {
             name: "ui.tokens", path: "pkg/ui/tokens", direct: true, consumer: "app/desktop",
-            hash: "11e3b5231103b3a22b7a79e06893b488c899e4028f193fd193d4a3942bc6c4a6",
+            hash: "31ef755682bc2da878b71a018b72d8f5aeb74424e2382530dba1ae7bb5067b59",
         },
         External {
             name: "verify", path: "pkg/verify", direct: true, consumer: "tools/models",

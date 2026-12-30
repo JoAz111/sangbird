@@ -1,5 +1,5 @@
 /// Only the installed-app probe consumes the Mach transport.
-namespace check
+namespace rules
 
 /// Exact symbol list: own task ports, IPC, bounded pixel access and object release.
 priv fn hub_members() -> Vec<Member> {

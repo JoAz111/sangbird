@@ -1,5 +1,5 @@
 /// The plan and the workspace share the same cycle detector and execution boundaries.
-namespace check
+namespace rules
 
 test "the plan permits subsets and rejects undeclared or reversed edges" {
     let text = "${MARKER}engine/text → standard library only\nengine/js → engine/text\n```"

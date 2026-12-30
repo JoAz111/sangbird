@@ -1,0 +1,6 @@
+/// The repository's own rules, which are in `rules.blood`. Goldens and models use them too.
+Package {
+    name: "rules"
+    version: "0.0.1"
+    caps: [.Clock, .Env, .Fs, .Process, .Stdio]
+}

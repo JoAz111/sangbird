@@ -1,5 +1,5 @@
 /// The reviewed package graph. Only add a row with the first working code for its subject.
-namespace check
+namespace rules
 
 /// Dependency names and capabilities are exact. The default is a library without host access.
 priv struct Member {
@@ -15,23 +15,25 @@ priv struct Member {
 }
 
 priv const TOOL_CAPS: str = "Env Fs Process Stdio"
-priv const TOOLCHAIN: str = "0.0.25"
+priv const TOOLCHAIN: str = "0.0.28"
 
 /// Development programs. Only the model runner uses Blood's verify.
 priv fn tool_members() -> Vec<Member> {
     [
         Member {
-            path: "tools/check", name: "check", caps: "Clock Env Fs Process Stdio", program: true
+            path: "tools/check", name: "check", deps: ["rules"],
+            caps: "Clock Env Fs Process Stdio", program: true
         },
+        Member { path: "tools/rules", name: "rules", caps: "Clock Env Fs Process Stdio" },
         Member {
             path: "tools/goldens", name: "goldens",
-            deps: ["check", "compositor", "display", "page"],
+            deps: ["compositor", "display", "page", "rules"],
             caps: "Clock Env Fs Process Stdio", program: true
         },
         Member {
             path: "tools/models", name: "models",
             deps: [
-                "address", "browser_navigation", "check", "identity", "navigation", "policy",
+                "address", "browser_navigation", "identity", "navigation", "policy", "rules",
                 "verify",
             ],
             caps: "Clock Env Fs Process Stdio", program: true

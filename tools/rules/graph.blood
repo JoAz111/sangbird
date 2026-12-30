@@ -1,5 +1,5 @@
 /// Iterative strongly connected components for package edges and resolved function calls.
-namespace check
+namespace rules
 
 /// A suspended depth-first search keeps its position without using the machine stack.
 @derive(Copy)

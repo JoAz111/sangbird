@@ -1,5 +1,5 @@
 /// Compare Blood's resolved package metadata and the explicit grants the compiler omits.
-namespace check
+namespace rules
 
 /// `pkg info` also describes downloaded sources. Only workspace members can own local files.
 @derive(std.Json)
@@ -26,13 +26,14 @@ priv struct Metadata {
     allow_ffi: bool
     allow_callbacks: Option<Vec<str>> = .None
     cached: bool
+    cache_path: Option<str> = .None
     entry: Option<str>
 }
 
 /// One locked external leaf. Its only authorized consumer is the model checker.
 priv const BLOOD_URL: str = "https://github.com/anomalyco/blood.git"
-priv const RELEASE: str = "427981f4d5a53da52eaa1f70b75170bd23c2de46"
-priv const VERIFY_HASH: str = "aba798d9b2015ce8b0b00bd7c4b261c4eb4dce4e5ebe5681493b44d6226e4b0a"
+priv const RELEASE: str = "c3b7430d145ebedb7248e0b92a86780d14c8c211"
+priv const VERIFY_HASH: str = "11a28cbf2cb3c2915410378eaa02fb52e521b58189988a679ef5468294e0ca1f"
 
 priv fn approved_leaf(info: Metadata) -> bool {
     let .Some(ext) = find_external("verify") else { return false }

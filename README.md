@@ -53,7 +53,7 @@ Not there yet: saving downloads, passwords, extensions and an installer.
 You need a Mac with Apple silicon. For websites, install [the pinned Ladybird release](bridge/ladybird.pin)
 at `/Applications/Ladybird.app` or set `SANGBIRD_LADYBIRD` to the absolute path of the app bundle.
 
-1. [Install Blood](https://github.com/anomalyco/blood#get-started), version 0.0.25.
+1. [Install Blood](https://github.com/anomalyco/blood#get-started), version 0.0.28.
 2. Get Sangbird and start it. The first build can take a few minutes:
 
    ```sh

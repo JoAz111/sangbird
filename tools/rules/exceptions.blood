@@ -1,5 +1,5 @@
 /// The written excuses: one per line, `rule path reason`. An excuse that is not needed is an error.
-namespace check
+namespace rules
 
 /// What remains of `found` once `text`, the exceptions file at `path`, has been applied.
 pub fn excuse(move found: Vec<Finding>, path: str, text: str) -> Vec<Finding> {

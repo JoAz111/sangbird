@@ -1,5 +1,5 @@
 /// Tiny workspaces isolate one rule at a time. Every rejection must match its exact location.
-namespace check
+namespace rules
 
 test "Hub platform only grants the reviewed Mach and surface calls" {
     let platform = hub_members()[1]
@@ -56,7 +56,7 @@ test "only the transport driver can select the native backend" {
 /// A single pure package is enough to check ownership, namespaces and manifest authority.
 priv fn sample(manifest: str, body: str) -> Vec<Finding> {
     let tree: Vec<Source> = [
-        source("workspace.blood", "Workspace { members: [\"engine/js\",] toolchain: \"0.0.25\" }"),
+        source("workspace.blood", "Workspace { members: [\"engine/js\",] toolchain: \"0.0.28\" }"),
         source("engine/js/package.blood", manifest),
         source("engine/js/lexer/input.blood", body),
     ]
