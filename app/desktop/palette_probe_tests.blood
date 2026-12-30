@@ -26,6 +26,7 @@ priv fn load_catalog(mut s: State) {
 
 /// Include native input dispatch, text editing, scoring and publication of the updated list.
 /// Presentation follows each sample so the next event sees the new field revision.
+@target(os: "macos")
 test "palette key to rows with 1000 tabs and 10000 history entries at 2x" {
     provide { std.sys.Host, ui.WindowHost, std.Unsafe, sandbox_macos.Host } {
         let ids = navigation.Routes.open()
@@ -64,6 +65,7 @@ test "palette key to rows with 1000 tabs and 10000 history entries at 2x" {
 }
 
 /// Capture synthetic profiles only; no session data or real clipboard is read.
+@target(os: "macos")
 test "palette light and dark results are presented at 2x" {
     provide { std.sys.Host, ui.WindowHost, std.Unsafe, sandbox_macos.Host } {
         for mode in ["light", "dark"] {

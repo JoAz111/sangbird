@@ -24,6 +24,7 @@ priv fn evidence(mut r: ui.app.Runner<ui.app.Main, Msg>, name: str)
     assert ok
 }
 
+@target(os: "macos")
 test "the toolbar transfers controls, resizes the process and edits the shown host" {
     provide { std.sys.Host, ui.WindowHost, std.Unsafe, sandbox_macos.Host } {
         for mode in ["light", "dark"] {

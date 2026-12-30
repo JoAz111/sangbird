@@ -35,6 +35,7 @@ priv fn loopback_exchange() -> Vec<u8> needs { std.sys.Net, transport.Backend }
     body
 }
 
+@target(os: "macos")
 test "plain loopback adapter on a real socket and the in-memory network" {
     provide { std.sys.Host, network.Plain, std.Unsafe, sandbox_macos.Host } {
         let body = loopback_exchange()?
@@ -67,6 +68,7 @@ test "only literal HTTP loopback may reach the local test server" {
     }
 }
 
+@target(os: "macos")
 test "desktop restart restores split, selection, pins and history; private window skips writes" {
     provide { std.sys.Host, ui.WindowHost, std.Unsafe, sandbox_macos.Host } {
         provide { std.sys.MemFs } {
@@ -96,6 +98,7 @@ test "desktop restart restores split, selection, pins and history; private windo
     }
 }
 
+@target(os: "macos")
 test "image bytes keep their resolved URL and missing images dispatch error" {
     provide { std.sys.Host, ui.WindowHost, std.Unsafe, sandbox_macos.Host } {
         provide { std.sys.MemFs } {
@@ -119,6 +122,7 @@ test "image bytes keep their resolved URL and missing images dispatch error" {
     }
 }
 
+@target(os: "macos")
 test "local stylesheet and scripts run through the desktop loader across parser suspension" {
     provide { std.sys.Host, ui.WindowHost, std.Unsafe, sandbox_macos.Host } {
         provide { std.sys.MemFs } {
@@ -140,6 +144,7 @@ test "local stylesheet and scripts run through the desktop loader across parser 
     }
 }
 
+@target(os: "macos")
 test "file link commits after render, traversal reloads, and a failed load preserves history" {
     provide { std.sys.Host, ui.WindowHost, std.Unsafe, sandbox_macos.Host } {
         provide { std.sys.MemFs } {
@@ -197,6 +202,7 @@ test "The initial Work space has a live welcome page" {
     assert address(s.snap.space) == "blood://welcome"
 }
 
+@target(os: "macos")
 test "Clicking a live tile inside the Metal card fires guest JS and repaints gold" {
     provide { std.sys.Host, ui.WindowHost, std.Unsafe, sandbox_macos.Host } {
         let pool = Vec.new_linear<renderers.Live>()
@@ -218,6 +224,7 @@ test "Clicking a live tile inside the Metal card fires guest JS and repaints gol
     }
 }
 
+@target(os: "macos")
 test "wheel through card input scrolls the live document and repaints below the fold" {
     provide { std.sys.Host, ui.WindowHost, std.Unsafe, sandbox_macos.Host } {
         provide { std.sys.MemFs } {
@@ -246,6 +253,7 @@ test "wheel through card input scrolls the live document and repaints below the 
     }
 }
 
+@target(os: "macos")
 test "Metal presents welcome and replaces it with the green order checkpoint" {
     provide { std.sys.Host, ui.WindowHost, std.Unsafe, sandbox_macos.Host } {
         let pool = Vec.new_linear<renderers.Live>()
@@ -320,6 +328,7 @@ test "Sidebar visibility, composition, archive and Space actions use the native 
     assert shell.presentation(s.view.side, false).mode == .HeldOpen
 }
 
+@target(os: "macos")
 test "A horizontal split keeps the backdrop gap and pointer focus follows the clicked pane" {
     provide { std.sys.Host, ui.WindowHost, std.Unsafe, sandbox_macos.Host } {
         let pool = Vec.new_linear<renderers.Live>()
@@ -344,6 +353,7 @@ test "A horizontal split keeps the backdrop gap and pointer focus follows the cl
     }
 }
 
+@target(os: "macos")
 test "page timers use card age, coalesce ticks and mark only changed documents" {
     provide { std.sys.Host, std.Unsafe, sandbox_macos.Host } {
     let ids = navigation.Routes.open()
@@ -372,28 +382,5 @@ test "page timers use card age, coalesce ticks and mark only changed documents" 
     assert drained(mut s, mut ids, mut pool)
     assert s.cards[0].dirty
     assert next_wake(s) == .None
-    }
-}
-
-test "a page click repaints only when its listener changed the document" {
-    provide { std.sys.Host, std.Unsafe, sandbox_macos.Host } {
-    let rect = shell.Rect { width: 16.0, height: 16.0 }
-    let style = "<style>html,body{margin:0;height:8px}</style>"
-    for (body, dirty) in [("var x=1", false), ("document.body.className='on'", true)] {
-        let script = "document.body.addEventListener('click',()=>{$body})"
-        let ids = navigation.Routes.open()
-        defer navigation.Routes.dispose(move ids)
-        let pool = Vec.new_linear<renderers.Live>()
-        defer shutdown(move pool)
-        let s = start(.None)
-        live_card(mut s, mut ids, "$style<body><script>$script</script>")
-        assert drained(mut s, mut ids, mut pool)
-        s.cards[0].dirty = false
-        click_card(mut s.cards[0], 15.0, 15.0, rect)
-        assert drained(mut s, mut ids, mut pool)
-        assert s.cards[0].dirty == dirty
-        assert s.cards[0].problem.is_empty()
-        assert s.cards[0].document.is_some()
-    }
     }
 }

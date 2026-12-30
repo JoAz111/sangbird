@@ -22,6 +22,7 @@ test "frame bounds survive session restore without storing the system theme" {
     }
 }
 
+@target(os: "macos")
 test "window follows appearance and forwards Control Command F to the host" {
     provide { std.sys.Host, ui.WindowHost, std.Unsafe, sandbox_macos.Host } {
         let ids = navigation.Routes.open()

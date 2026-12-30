@@ -10,6 +10,7 @@ priv fn frames(mut r: ui.app.Runner<ui.app.Main, Msg>) -> u64 {
     count
 }
 
+@target(os: "macos")
 test "a settled page needs zero redraws in five seconds" {
     provide { std.sys.Host, ui.WindowHost, std.Unsafe, sandbox_macos.Host } {
         let ids = navigation.Routes.open()

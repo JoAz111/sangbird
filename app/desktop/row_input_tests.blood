@@ -1,6 +1,7 @@
 /// Pointer captures and keyboard cancellation through the presented Metal scene.
 namespace desktop
 
+@target(os: "macos")
 test "drag release reorders but Escape and closing the captured tab discard the drop" {
     provide { std.sys.Host, ui.WindowHost, std.Unsafe, sandbox_macos.Host } {
         let ids = navigation.Routes.open()
@@ -34,6 +35,7 @@ test "drag release reorders but Escape and closing the captured tab discard the 
     }
 }
 
+@target(os: "macos")
 test "resize rolls back on Escape and inline rename survives a page title update" {
     provide { std.sys.Host, ui.WindowHost, std.Unsafe, sandbox_macos.Host } {
         let ids = navigation.Routes.open()

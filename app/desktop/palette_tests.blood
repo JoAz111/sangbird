@@ -1,6 +1,7 @@
 /// Cra d0fc6914 CommandBarOpening and CommandBarRowWindow scenarios (MIT, see NOTICE.md).
 namespace desktop
 
+@target(os: "macos")
 test "public URLs and searches show a card without enqueueing navigation or changing history" {
     provide { std.sys.Host, ui.WindowHost, std.Unsafe, sandbox_macos.Host } {
         let ids = navigation.Routes.open()
@@ -36,6 +37,7 @@ test "public URLs and searches show a card without enqueueing navigation or chan
     }
 }
 
+@target(os: "macos")
 test "Cra command-bar-shortcut-closes and restore last closed tab through keyboard" {
     provide { std.sys.Host, ui.WindowHost, std.Unsafe, sandbox_macos.Host } {
         let ids = navigation.Routes.open()
@@ -73,6 +75,7 @@ priv fn press_key(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: State,
     inject(mut r, mut s, .Key { key, mods }) && turn(mut s, mut r, mut ids)
 }
 
+@target(os: "macos")
 test "Cmd T type Down Return switches to an existing tab and Escape cancels Edit Address" {
     provide { std.sys.Host, ui.WindowHost, std.Unsafe, sandbox_macos.Host } {
         let ids = navigation.Routes.open()
@@ -129,6 +132,7 @@ priv fn semantics(mut r: ui.app.Runner<ui.app.Main, Msg>) -> str {
     speech
 }
 
+@target(os: "macos")
 test "the field owns option movement, line selection, undo and marked Escape" {
     provide { std.sys.Host, ui.WindowHost } {
         let ids = navigation.Routes.open()

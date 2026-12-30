@@ -16,6 +16,7 @@ priv fn material_fixture(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: State, d
 }
 
 /// Sample the field away from ink; optional local photo bytes never enter the repository.
+@target(os: "macos")
 test "dark material takes on the underlying page texture" {
     provide { std.sys.Host, ui.WindowHost, std.Unsafe, sandbox_macos.Host } {
         let ids = navigation.Routes.open()

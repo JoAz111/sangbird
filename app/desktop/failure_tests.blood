@@ -58,6 +58,7 @@ priv fn bad_window(mode: u64) needs {
     assert s.cards[0].title == "Original"
 }
 
+@target(os: "macos")
 test "hostile renderer leaves a working split and reload action" {
     provide {
         std.sys.Host, ui.WindowHost, std.Unsafe, sandbox_macos.Host, sandbox_macos.Controls
@@ -137,6 +138,7 @@ priv fn measure_window(stress: bool) needs {
     std.sys.Stdio.eprintln("Metal stress=$stress n=100 overlap=$overlap $median us p95=$p95 us")
 }
 
+@target(os: "macos")
 test "Metal turns scroll a sibling during infinite script and allocation" {
     provide { std.sys.Host, ui.WindowHost, std.Unsafe, sandbox_macos.Host } {
         provide { std.sys.MemFs } {
@@ -199,6 +201,7 @@ priv fn churn(quit: bool, count: u64) needs {
     std.sys.Stdio.eprintln("quit=$quit checked $count pids gone")
 }
 
+@target(os: "macos")
 test "rapid tab close and quit during launch leave no child" {
     provide {
         std.sys.Host, ui.WindowHost, std.Unsafe, sandbox_macos.Host, sandbox_macos.Controls

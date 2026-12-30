@@ -102,6 +102,7 @@ priv fn fixture(path: str) -> Card needs {
     s.cards.pop() ?? fail navigation.Exhausted {}
 }
 
+@target(os: "macos")
 test "The showcase depends on guest mutation and the positioned page paints its accent" {
     provide { std.sys.Host, ui.WindowHost, std.Unsafe, sandbox_macos.Host } {
         let dashboard = fixture(WELCOME)?.surface ?? fail navigation.Exhausted {}
@@ -109,5 +110,29 @@ test "The showcase depends on guest mutation and the positioned page paints its 
         let layout = fixture(FLEX)?.surface ?? fail navigation.Exhausted {}
         assert layout.pixels.contains(0x49447fff)
         assert layout.pixels.contains(0x42b2a7ff)
+    }
+}
+
+@target(os: "macos")
+test "a page click repaints only when its listener changed the document" {
+    provide { std.sys.Host, std.Unsafe, sandbox_macos.Host } {
+    let rect = shell.Rect { width: 16.0, height: 16.0 }
+    let style = "<style>html,body{margin:0;height:8px}</style>"
+    for (body, dirty) in [("var x=1", false), ("document.body.className='on'", true)] {
+        let script = "document.body.addEventListener('click',()=>{$body})"
+        let ids = navigation.Routes.open()
+        defer navigation.Routes.dispose(move ids)
+        let pool = Vec.new_linear<renderers.Live>()
+        defer shutdown(move pool)
+        let s = start(.None)
+        live_card(mut s, mut ids, "$style<body><script>$script</script>")
+        assert drained(mut s, mut ids, mut pool)
+        s.cards[0].dirty = false
+        click_card(mut s.cards[0], 15.0, 15.0, rect)
+        assert drained(mut s, mut ids, mut pool)
+        assert s.cards[0].dirty == dirty
+        assert s.cards[0].problem.is_empty()
+        assert s.cards[0].document.is_some()
+    }
     }
 }

@@ -152,3 +152,20 @@ test "logic methods count and test or predicate assertions cannot cover a defici
     let checked = body.replace("g.n\n", "assert g.n > 0\n        assert g.n < 20\n        g.n\n")
     assert inspect_together([source("engine/js/graph.blood", checked)]).is_empty()
 }
+
+priv fn asks_for_one_system(path: str, text: str) -> bool {
+    for f in inspect(path, "namespace desktop\n$text", []) {
+        if f.rule == .SystemCode { return true }
+    }
+    false
+}
+
+test "only a test in a test file may ask for a Mac" {
+    let marked = "@target(os: \"macos\")\ntest \"window\" { assert true }\n"
+    let product = "@target(os: \"macos\")\nfn open() {}\n"
+    let asked = "fn f() { std.os.target() }\n"
+    assert !asks_for_one_system("app/desktop/window_tests.blood", marked)
+    assert asks_for_one_system("app/desktop/window.blood", marked)
+    assert asks_for_one_system("app/desktop/window_tests.blood", product)
+    assert asks_for_one_system("app/desktop/window_tests.blood", asked)
+}

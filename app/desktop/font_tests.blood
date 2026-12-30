@@ -58,6 +58,7 @@ priv fn measure_page(b: Broker, html: str) -> bool needs {
     false
 }
 
+@target(os: "macos")
 test "system face projections and resident page cost" {
     provide {
         std.sys.Host, std.sys.Threads.Live, std.Unsafe, sandbox_macos.Host, fonts_macos.System
@@ -114,6 +115,7 @@ priv fn compare_fonts(path: str, broker: Broker, raw: font_store.Catalog) -> boo
     true
 }
 
+@target(os: "macos")
 test "sandboxed system fonts match headless pixels at both desktop densities" {
     provide {
         std.sys.Host, std.sys.Threads.Live, std.Unsafe, sandbox_macos.Host, fonts_macos.System

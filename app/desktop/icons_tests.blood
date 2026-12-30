@@ -13,6 +13,7 @@ priv fn synthetic_icon(document: navigation.Document) -> SiteIcon {
     SiteIcon { document, side: 32, rgba }
 }
 
+@target(os: "macos")
 test "favicons reject stale generations and invalid buffers and appear on three surfaces" {
     provide { std.sys.Host, ui.WindowHost, std.Unsafe, sandbox_macos.Host } {
         let ids = navigation.Routes.open()

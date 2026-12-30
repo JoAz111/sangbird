@@ -218,7 +218,8 @@ priv fn inspect_blood(mut found: Vec<Finding>, path: str, text: str) {
         if is_logic(path) && reaches_outside(line) {
             report(mut found, .OutsideInCore, path, at)
         }
-        if !path.starts_with("platform/") && is_for_one_system(line) {
+        let marked = path.ends_with("_tests.blood") && marks_test(lines, i)
+        if !path.starts_with("platform/") && !marked && is_for_one_system(line) {
             report(mut found, .SystemCode, path, at)
         }
         if starts_function(line) {
@@ -332,6 +333,11 @@ priv fn has_short_name(line: str) -> bool {
         }
     }
     false
+}
+
+/// A test that needs a Mac may say so. The marker cannot change what the product does.
+priv fn marks_test(lines: Vec<str>, i: u64) -> bool {
+    lines[i] == "@target(os: \"macos\")" && i + 1 < lines.len() && lines[i + 1].starts_with("test ")
 }
 
 /// Platform-specific declarations belong together behind the host.

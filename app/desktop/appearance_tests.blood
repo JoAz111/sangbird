@@ -26,6 +26,7 @@ priv fn lavender_pixel(data: [u8], x: u64, y: u64) -> bool {
     data[offset + 3] == 255
 }
 
+@target(os: "macos")
 test "reopening a window with the original three-field theme preserves its flat pixel" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Net.Live, ui.WindowHost } {
         let ids = navigation.Routes.open()
@@ -64,6 +65,7 @@ test "Ink space selects without a light shadow and uses the blank tile fallback"
     assert title_ink(ink) == ui.Color.from_rgb(0xffffff, 0.92)
 }
 
+@target(os: "macos")
 test "native history buttons and dock dispatch only available actions" {
     provide { std.sys.Host, ui.WindowHost, std.Unsafe, sandbox_macos.Host } {
         let pool = Vec.new_linear<renderers.Live>()
@@ -96,6 +98,7 @@ test "native history buttons and dock dispatch only available actions" {
     }
 }
 
+@target(os: "macos")
 test "five favorites share the same half-point grid for drawing and activation" {
     provide { std.sys.Host, ui.WindowHost } {
         let ids = navigation.Routes.open()
@@ -137,6 +140,7 @@ test "flat session theme remains readable and gradient colors round trip" {
     assert std.json.decode<session.Theme>(std.json.encode(tint))? == tint
 }
 
+@target(os: "macos")
 test "a native hover reveals the close mark and the matching hit closes the selected row" {
     provide { std.sys.Host, ui.WindowHost } {
         let ids = navigation.Routes.open()
