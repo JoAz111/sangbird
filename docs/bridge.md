@@ -25,7 +25,9 @@ incremental additions. Eight batches per installation, eight images per batch;
 exhaustion fails the probe. Mach owns skipped attachments through message destruction.
 One 960×640 run copied twelve BGRA frames in 0.533–8.328 ms each including
 lookup, lock, allocation and unlock, excluding PNG encoding. All three loads
-finished. Hub exited 0; an invalid destination warning during teardown remains.
+finished. Hub exited 0. Teardown sometimes prints `send failed: (ipc/send) invalid
+destination port` (LibIPC/Rust/src/transport_mach_port.rs:295). Our receive right outlives
+the Hub process, so the closed port belongs to one of Ladybird's own helpers.
 The initial article capture showed a blank thumbnail. A repeat with the final
 client showed both images and took 0.501–9.091 ms per copy across twelve frames.
 A process-table check found only
@@ -38,15 +40,14 @@ uses one Hub per window. Every launch and screenshot does. Without the pinned
 Ladybird, the app names the release it needs and exits with 2. The window opens
 HTTP and HTTPS addresses and its built-in pages, never local files. `--session-file`
 restores tabs, not Ladybird's state. The native runner and
-headless screenshots use the same card reconciliation and image upload.
+headless screenshots use the same card reconciliation and surface binding.
 Verified example.com at 1× and Wikipedia at 2× (`out/web-card.png` and
 `out/web-retina.png`), with title and address in the existing sidebar.
 
 One outstanding create, eight resident views, four displayed panes. A ninth
-evicts a hidden view and loses its in-memory page state. The UI polls at 16 ms,
-handles at most 32 packets per turn and returns stale-sized fronts without
-displaying them. Keyboard and wheel records follow LibWebCommon/Page/InputEvent.ipc.
-Wheel targeting currently uses the center of the page. The navigation arrows
+evicts a hidden view and loses its in-memory page state. The UI handles at most 32
+packets per turn. Keyboard and wheel records follow LibWebCommon/Page/InputEvent.ipc.
+The navigation arrows
 send history deltas; their enabled state still needs the complete ViewState decoder.
 Real multi-tab gestures and crash recovery need interactive verification.
 
@@ -73,7 +74,8 @@ reviewing the asynchronous request list even when no synchronous client method e
 From the repo root:
 
 ```sh
-SANGBIRD_TEST_HUB=1 BLOOD_NO_VERDICT_CACHE=1 blood --frozen test tools/hub --show-output
+SANGBIRD_TEST_HUB=1 BLOOD_NO_VERDICT_CACHE=1 blood --frozen test tools/hub app/desktop -k Hub --show-output
+SANGBIRD_TEST_HUB=1 BLOOD_NO_VERDICT_CACHE=1 blood --frozen test app/desktop -k 'a large window maps'
 ```
 
 A missing matching bundle or absent opt-in reports a test skip.
@@ -82,8 +84,64 @@ click, committing 日, Enter and wheel each produced their expected title change
 It created two simultaneous views, sent find and zoom commands to the second
 and observed the page report a 2× scale after resize.
 The byte tests include the negative replies. They do not exercise every facility
-in the installed browser. Tests in `app/desktop` need no Ladybird: they answer the
-window's commands with scripted pages.
+in the installed browser. The second command drives the real window code in a hidden
+2000 by 1200 point window: page size, a click in the last corner, drag selection, a
+sideways scroll, and a frame that stays unchanged while the page paints thirty more.
+Every other test in `app/desktop` needs no Ladybird and answers the window's commands
+with scripted pages.
+
+## Step 4: frames, input and pacing
+
+- **Frames.** The window binds Ladybird's IOSurface directly, without a copy. Ladybird never
+  repaints a surface that the window still shows.
+- **Waking.** A kqueue watches the Hub's Mach port and wakes the window. Nothing polls.
+- **Pacing.** The Hub learns the window's display ID and refresh rate, checked again at most
+  every 250 ms. The compositor paces itself from that.
+- **Input.** Page input goes out before incoming frames are read, and does not redraw the window.
+  Finger and momentum phases, fractions and event order survive. `--scroll-percent` takes 50 to
+  300 and changes vertical distance only. A full queue may drop motion, never the tab.
+- **Sideways scrolls** go to the page first. If it cannot use them, the gesture switches spaces.
+- **Profiles.** Each window locks its temporary profile. The next start removes only profiles
+  that nothing holds locked, so a killed window leaves nothing behind for long.
+
+Remote layer hosting was not measured. Binding already avoids the copy it would save, and it
+needs a private Mac API plus separate clipping and overlay code.
+
+### Measure it
+
+```sh
+blood --frozen build app/desktop -o out/desktop
+./out/desktop --speed
+```
+
+This takes two minutes and opens no window. Run nothing else on the GPU, one benchmark at a
+time. It lays out 1440 by 900 points at 2x and loads four local pages, three rounds each.
+"Hub" serves the same page and input without drawing a window. That is the lower bound for any
+window on this Hub, Ladybird's included; Ladybird's own window cannot run hidden.
+Offscreen drawing waits for the GPU, which a visible window does not.
+
+Median / p95 in milliseconds, the middle of six rounds, 30 December 2026, one Mac at load 2 to 5:
+
+| Load | Before (copies, 16 ms poll) | Now | Hub without a window |
+|---|---|---|---|
+| Article scroll, input to frame | 618 / 1488, 129 of 360 unanswered | 15 / 24, none lost | 7 / 10 |
+| Heavy layout scroll, input to frame | 625 / 1488, 132 of 360 unanswered | 37 / 50, none lost | 7 / 11 |
+| Typing, input to frame | 597 / 1517, 50 of 100 unanswered | 11 / 14, none lost | 2 / 7 |
+| Animation, frames in 3 s of 360 | 6 | 315 | 361 |
+| Switch between loaded tabs | 108 / 117 | 15 / 17 | |
+| New tab to first pixels | 308 / 322 | 69 / 76 | |
+| Idle CPU, window process | 1.5% | 0.3% | |
+| Memory, window process | 120 MiB | 45 MiB | |
+
+The old build stopped receiving frames after about seven, because it kept Ladybird's surfaces
+alive. That explains its unanswered inputs. Its numbers are from Blood 0.0.25. Moving to 0.0.28
+changed nothing beyond the spread between rounds. The article scroll still misses about a third
+of the 120 Hz refreshes offscreen, where each frame waits for the GPU.
+
+`./out/desktop --speed --visible` measures what needs a real display and **opens a window for
+about half a minute**. Ask whoever uses the Mac first. Scroll and move the window when it says
+so. It prints the display, gesture phases and timings, and saves Apple's recording of the
+presented frames in `out/speed.trace`. It has only run against a hidden window so far.
 
 ## Earlier 4C proposal (superseded for the installed-app path)
 
