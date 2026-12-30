@@ -22,7 +22,7 @@ priv fn record_display() -> Option<std.sys.IoChild> needs { std.sys.Process } {
 /// The owner scrolls with a trackpad and may drag the window to another display. Report
 /// AppKit's gesture and momentum phases in order, and each display the compositor was told of.
 priv fn hands_on(mut rig: Rig, mut s: State) -> bool needs {
-    hub_macos.Mach, views.Engine, std.sys.Clock, std.sys.Fs, ui.WindowHost,
+    hub_macos.Mach, views.Engine, std.sys.Clock, ui.WindowHost,
     std.os.KqueueSys, ui.MacUnsafeHost, std.sys.Stdio
 } {
     std.sys.Stdio.eprintln("Flick the page with two fingers, then drag the window across displays.")
@@ -56,7 +56,7 @@ priv fn hands_on(mut rig: Rig, mut s: State) -> bool needs {
 
 /// About 16 seconds of measured loads, then the hands-on part on the article.
 priv fn visible_cases(mut rig: Rig, mut s: State) -> bool needs {
-    hub_macos.Mach, views.Engine, std.sys.Clock, std.sys.Fs, ui.WindowHost,
+    hub_macos.Mach, views.Engine, std.sys.Clock, ui.WindowHost,
     std.os.KqueueSys, ui.MacUnsafeHost, std.sys.Stdio, std.sys.Process
 } {
     for (name, load, count, pace) in [
@@ -93,7 +93,7 @@ priv fn speed_visible(program: str) -> u8 needs {
     let .Some(child) = move trace else { return 1 }
     // Saving the recording takes a while after the window has gone.
     let saved = (try child.wait_within(60000000000)) is .Ok(.Some(_))
-    if !saved { child.abort() } else { let _ = try child.wait() }
+    if saved { saved = (try child.wait()) is .Ok(_) } else { child.abort() }
     std.sys.Stdio.eprintln("complete=$done clean=$clean recording=$saved $TRACE")
     if done && clean && saved { 0 } else { 1 }
 }

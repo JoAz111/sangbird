@@ -2,6 +2,7 @@
 namespace desktop
 
 /// The display under the window's center, looked up again at most four times a second.
+@derive(Copy)
 priv struct Screen { shown: hub_macos.Display = hub_macos.Display {}, next_ms: u64 = 0 }
 
 /// Tell every view which display to pace itself by, and again after a move or a rate change.

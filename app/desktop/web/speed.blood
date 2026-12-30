@@ -157,7 +157,7 @@ priv fn stimulus(mut rig: Rig, mut s: State, load: Load, k: u64) -> bool
 /// Send `count` inputs at a fixed pace whatever the frames do, or just watch for `watch_ns`.
 priv fn drive_load(mut rig: Rig, mut s: State, load: Load, count: u64, pace_ns: u64, watch_ns: u64)
     -> Option<Run> needs {
-    hub_macos.Mach, views.Engine, std.sys.Clock, std.sys.Fs, ui.WindowHost,
+    hub_macos.Mach, views.Engine, std.sys.Clock, ui.WindowHost,
     std.os.KqueueSys, ui.MacUnsafeHost, std.sys.Process
 } {
     let run = Run {}
@@ -211,7 +211,7 @@ priv fn drive_load(mut rig: Rig, mut s: State, load: Load, count: u64, pace_ns: 
 
 /// Microseconds from now until the shown card has drawn a frame of the page with this tag.
 priv fn first_frame(mut rig: Rig, mut s: State, tag: u8) -> Option<u64> needs {
-    hub_macos.Mach, views.Engine, std.sys.Clock, std.sys.Fs, ui.WindowHost,
+    hub_macos.Mach, views.Engine, std.sys.Clock, ui.WindowHost,
     std.os.KqueueSys, ui.MacUnsafeHost
 } {
     let begin = std.sys.Clock.now()
@@ -247,7 +247,7 @@ priv fn speed(program: str) -> u8 needs {
 /// Each load runs against the bare Hub and in the window, in alternating order, on fresh pages. The
 /// window's article and heavy tabs stay loaded for the switch.
 priv fn speed_round(mut rig: Rig, mut s: State, round: u64) -> bool needs {
-    hub_macos.Mach, views.Engine, std.sys.Clock, std.sys.Fs, ui.WindowHost,
+    hub_macos.Mach, views.Engine, std.sys.Clock, ui.WindowHost,
     std.os.KqueueSys, ui.MacUnsafeHost, std.sys.Stdio, std.sys.Process
 } {
     let pages: Vec<(session.ItemId, u8)> = []
@@ -276,7 +276,7 @@ priv fn speed_round(mut rig: Rig, mut s: State, round: u64) -> bool needs {
 
 /// Let the first layout pass, then give the page the pointer and focus.
 priv fn settle_page(mut rig: Rig, mut s: State, load: Load) -> bool needs {
-    hub_macos.Mach, views.Engine, std.sys.Clock, std.sys.Fs, ui.WindowHost,
+    hub_macos.Mach, views.Engine, std.sys.Clock, ui.WindowHost,
     std.os.KqueueSys, ui.MacUnsafeHost, std.sys.Process
 } {
     if !load_page(mut rig, mut s, speed_page(load)) { return false }
@@ -291,7 +291,7 @@ priv fn settle_page(mut rig: Rig, mut s: State, load: Load) -> bool needs {
 /// Switch between two loaded tabs, then open new ones.
 priv fn speed_tabs(mut rig: Rig, mut s: State, round: u64, pages: Vec<(session.ItemId, u8)>)
     -> bool needs {
-    hub_macos.Mach, views.Engine, std.sys.Clock, std.sys.Fs, ui.WindowHost,
+    hub_macos.Mach, views.Engine, std.sys.Clock, ui.WindowHost,
     std.os.KqueueSys, ui.MacUnsafeHost, std.sys.Stdio
 } {
     let switches: Vec<u64> = []

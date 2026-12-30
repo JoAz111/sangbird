@@ -1,6 +1,7 @@
 /// Import the attachment once. A live Mach port pins the surface in the producer.
 namespace hub_macos
 
+@derive(Copy)
 priv struct Surface { id: u32, ref: u64 }
 
 /// Only one set per view; an install replaces all prior associations.

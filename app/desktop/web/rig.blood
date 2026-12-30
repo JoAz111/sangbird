@@ -72,7 +72,7 @@ priv fn close_rig(move rig: Rig) -> bool needs {
 
 /// One turn of web_loop, up to but not including the texture bind.
 priv fn step_rig(mut rig: Rig, mut s: State, wait_ms: u64) -> bool needs {
-    hub_macos.Mach, views.Engine, std.sys.Clock, std.sys.Fs, ui.WindowHost,
+    hub_macos.Mach, views.Engine, std.sys.Clock, ui.WindowHost,
     std.os.KqueueSys
 } {
     if rig.bare {
@@ -94,7 +94,7 @@ priv fn step_rig(mut rig: Rig, mut s: State, wait_ms: u64) -> bool needs {
 
 /// Step and bind until the shown tab has this title.
 priv fn until_title(mut rig: Rig, mut s: State, title: str) -> bool needs {
-    hub_macos.Mach, views.Engine, std.sys.Clock, std.sys.Fs, ui.WindowHost,
+    hub_macos.Mach, views.Engine, std.sys.Clock, ui.WindowHost,
     std.os.KqueueSys, ui.MacUnsafeHost
 } {
     let start = std.sys.Clock.now()
@@ -117,7 +117,7 @@ priv fn shown_tab(rig: Rig, s: State) -> Option<u64> {
 
 /// Open a tab and send it a page that fits one Mach message, without a network or file load.
 priv fn load_page(mut rig: Rig, mut s: State, html: str) -> bool needs {
-    hub_macos.Mach, views.Engine, std.sys.Clock, std.sys.Fs, ui.WindowHost,
+    hub_macos.Mach, views.Engine, std.sys.Clock, ui.WindowHost,
     std.os.KqueueSys, ui.MacUnsafeHost
 } {
     open(mut s, .Today, "about:blank", "")

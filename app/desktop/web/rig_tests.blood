@@ -24,9 +24,9 @@ priv fn shown_pixel(mut rig: Rig, s: State) -> u32 needs { ui.WindowHost } {
     out
 }
 
-/// Large enough that the offline renderer's page limit would shrink it.
+/// A page larger than one uploaded texture may be, checked down to its last corner.
 priv fn input_case(mut rig: Rig, mut s: State) -> Option<str> needs {
-    hub_macos.Mach, views.Engine, std.sys.Clock, std.sys.Fs, ui.WindowHost,
+    hub_macos.Mach, views.Engine, std.sys.Clock, ui.WindowHost,
     std.os.KqueueSys, ui.MacUnsafeHost
 } {
     let html = "<body style='margin:0;font:20px monospace'><p style='margin:20px'>pick this</p>"
@@ -63,7 +63,7 @@ priv fn input_case(mut rig: Rig, mut s: State) -> Option<str> needs {
 
 /// Keep one frame on screen while the page paints thirty more.
 priv fn frame_case(mut rig: Rig, mut s: State) -> Option<str> needs {
-    hub_macos.Mach, views.Engine, std.sys.Clock, std.sys.Fs, ui.WindowHost,
+    hub_macos.Mach, views.Engine, std.sys.Clock, ui.WindowHost,
     std.os.KqueueSys, ui.MacUnsafeHost
 } {
     if !load_page(mut rig, mut s, speed_page(.Animation)) { return .Some("load") }

@@ -2,6 +2,7 @@
 namespace desktop
 
 /// The current gesture of the window. The page refused a sideways one when `sideways` is set.
+@derive(Copy)
 priv struct Scroll { percent: u64 = 100, phase: views.Phase = .None, sideways: bool = false }
 
 /// An event the page consumed. It changes nothing the window draws, so it bypasses `Msg`,
