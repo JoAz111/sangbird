@@ -9,13 +9,22 @@ priv const WINDOW_NS: u64 = 1_200_000_000_000
 priv struct Observation { stop: str }
 
 @derive(std.Json)
-priv struct Choice { name: str, cases: u64, first: u64, observation: Option<Observation> }
+priv struct Choice {
+    name: str
+    cases: u64
+    first: u64
+    observation: Option<Observation>
+    seeded: bool = false
+}
 
 @derive(std.Json)
 priv struct Excluded { name: str, why: str }
 
 @derive(std.Json)
 priv struct Listing { choices: Vec<Choice>, exclusions: Vec<Excluded> }
+
+@derive(std.Json)
+priv struct Probe { exclusions: Vec<Excluded> }
 
 @derive(std.Json)
 priv struct Trial {
@@ -57,7 +66,7 @@ priv fn changed_files(o: Options) -> Vec<str> needs { std.sys.Process } fails {
     files
 }
 
-/// The listing supplies seed arity; the map supplies paths. Require an unambiguous join.
+/// The listing supplies tests; the map supplies paths. Require an unambiguous join.
 priv fn discover(o: Options) -> Vec<Choice> needs {
     std.sys.Env, std.sys.Process, std.sys.Stdio
 } fails { std.sys.IoError, std.sys.Nonzero, std.json.Bad } {
@@ -132,11 +141,27 @@ priv fn observed(text: str, status: std.sys.Exit, name: str, seed: u64) -> Outco
 /// Keep a pasteable POSIX command. Only seeded tests accept a seed.
 priv fn rerun(item: Choice, index: u64) -> str {
     let quoted = item.name.replace("'", "'\\''")
-    let seed = if item.cases > 1 { " --seed $index" } else { "" }
+    let seed = if item.seeded { " --seed $index" } else { "" }
     let slow = if index >= ROUNDS && item.name.starts_with("desktop.") {
         "SANGBIRD_SLOW_INPUT=1 "
     } else { "" }
     "${slow}BLOOD_NO_VERDICT_CACHE=1 blood --frozen test --exact -k '$quoted'$seed"
+}
+
+/// Blood 0.0.28 lists no seed arity. It refuses a seed for a plain test before running it, so
+/// a test that is still running at the limit accepted one.
+priv fn takes_seed(name: str) -> bool needs { std.sys.Env, std.sys.Process } fails {
+    std.sys.IoError, std.json.Bad
+} {
+    let cmd = compiler(["test", "--json", "--exact", "-k", name.clone(), "--seed", "0"])
+    cmd.timeout_ns = RUN_NS
+    let result = std.sys.run_bytes(cmd, 1 << 20)?
+    if result.timed_out { return true }
+    let text = result.stdout.to_str() ?? fail std.sys.io(.Invalid, name)
+    for item in std.json.decode<Probe>(text)?.exclusions {
+        if item.name == name && item.why == "not a seeded test" { return false }
+    }
+    true
 }
 
 /// Limit both captured streams to one MiB. The verdict cache bypass belongs before `blood`.
@@ -144,8 +169,8 @@ priv fn attempt(item: Choice, index: u64, budget: u64) -> Outcome needs {
     std.sys.Env, std.sys.Process
 } fails { std.sys.IoError, std.json.Bad } {
     let args: Vec<str> = ["test", "--json", "--exact", "-k", item.name.clone()]
-    let seed = if item.cases > 1 { index } else { 0 }
-    if item.cases > 1 { args.append_move(["--seed", "$seed"]) }
+    let seed = if item.seeded { index } else { 0 }
+    if item.seeded { args.append_move(["--seed", "$seed"]) }
     let cmd = compiler(args)
     if (try cmd.args.insert(2, "BLOOD_NO_VERDICT_CACHE=1")) is .Err(_) {
         fail std.sys.io(.Invalid, "compiler environment")
@@ -214,7 +239,8 @@ priv fn repeat_changed(o: Options) -> bool needs {
     let end = std.sys.Clock.now() + WINDOW_NS
     let clean = true
     for i in 0..tests.len() {
-        let item = tests[i]
+        let item = tests[i].clone()
+        item.seeded = takes_seed(item.name)?
         let counts = Counts {}
         std.sys.Stdio.write_out("${item.name}: ${rerun(item, 0)}\n")?
         phase(item, 0, end, mut counts)?
