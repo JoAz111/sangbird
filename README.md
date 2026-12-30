@@ -102,8 +102,9 @@ measurably safer or faster. [The plan](docs/ladybird.md) has the order and the r
 
 ## Your data
 
-Sangbird has no server. Websites you visit and their resources receive network requests. Please don't
-trust it with anything private yet. If you find a security problem, [tell us in
+Sangbird has no server and collects nothing. The websites you open see your visit, as in any browser.
+Each window forgets its cookies and tabs when you close it. Please don't trust it with anything private
+yet. If you find a security problem, [tell us in
 private](SECURITY.md).
 
 ## Work on it
