@@ -171,23 +171,23 @@ tracks were rescoped on 2026-12-30. At most seven workers run, with one build jo
 | Task | Finish line | Status |
 |---|---|---|
 | 3A.1 | 16-byte copyable JavaScript values on stacks, locals and calls | Merged |
-| 3A.2 | Interned names, object shapes, dense arrays, long strings, catchable stack overflow, sort | Done, being combined with the page changes |
-| 3A.4 | Register bytecode, inline caches and a fast interpreter on the new parser, then the rest of the language | Running |
+| 3A.2 | Interned names, object shapes, dense arrays, long strings, catchable stack overflow, sort | Done, part of `wip/js-engine` |
+| 3A.4 | Register bytecode, inline caches and a fast interpreter on the new parser, then the rest of the language | Paused. Runs the old baseline, not switched on |
 | 3A.3 | Complete parser with AST and scope analysis, judged by all of Test262 | Merged, not used by the engine yet |
 | 3A.3b | Let the parser drive the lexer, parse every real library, reach tens of MB/s | Merged with both gaps closed, not used by the engine yet |
 | 3A.5 | Regular expressions: all syntax, Unicode data, a matcher that cannot hang a page | Merged, not used by the engine yet |
-| 3A.6 | Faster patterns on real text; numbers, BigInt, dates, JSON and Unicode strings as pure packages | Running |
+| 3A.6 | Faster patterns on real text; numbers, BigInt, dates, JSON and Unicode strings as pure packages | Reported done, not reviewed |
 | 3B.1 | Images and inline text | Merged |
 | 3B.2 | Default styles from the HTML standard, faster style matching | Merged |
 | 3B.4 | A CSS score from WPT reference tests, then correct normal flow judged by it | Merged |
-| 3B.5 | The CSS real sites use: variables, `@media`, `::before`, stacking, complete flexbox | Running |
+| 3B.5 | The CSS real sites use: variables, `@media`, `::before`, stacking, complete flexbox | Paused near its end, not reviewed |
 | 3C.1 | Link activation and node reuse | Merged |
 | 3C.2 | Realistic page limits, properties on elements, common web APIs | Merged |
 | 3C.3 | Finish the HTML parser: at least 98% of the tree tests, encodings, no quadratic input | Merged |
-| 3C.4 | Forms, focus, typing, selection and form submission | Works in the headless tool, being combined with real fonts |
-| 3C.5 | Forms in the app: real text measurement, macOS look, more WPT passes | Running |
+| 3C.4 | Forms, focus, typing, selection and form submission | Combined with fonts (`1bbb09b`), final check not run on the merge |
+| 3C.5 | Forms in the app: real text measurement, macOS look, more WPT passes | Paused in step 2, last commit does not build |
 | 3D.1 | Navigation, resources, sessions and loopback HTTP on the current base | Merged |
-| 3D.2 | Browser network rules: Fetch, CORS, cookies, HSTS, private addresses, cache, CSP | Running |
+| 3D.2 | Browser network rules: Fetch, CORS, cookies, HSTS, private addresses, cache, CSP | Reported done, not reviewed. Stays off |
 | 3F.1 | One real TLS 1.3 loopback connection and one refused certificate | Merged, not linked into the app |
 | 3F.2 | HTTPS through our own HTTP client on loopback, with a full certificate refusal matrix | Merged, not linked into the app |
 | 3F.3 | Many requests at once: connection reuse, streaming bodies, HTTP/2, attack bounds | Merged, loopback only |
@@ -195,16 +195,40 @@ tracks were rescoped on 2026-12-30. At most seven workers run, with one build jo
 | 3G.1 | Page in its own process, output identical to the in-process page | Merged, not used by the app yet |
 | 3G.2 | macOS sandbox for the page process, with denial tests | Merged, not used by the app yet |
 | 3G.3 | The app shows every page from a sandboxed process and survives crashes, hangs and lies | Merged |
-| 3G.4 | Loading never blocks the window, fonts and input reach page processes, many tabs | Fonts merged. Input to pages running |
+| 3G.4 | Loading never blocks the window, fonts and input reach page processes, many tabs | Fonts merged. Input committed, not reviewed. Loader and tabs paused |
 | 3H.1, 3H.2 | TrueType text drawn by our rasterizer, with kerning and a glyph cache | Merged, pages do not use it yet |
 | 3H.4 | Find, match and measure installed fonts, with fallback per character | Merged, pages do not use it yet |
 | 3B.3 | Pages measure and draw with real fonts | Merged, in the app too |
-| 3H.3 | Background images, gradients, rounded corners, shadows, layers, transforms | Running |
+| 3H.3 | Background images, gradients, rounded corners, shadows, layers, transforms | Reported done, last checks not run, not reviewed |
 | 3I.1 | Cra's space gradient, tones, row look and shadow as pure Blood rules | Merged |
 | 3I.2 | Draw the sidebar like Cra: gradient, white selected row, icons, tiles, bottom bar | Merged |
 | 3I.3 | Cra's command bar, ranking rules and default shortcuts | Merged |
 | 3I.4 | Closer match with Cra, page toolbar, favicons, motion, dragging | Merged. Favicons wait for page processes to send them |
-| 3I.5 | Smooth at 120 Hz with 200 tabs, nothing running at rest, exact motion, welcome page | Running |
+| 3I.5 | Smooth at 120 Hz with 200 tabs, nothing running at rest, exact motion, welcome page | Paused in step 1 |
+
+**Checkpoint, 2026-12-30 14:35. All work is paused.**
+
+`main` is the thirteenth merge and the last state the manager checked in full (500 of 500 tests).
+Unmerged work is kept as local branches. Their numbers come from the workers.
+
+| Branch | State | First step on return |
+|---|---|---|
+| `wip/isolation` `98dcf4d` | Typing, selection, clipboard, Tab, Return and GET forms in the app | Review the messages, attack them, full gate, merge first |
+| `wip/isolation-loader` `07cbf6f` | Loader, many tabs, boundary table. Older base, one failing test | Rebuild on `wip/isolation`; then no polling at rest |
+| `wip/dom-html` `c3b95e4` | Last commit does not build: `layout.cell_width` is gone. `1bbb09b` before it is good | Use `layout.pens` for caret, selection and hit testing |
+| `wip/graphics` `78b3c47` | CSS 2,543. All 16 paint timings miss 120 frames per second | Run the open checks, merge, then draw on the GPU or in tiles |
+| `wip/render-scroll` `fb6cfdd` | CSS 2,552 on its own base. One desktop timing test failed under load | Repeat that test on a quiet Mac, merge with `wip/graphics` |
+| `wip/js-engine` `33bf826` | Old baseline 705 of 986, was 701. Stack engine still in use | Close 168 pattern losses in `test/language`, switch over, delete the old engine |
+| `wip/jit` `1c697cf` | Numbers, BigInt, dates, JSON, Unicode strings, 463 tests | Compare with Node independently, merge, connect to the engine |
+| `wip/load-nav` `ae0d48d` | Network rules, 20 tests, 3 broken models caught | Full review. Connected address and uploads are not wired |
+| `wip/shell` `e82a2c2` | Faster sidebar, target not reached | Measure on a quiet Mac, then idle wakeups and the welcome page |
+
+- Full `test/language` before the new engine: 9,664 of 45,015 runs pass. Classes, arrow functions,
+  `for…of`, `async`, generators and modules are the bulk. JavaScript now limits the whole browser,
+  so give it more than one worker on return.
+- `wip/*-stash` are leftovers of three workers, probably obsolete. `wip/*` branches are for this
+  machine only: do not push them. Probe pages and scripts are in `build/checkpoint/`.
+- Resume with three to five workers while the person is using the Mac.
 
 **Next, in order**
 
@@ -258,6 +282,7 @@ full gate. The engine starts using it in 3A.4.
   pages can see which font tables other tabs have loaded.
 - 3C.4: a form with every control fills in and submits through commands. WPT for focus, forms and
   events: 45 pass, 251 fail, 1,041 cannot run yet (worker-reported).
+- 3H.3 (worker-reported): none of 16 paint benchmarks reaches 120 frames per second on the processor.
 - **Thirteenth merge** (3I.3, 3I.4: command bar, toolbar, motion, dragging): 500 of 500 tests, 0 lint
   findings, 13 goldens, 61 of 61 pages identical, 14 of 14 escape attempts refused.
 - **Twelfth merge** (3G.4 fonts in the app, bytes after compressed streams): 480 of 480 tests, 0 lint
