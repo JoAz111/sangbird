@@ -40,11 +40,20 @@ test "runner retains momentum from the host event through the input probe" {
         assert turn(mut s, mut r, mut ids)
         let mods = ui.engine.pack_wheel_mods(ui.Mods {}, .None, .Changed, true)
         let posted = false
+        // Arriving over the card may redraw once. Nothing after that does.
+        let _ = r.with_window(ui.app.MAIN) { mut w => posted = w.post_event(3, 0, 799*16, 300*16) }
+        for _ in 0..2 { assert turn(mut s, mut r, mut ids) }
         let _ = r.with_window(ui.app.MAIN) { mut w =>
-            posted = w.post_event(3, 0, 800*16, 300*16) && w.post_event(6, mods, 0, -1)
+            posted = posted && w.post_event(3, 0, 800*16, 300*16) && w.post_event(6, mods, 0, -1)
         }
         assert posted
         assert turn(mut s, mut r, mut ids)
+        // An identical window frame would take the display refresh that the page's answer needs.
+        let leased = r.take_slot(0)
+        let .Some(live) = move leased else { fail views.Failure.Invalid }
+        let idle = !live.session.has_work()
+        r.restore_slot(0, move live)
+        assert idle
         let found = false
         for _ in 0..views.COMMANDS_MAX {
             let cmd = s.cards[0].queue.take_first() ?? break
@@ -125,7 +134,7 @@ test "leaving for the toolbar ends hover, but a drag keeps following the pointer
     ]
     for (kind, y) in steps {
         let event = over_card(kind.clone(), 5.0, y)
-        let .Some(.WebInput { pane, command, outside }) = web_event(0, event, 32.0)
+        let .Some(.Input { pane, command, outside }) = web_event(0, event, 32.0)
             else { fail views.Failure.Invalid }
         web_input(mut s, pane, move command, outside)
     }
@@ -141,7 +150,7 @@ test "a wheel click moves a whole line and a sideways one stays with the page" {
     for (precise, d, sent) in [(false, 4.0f32, 40.0f64), (false, -90.0, -90.0), (true, 0.5, 0.5)] {
         let kind = ui.InputKind.Wheel { dx: d, dy: 0.0, precise }
         let event = over_card(move kind, 5.0, 50.0)
-        let .Some(.WebInput { command: .Wheel(w), .. }) = web_event(0, event, 32.0)
+        let .Some(.Input { command: .Wheel(w), .. }) = web_event(0, event, 32.0)
             else { fail views.Failure.Invalid }
         assert w.dx == sent
         assert w.dy == 0.0
@@ -175,11 +184,11 @@ test "press and release preserve the document position below the toolbar" {
         kind: .Down { button: .Left, clicks: 2 }, x: 51.0, y: 93.0,
         rect: ui.Rect { x: 0.0, y: 0.0, w: 500.0, h: 400.0 }, mods: ui.Mods {}, time_ns: 1
     }
-    assert web_event(0, e, 30.0) is .Some(.WebInput {
+    assert web_event(0, e, 30.0) is .Some(.Input {
         command: .Mouse { kind: .Down, buttons: 1, x: 51, y: 63, .. }, ..
     })
     e.kind = .Up { button: .Left }
-    assert web_event(0, e, 30.0) is .Some(.WebInput {
+    assert web_event(0, e, 30.0) is .Some(.Input {
         command: .Mouse { kind: .Up, x: 51, y: 63, .. }, ..
     })
 }

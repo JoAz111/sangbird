@@ -17,12 +17,24 @@ priv fn gesture(event: Option<ui.Input>) -> views.Phase {
 }
 
 /// Read the phase inside the slot lease. No scene reference escapes the probe.
-priv fn draw_slot(mut s: State, mut r: ui.app.Runner<ui.app.Main, Msg>, slot: u64) {
+priv fn draw_slot(mut s: State, mut r: ui.app.Runner<ui.app.Main, Msg>, slot: u64)
+    needs { std.sys.Clock } {
     let leased = r.take_slot(slot)
     if move leased is .Some(live) {
         defer r.restore_slot(slot, move live)
-        s.scroll.phase = gesture(live.session.scene.input_stashed)
-        draw(s, mut live.session.scene.draft)
+        let phase = gesture(live.session.scene.input_stashed)
+        let taken: Vec<PageEvent> = []
+        draw_window(s, mut live.session.scene.draft, mut taken)
+        s.now_ms = std.sys.Clock.now()/1000000
+        for event in move taken {
+            match move event {
+                .Input { pane, command, outside } => {
+                    if command is .Wheel(_) { s.scroll.phase = phase }
+                    web_input(mut s, pane, move command, outside)
+                }
+                .Leave => web_leave(mut s)
+            }
+        }
     }
 }
 

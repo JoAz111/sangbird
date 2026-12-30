@@ -172,8 +172,6 @@ priv enum Msg {
     Motion { x: f64, y: f64 }
     PageClick { pane: u64, x: f64, y: f64 }
     PageWheel { pane: u64, dy: f64 }
-    WebInput { pane: u64, command: views.Command, outside: bool = false }
-    WebLeave
     PageTool(WebAction)
     Dwell
     Split
@@ -374,10 +372,6 @@ priv fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .Motion { x, y } => dwell(mut s, x, y, mut cmds)
         .PageWheel { pane, dy } => wheel(mut s, pane, dy)
         .PageClick { pane, x, y } => page_press(mut s, pane, x, y)
-        .WebInput { pane, command, outside } => {
-            web_input(mut s, pane, move command, outside)
-        }
-        .WebLeave => web_leave(mut s)
         .PageTool(action) => page_tool(mut s, move action, mut cmds)
         .Dwell => {
             if s.view.side.since_ms != .None {
@@ -389,6 +383,11 @@ priv fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         s.field.blur()
         if s.return_focus != ui.Id.none() { cmds.focus(s.return_focus) }
     }
+    follow_space(mut s, visible, space)
+}
+
+/// Animate a space switch and drop what belonged to the space before it.
+priv fn follow_space(mut s: State, visible: bool, space: session.SpaceId) {
     begin_slide(mut s, visible, space)
     if s.press is .Some(p) && p.revision != s.snap.revision { s.press = .None }
     if space != s.snap.space.id || s.view.bar.is_some() {

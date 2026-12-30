@@ -4,6 +4,13 @@ namespace desktop
 /// The current gesture of the window. The page refused a sideways one when `sideways` is set.
 priv struct Scroll { percent: u64 = 100, phase: views.Phase = .None, sideways: bool = false }
 
+/// An event the page consumed. It changes nothing the window draws, so it bypasses `Msg`,
+/// which redraws and would spend a display refresh on an identical frame.
+priv enum PageEvent {
+    Input { pane: u64, command: views.Command, outside: bool = false }
+    Leave
+}
+
 /// Range is checked before any browser child is started.
 priv fn valid_scroll(percent: u64) -> bool { percent >= 50 && percent <= 300 }
 
@@ -30,7 +37,7 @@ priv fn web_key(key: ui.KeyIn) -> Option<u16> {
 }
 
 /// Leave shell accelerators and native editing fields to their existing handlers.
-priv fn web_event(pane: u64, event: ui.InputEvent, h: f32) -> Option<Msg> {
+priv fn web_event(pane: u64, event: ui.InputEvent, h: f32) -> Option<PageEvent> {
     let modifiers = 0u8
     if event.mods.opt { modifiers += 1 }
     if event.mods.ctrl { modifiers += 2 }
@@ -43,7 +50,7 @@ priv fn web_event(pane: u64, event: ui.InputEvent, h: f32) -> Option<Msg> {
     let command: views.Command = match event.kind {
         .Text { text } => text_command(text, false) ?? return .None
         .Composing { text, .. } => text_command(text, true) ?? return .None
-        .Leave => return .Some(.WebLeave)
+        .Leave => return .Some(.Leave)
         .Key { key, repeat } => {
             let code = web_key(key) ?? return .None
             .Key { code, modifiers, repeat, down: true }
@@ -54,7 +61,7 @@ priv fn web_event(pane: u64, event: ui.InputEvent, h: f32) -> Option<Msg> {
         }
         _ => return .None
     }
-    .Some(.WebInput { pane, command: move command })
+    .Some(.Input { pane, command: move command })
 }
 
 /// LibWebCommon/UIEvents/MouseButton.h uses bit masks, including for a changed button.
@@ -63,7 +70,7 @@ priv fn mask(button: ui.Button) -> u8 {
 }
 
 /// Keep captured releases outside the card. A fresh press must hit the document.
-priv fn pointing(pane: u64, e: ui.InputEvent, h: f32, modifiers: u8) -> Option<Msg> {
+priv fn pointing(pane: u64, e: ui.InputEvent, h: f32, modifiers: u8) -> Option<PageEvent> {
     if !e.x.is_finite() || !e.y.is_finite() { return .None }
     if e.y < h && (e.kind is .Wheel { .. } | .Down { .. }) { return .None }
     let x = e.x.max(0.0).min(8191.0).to_u64()
@@ -86,7 +93,7 @@ priv fn pointing(pane: u64, e: ui.InputEvent, h: f32, modifiers: u8) -> Option<M
         _ => return .None
     }
     let inside = e.y >= h && e.x >= 0.0 && e.x < e.rect.w && e.y < e.rect.h
-    .Some(.WebInput { pane, command: move command, outside: !inside })
+    .Some(.Input { pane, command: move command, outside: !inside })
 }
 
 /// macOS slows a gentle wheel click to a tenth of a line. Scroll at least one 40 point line,
@@ -103,13 +110,21 @@ priv fn web_leave(mut s: State) {
     enqueue(mut s.cards[pane], .Mouse { kind: .Leave, x: 0, y: 0, buttons: 0, modifiers: 0 })
 }
 
+/// Switch spaces outside `Msg`, which would otherwise animate and redraw.
+priv fn page_swipe(mut s: State, dx: f32) {
+    let (visible, space) = (s.view.side.visible, s.snap.space.id)
+    swipe(mut s, dx)
+    follow_space(mut s, visible, space)
+    s.web_changed = true
+}
+
 /// Take over a gesture whose first step moved nothing on the page, and end it there, so the
 /// compositor does not wait for the rest (WebContentViewMac.mm:74).
 priv fn take_swipe(mut s: State, pane: u64, dx: f32) {
     if s.scroll.sideways || s.scroll.phase is .None { return }
     s.scroll.sideways = true
     enqueue(mut s.cards[pane], .Wheel(views.Wheel { x: 0, y: 0, phase: .End, precise: true }))
-    swipe(mut s, dx)
+    page_swipe(mut s, dx)
 }
 
 /// Bound the source before it can address a pane that was removed this turn.
@@ -121,7 +136,7 @@ priv fn web_input(mut s: State, pane: u64, move command: views.Command, outside:
         w.phase = s.scroll.phase
         if w.phase is .None | .Begin { s.scroll.sideways = false }
         if s.scroll.sideways {
-            swipe(mut s, w.dx.to_f32())
+            page_swipe(mut s, w.dx.to_f32())
             return
         }
         w.dy *= s.scroll.percent.to_f64()/100.0
@@ -140,6 +155,7 @@ priv fn web_input(mut s: State, pane: u64, move command: views.Command, outside:
             let p = s.snap.space
             if p.focused_pane != .None && pane < p.panes.len() {
                 act(mut s, .Select { item: p.panes[pane].item })
+                s.web_changed = true
             }
             held = held | button
             s.cards[pane].clicks = clicks

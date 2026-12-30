@@ -263,7 +263,7 @@ priv fn card_rect(s: State, r: shell.Rect) -> ui.Rect {
     }
 }
 
-priv fn card(mut v: ui.View<Msg>, s: State, r: shell.Rect, i: u64) {
+priv fn card(mut v: ui.View<Msg>, s: State, r: shell.Rect, i: u64, mut taken: Vec<PageEvent>) {
     let bar = shell.has_toolbar(s.view, s.snap.space)
     let h: f32 = if bar { 32.0 } else { 0.0 }
     let at = card_rect(s, r)
@@ -313,27 +313,43 @@ priv fn card(mut v: ui.View<Msg>, s: State, r: shell.Rect, i: u64) {
                 v.text("problem", page_card.problem, v.style(control(p.theme, false, false)))
             }
         }
-        let native = s.installed_hub && s.view.bar.is_none() && s.renaming.is_none() &&
-            !s.tools.finding
-        v.on_input({ move event =>
-            if native && web_event(i, event, h) is .Some(message) { return .Send(move message) }
-            if event.y < h { return .Pass }
-            match event.kind {
-                .Wheel { dx, dy, .. } => {
-                    if dx.abs() > dy.abs() { return .Send(.Swipe(dx)) }
-                    .Send(Msg.PageWheel { pane: i, dy: dy.to_f64() })
-                }
-                .Down { button: .Left, .. } => {
-                    .Send(Msg.PageClick { pane: i, x: event.x.to_f64(), y: (event.y-h).to_f64() })
-                }
-                _ => .Pass
-            }
-        })
+        page_input(mut v, s, i, h, mut taken)
     }
 }
 
-/// Layer trusted chrome above page surfaces and route hidden-edge dwell samples.
+/// Give the installed page its events and leave the rest to the window. The offline renderer
+/// takes plain clicks and scroll distances.
+priv fn page_input(mut v: ui.View<Msg>, s: State, i: u64, h: f32, mut taken: Vec<PageEvent>) {
+    let native = s.installed_hub && s.view.bar.is_none() && s.renaming.is_none() &&
+        !s.tools.finding
+    v.on_input({ move event =>
+        if native && web_event(i, event, h) is .Some(found) {
+            taken.push(move found)
+            return .Take
+        }
+        if event.y < h { return .Pass }
+        match event.kind {
+            .Wheel { dx, dy, .. } => {
+                if dx.abs() > dy.abs() { return .Send(.Swipe(dx)) }
+                .Send(Msg.PageWheel { pane: i, dy: dy.to_f64() })
+            }
+            .Down { button: .Left, .. } => {
+                .Send(Msg.PageClick { pane: i, x: event.x.to_f64(), y: (event.y-h).to_f64() })
+            }
+            _ => .Pass
+        }
+    })
+}
+
+/// The offline renderer's pages take their input as messages.
 priv fn draw(s: State, mut v: ui.View<Msg>) {
+    let taken: Vec<PageEvent> = []
+    draw_window(s, mut v, mut taken)
+}
+
+/// Layer trusted chrome above page surfaces and route hidden-edge dwell samples.
+/// An input probe leaves what the page consumed in `taken`.
+priv fn draw_window(s: State, mut v: ui.View<Msg>, mut taken: Vec<PageEvent>) {
     let base = ui.Color.from_rgb(s.snap.space.theme.base_rgb, 1.0)
     let style = v.style(ui.Style { bg: .Some(base) })
     v.stack("window", ui.Box { h: .Fill, style }) { mut v =>
@@ -341,7 +357,7 @@ priv fn draw(s: State, mut v: ui.View<Msg>) {
         let rects = shell.panes(s.view, s.snap)
         backdrop(mut v, s.snap.space.theme, s.view.bounds,
             [card_rect(s, r).inset(CARD_RADIUS) for r in rects])
-        for i in 0..rects.len() { card(mut v, s, rects[i], i) }
+        for i in 0..rects.len() { card(mut v, s, rects[i], i, mut taken) }
         sidebar(mut v, s)
         edge(mut v, s)
         if s.menu is .Some(at) { popup(mut v, s, at, true) }

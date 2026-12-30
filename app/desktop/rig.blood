@@ -11,6 +11,8 @@ priv linear struct Rig {
     tabs: Vec<WebTab>
     ready: bool = false
     drawn_ns: u64 = 0
+    /// Serve the Hub without drawing the window: the best any window on this Hub can do.
+    bare: bool = false
 }
 
 /// 1440 by 900 points on an imagined 120 Hz display, which the compositor paces by itself.
@@ -77,8 +79,12 @@ priv fn step_rig(mut rig: Rig, mut s: State, wait_ms: u64) -> bool needs {
     hub_macos.Mach, views.Engine, std.sys.Clock, std.sys.Fs, std.sys.Net, ui.WindowHost,
     std.os.KqueueSys
 } {
-    rig.runner.set_idle_wait_ms(wait_ms)
-    if !turn(mut s, mut rig.runner, mut rig.ids) { return false }
+    if rig.bare {
+        if wait_ms > 0 { std.sys.Clock.sleep(std.time.nanos(200000)) }
+    } else {
+        rig.runner.set_idle_wait_ms(wait_ms)
+        if !turn(mut s, mut rig.runner, mut rig.ids) { return false }
+    }
     rig.drawn_ns = std.sys.Clock.now()
     if !web_pump(mut s, rig.session.ports, mut rig.tabs, mut rig.ready, rig.wake) { return false }
     if !follow_display(mut s, mut rig.runner, rig.session.ports, mut rig.tabs) { return false }

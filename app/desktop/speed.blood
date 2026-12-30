@@ -4,14 +4,15 @@
 namespace desktop
 
 priv const PERIOD_NS: u64 = 8333333
+priv const LETTERS: u64 = 100
 /// Every case runs once per round, so drift and noise show up as spread.
 priv const ROUNDS: u64 = 3
 @derive(Copy)
 priv enum Load { Article, Heavy, Animation, Typing }
 
-/// A drawn frame: the page's own count, when the Hub delivered it and when the card had it.
+/// A drawn frame: the page's own count and when the window had finished drawing it.
 @derive(Copy)
-priv struct Shot { value: u64, accepted: u64, drawn: u64 }
+priv struct Shot { value: u64, drawn: u64 }
 priv struct Run { sent: Vec<u64> = [], shots: Vec<Shot> = [], cpu_ms: u64 = 0, wall_ms: u64 = 1 }
 
 /// Blue identifies the page, red and green carry sixteen bits of progress.
@@ -79,28 +80,25 @@ priv fn missed(gaps_us: Vec<u64>) -> u64 {
 }
 
 /// Pair each input with the first frame that contains it, and count the unanswered ones.
-priv fn answers(run: Run, hub: bool) -> (Vec<u64>, u64) {
+priv fn answers(run: Run) -> (Vec<u64>, u64) {
     let out: Vec<u64> = []
     let at = 0u64
     for k in 0..run.sent.len() {
         // Ends: each step passes one of the recorded frames.
         while at < run.shots.len() && run.shots[at].value < k+1 { at += 1 }
         if at == run.shots.len() { return (out, run.sent.len()-k) }
-        let end = if hub { run.shots[at].accepted } else { run.shots[at].drawn }
-        out.push(end.saturating_sub(run.sent[k])/1000)
+        out.push(run.shots[at].drawn.saturating_sub(run.sent[k])/1000)
     }
     (out, 0)
 }
 
 test "each input is charged to the first frame that shows it" {
     let run = Run { sent: [1000000, 2000000, 3000000], shots: [
-        Shot { value: 0, accepted: 1500000, drawn: 1600000 },
-        Shot { value: 2, accepted: 4000000, drawn: 5000000 }
+        Shot { value: 0, drawn: 1600000 }, Shot { value: 2, drawn: 5000000 }
     ] }
-    let (drawn, lost) = answers(run, false)
+    let (drawn, lost) = answers(run)
     assert drawn == [4000, 3000]
     assert lost == 1
-    assert answers(run, true).0 == [3000, 2000]
     assert missed([8333, 8900, 16700, 41666]) == 5
     let us: Vec<u64> = [i*1000 for i in 1..101]
     assert ranks(mut us) == "50.0/95.0/99.0/100.0"
@@ -118,7 +116,7 @@ priv fn cpu_ms() -> Option<u64> needs { std.sys.Process } {
     .Some(minutes*60000+(seconds*1000.0).round().to_u64())
 }
 
-/// One line per case. `hub` ends when the frame reaches this process, before any drawing.
+/// One line per case. The gaps between typed letters say nothing about missed refreshes.
 priv fn tell(name: str, run: Run) needs { std.sys.Stdio } {
     let gaps: Vec<u64> = []
     for i in 1..run.shots.len() {
@@ -126,13 +124,14 @@ priv fn tell(name: str, run: Run) needs { std.sys.Stdio } {
     }
     let line = "$name:"
     if !run.sent.is_empty() {
-        let (drawn, lost) = answers(run, false)
-        let (hub, _) = answers(run, true)
-        line.push(" inputs=${run.sent.len()} lost=$lost")
-        line.push(" input-to-frame=${ranks(mut drawn)} input-to-hub=${ranks(mut hub)}")
+        let (drawn, lost) = answers(run)
+        line.push(" inputs=${run.sent.len()} lost=$lost input-to-frame=${ranks(mut drawn)}")
     }
-    let skipped = missed(gaps)
-    line.push(" frames=${run.shots.len()} interval=${ranks(mut gaps)} missed=$skipped")
+    line.push(" frames=${run.shots.len()}")
+    if run.sent.len() != LETTERS {
+        let skipped = missed(gaps)
+        line.push(" interval=${ranks(mut gaps)} missed=$skipped")
+    }
     let cpu = run.cpu_ms*1000/run.wall_ms
     let rss = (std.perf.rss_bytes() ?? 0)/1048576
     std.sys.Stdio.eprintln("$line cpu=${cpu/10}.${cpu%10}% rss=${rss}MiB")
@@ -140,7 +139,15 @@ priv fn tell(name: str, run: Run) needs { std.sys.Stdio } {
 
 /// The next input of a workload, through the window's native event queue. A letter,
 /// or ten points of a finger scroll, which is one band of the page's progress strip.
-priv fn stimulus(mut rig: Rig, load: Load, k: u64) -> bool needs { ui.WindowHost } {
+priv fn stimulus(mut rig: Rig, mut s: State, load: Load, k: u64) -> bool
+    needs { ui.WindowHost } {
+    if rig.bare {
+        s.scroll.phase = if k == 0 { .Begin } else { .Change }
+        let wheel = views.Command.Wheel(views.Wheel { x: 470, y: 290, dy: 10.0, precise: true })
+        let letter = text_command("a", false) ?? return false
+        web_input(mut s, 0, if load is .Typing { move letter } else { move wheel })
+        return true
+    }
     if load is .Typing { return post_input(mut rig, ui.engine.EV_TEXT, 0, 0, 97) }
     let phase: ui.ScrollPhase = if k == 0 { .Began } else { .Changed }
     let mods = ui.engine.pack_wheel_mods(ui.Mods {}, phase, .None, true)
@@ -154,7 +161,7 @@ priv fn drive_load(mut rig: Rig, mut s: State, load: Load, count: u64, pace_ns: 
     std.os.KqueueSys, ui.MacUnsafeHost, std.sys.Process
 } {
     let run = Run {}
-    let waiting: Option<Shot> = .None
+    let waiting: Option<u64> = .None
     let cpu = cpu_ms() ?? return .None
     let begin = std.sys.Clock.now()
     let last = begin
@@ -165,7 +172,7 @@ priv fn drive_load(mut rig: Rig, mut s: State, load: Load, count: u64, pace_ns: 
         let due = begin+run.sent.len()*pace_ns
         // Ends: each step sends one of at most `count` inputs.
         while run.sent.len() < count && now >= due {
-            if !stimulus(mut rig, load, run.sent.len()) { return .None }
+            if !stimulus(mut rig, mut s, load, run.sent.len()) { return .None }
             run.sent.push(due)
             due += pace_ns
             if run.sent.len() == count { last = now }
@@ -179,16 +186,22 @@ priv fn drive_load(mut rig: Rig, mut s: State, load: Load, count: u64, pace_ns: 
             return .Some(move run)
         }
         let wait = if waiting.is_some() { 0 } else if run.sent.len() < count {
-            (due.saturating_sub(now)+999999)/1000000
+            // Timers wake late by a fraction of their length, so approach the due time.
+            let left = due.saturating_sub(now)
+            if left < 2000000 {
+                std.sys.Clock.sleep(std.time.nanos(std.num.min(left, 200000)))
+                0u64
+            } else { left/2000000 }
         } else { 100 }
         if !step_rig(mut rig, mut s, wait) { return .None }
-        if waiting.take() is .Some(shot) {
-            run.shots.push(Shot { value: shot.value, accepted: shot.accepted, drawn: rig.drawn_ns })
-        }
+        if waiting.take() is .Some(value) { run.shots.push(Shot { value, drawn: rig.drawn_ns }) }
         if s.cards[0].dirty {
-            let accepted = std.sys.Clock.now()
-            if progress(s, rig, tag_of(load)) is .Some(value) {
-                waiting = .Some(Shot { value, accepted, drawn: 0 })
+            waiting = progress(s, rig, tag_of(load))
+            if rig.bare {
+                s.cards[0].dirty = false
+                if waiting.take() is .Some(value) {
+                    run.shots.push(Shot { value, drawn: std.sys.Clock.now() })
+                }
             }
         }
         bind_pending(mut s, rig.tabs, mut rig.runner)
@@ -231,36 +244,48 @@ priv fn speed(program: str) -> u8 needs {
     0
 }
 
-/// The article and heavy tabs stay loaded for the switch. The others close after their case.
+/// Each load runs against the bare Hub and in the window, in alternating order, on fresh pages. The
+/// window's article and heavy tabs stay loaded for the switch.
 priv fn speed_round(mut rig: Rig, mut s: State, round: u64) -> bool needs {
     hub_macos.Mach, views.Engine, std.sys.Clock, std.sys.Fs, std.sys.Net, ui.WindowHost,
     std.os.KqueueSys, ui.MacUnsafeHost, std.sys.Stdio, std.sys.Process
 } {
     let pages: Vec<(session.ItemId, u8)> = []
-    let (x, y) = (800i64*16, 300i64*16)
     for (name, load, count, pace) in [
         ("article", Load.Article, 360u64, PERIOD_NS), ("heavy", Load.Heavy, 360, PERIOD_NS),
-        ("animation", Load.Animation, 0, PERIOD_NS), ("typing", Load.Typing, 100, 40000000)
+        ("animation", Load.Animation, 0, PERIOD_NS), ("typing", Load.Typing, LETTERS, 40000000)
     ] {
-        if !load_page(mut rig, mut s, speed_page(load)) { return false }
-        // The first layout settles, then the pointer and focus go to the page.
-        let _ = drive_load(mut rig, mut s, load, 0, 1, 1000000000) ?? return false
-        if !post_input(mut rig, ui.engine.EV_MOVE, 0, x, y) { return false }
-        if load is .Typing {
-            if !post_input(mut rig, ui.engine.EV_DOWN, 0, x, y) { return false }
-            if !post_input(mut rig, ui.engine.EV_UP, 0, x, y) { return false }
+        for half in 0..2 {
+            let bare = (round+half)%2 == 0
+            if !settle_page(mut rig, mut s, load) { return false }
+            rig.bare = bare
+            let run = drive_load(mut rig, mut s, load, count, pace, 3000000000)
+            rig.bare = false
+            tell("$round $name ${if bare { "hub" } else { "window" }}", run ?? return false)
+            if load is .Article && !bare {
+                let idle = drive_load(mut rig, mut s, load, 0, 1, 3000000000) ?? return false
+                tell("$round idle", idle)
+            }
+            let item = s.snap.space.selected ?? return false
+            if bare || load is .Animation | .Typing { act(mut s, .RowClose { item }) }
+            else { pages.push((item, tag_of(load))) }
         }
-        let _ = drive_load(mut rig, mut s, load, 0, 1, 300000000) ?? return false
-        tell("$round $name", drive_load(mut rig, mut s, load, count, pace, 3000000000)
-            ?? return false)
-        if load is .Article {
-            tell("$round idle", drive_load(mut rig, mut s, load, 0, 1, 3000000000) ?? return false)
-        }
-        let item = s.snap.space.selected ?? return false
-        if load is .Animation | .Typing { act(mut s, .RowClose { item }) }
-        else { pages.push((item, tag_of(load))) }
     }
     speed_tabs(mut rig, mut s, round, pages)
+}
+
+/// Let the first layout pass, then give the page the pointer and focus.
+priv fn settle_page(mut rig: Rig, mut s: State, load: Load) -> bool needs {
+    hub_macos.Mach, views.Engine, std.sys.Clock, std.sys.Fs, std.sys.Net, ui.WindowHost,
+    std.os.KqueueSys, ui.MacUnsafeHost, std.sys.Process
+} {
+    if !load_page(mut rig, mut s, speed_page(load)) { return false }
+    let _ = drive_load(mut rig, mut s, load, 0, 1, 1000000000) ?? return false
+    let steps = [ui.engine.EV_MOVE, ui.engine.EV_DOWN, ui.engine.EV_UP]
+    for i in 0..(if load is .Typing { 3u64 } else { 1u64 }) {
+        if !post_input(mut rig, steps[i], 0, 800*16, 300*16) { return false }
+    }
+    drive_load(mut rig, mut s, load, 0, 1, 300000000).is_some()
 }
 
 /// Switch between two loaded tabs, then open new ones.
