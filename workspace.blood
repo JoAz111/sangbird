@@ -50,6 +50,7 @@ Workspace {
         "app/headless",
         "app/desktop",
         "platform/sandbox",
+        "services/views",
         "platform/sandbox_macos",
         "services/renderers",
         "app/renderer",

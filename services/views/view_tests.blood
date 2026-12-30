@@ -1,0 +1,28 @@
+/// Limits apply before parsing or retaining engine data.
+namespace views
+
+test "invalid scale, overflowing area and malformed title cannot cross the service" {
+    assert !valid_size(Size { width: 1, height: 1, scale_milli: 0 })
+    assert !valid_size(Size { width: std.u64.MAX, height: 2 })
+    assert !valid_size(Size { width: 8192, height: 8192 })
+    assert decode_title([0xff]).is_none()
+    assert decode_title([65, 0, 66]).is_none()
+    assert decode_title([65]) == .Some("A")
+}
+
+test "the isolated layer cannot fetch, type or scale its display list" {
+    provide { Isolated } {
+        let route = channel.Route { renderer: 1, document: 2 }
+        assert (try send(route, .Navigate("https://example.test/"))) is .Err(.Unsupported)
+        let text = Command.Text { marked: true, text: "x", start_utf16: 0, length_utf16: 0 }
+        assert (try send(route, move text)) is .Err(.Unsupported)
+        let size = Size { width: 8, height: 8, scale_milli: 2000 }
+        assert (try send(route, .Open(size))) is .Err(.Unsupported)
+        assert (try send(route, .Stop)) is .Err(.Unsupported)
+        assert (try send(route, .Focus(true))) is .Err(.Unsupported)
+        assert (try send(route, .Visible(false))) is .Err(.Unsupported)
+        assert (try send(route, .Back)) is .Err(.Unsupported)
+        assert (try send(route, .Forward)) is .Err(.Unsupported)
+        assert (try send(route, .Reload)) is .Err(.Unsupported)
+    }
+}

@@ -135,7 +135,8 @@ The checker validates this proposed graph separately. A row here grants no build
 app/headless         → browser/session, engine/page, services/compositor, services/images,
                        platform/fonts, platform/fonts_macos,
                        protocol/navigation, protocol/resources, protocol/display
-app/desktop          → browser/session, browser/shell, services/renderers, services/compositor,
+app/desktop          → browser/session, browser/shell, services/views, services/renderers,
+                       services/compositor,
                        platform/fonts, platform/fonts_macos,
                        platform/sandbox, platform/sandbox_macos, protocol/channel, protocol/identity,
                        browser/navigation, browser/policy, services/files, services/storage,
@@ -181,6 +182,7 @@ services/images      → protocol/resources, protocol/display
 services/fonts       → protocol/resources, protocol/display
 services/compositor  → protocol/display, platform/fonts, engine/fonts, engine/graphics
 services/renderers   → protocol/channel, protocol/display, protocol/resources, platform/sandbox
+services/views       → protocol/address, protocol/channel, protocol/display
 protocol/navigation  → protocol/identity, protocol/address
 protocol/resources   → protocol/identity, protocol/address
 protocol/display     → protocol/identity

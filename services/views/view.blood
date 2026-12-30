@@ -1,0 +1,192 @@
+/// The window chooses a provider. Only its host executes process effects or owns textures.
+namespace views
+
+pub const EVENTS_PER_TURN: u64 = 32
+pub const EVENTS_MAX: u64 = 64
+pub const TEXT_BYTES_MAX: u64 = 8192
+
+/// Pixel dimensions at the engine boundary. One point spans scale_milli / 1000 pixels.
+@derive(Copy, Eq)
+pub struct Size {
+    pub width: u64
+    pub height: u64
+    pub scale_milli: u64 = 1000
+}
+
+/// Check edges before multiplying so a hostile product cannot wrap into the budget.
+pub fn valid_size(size: Size) -> bool {
+    size.width > 0 && size.width <= 8192 && size.height > 0 && size.height <= 8192
+        && size.width * size.height <= 16777216
+        && size.scale_milli >= 1000 && size.scale_milli <= 4000
+}
+
+/// Check byte bounds before decoding a buffer owned by the transport.
+pub fn decode_title(bytes: [u8]) -> Option<str> {
+    if bytes.len > 1024 { return .None }
+    let text = std.text.from_utf8_slice(bytes) ?? return .None
+    if !printable(text) { return .None }
+    .Some(move text)
+}
+
+/// Metadata is a single line. Never reinterpret control bytes as trusted UI input.
+priv fn printable(text: str) -> bool {
+    for i in 0..text.len() {
+        if text.byte(i) < 32 || text.byte(i) == 127 { return false }
+    }
+    true
+}
+
+/// Require an absolute address with bounded serialization, even after percent encoding.
+priv fn valid_url(text: str) -> bool {
+    if text.len() > TEXT_BYTES_MAX || !printable(text) { return false }
+    let parsed = address.parse(text) ?? return false
+    parsed.href().len() <= TEXT_BYTES_MAX
+}
+
+@derive(Copy, Eq)
+pub enum Button { Move, Down, Up, Click }
+@derive(Copy, Eq)
+pub enum Cursor { Arrow, Hand, Text, Crosshair }
+@derive(Copy, Eq)
+pub enum Phase { None, Begin, Change, End, Cancel, Momentum }
+
+/// Navigation references an already authorized target. Tick advances offline page time.
+pub enum Command {
+    Open(Size), Close, Navigate(str), Back, Forward, Reload, Stop,
+    Resize { size: Size, viewport: u64 }, Visible(bool), Focus(bool),
+    Mouse { kind: Button, x: u64, y: u64, buttons: u8, modifiers: u8 },
+    Scroll { dx: i64, dy: i64, phase: Phase },
+    Key { code: u16, down: bool, modifiers: u8, repeat: bool },
+    Text { marked: bool, text: str, start_utf16: i32, length_utf16: i32 },
+    Tick(u64)
+}
+
+/// Effects returned to the trusted driver. A scripted operation needs no process.
+pub enum Dispatch { Launch, Retire, Write(channel.Message), Handled }
+@derive(Copy, Eq, Show)
+pub enum Failure { Unsupported, Invalid, Full }
+
+/// Display lists preserve atomic title/link publication for the isolated renderer.
+pub struct Paint {
+    pub frame: display.Frame
+    pub title: str = ""
+    pub deadline: u64 = std.u64.MAX
+    pub link: Option<str> = .None
+    pub viewport: u64 = 1
+}
+
+/// One occurrence on a browser-issued route. The frame token is never a native pointer.
+pub enum Update {
+    Painted(Paint), Frame { token: u64, size: Size, viewport: u64 },
+    Title(str), Address(str), Loading(bool), History { back: bool, forward: bool },
+    Cursor(Cursor), Crash
+}
+pub struct Event { pub route: channel.Route, pub update: Update }
+
+/// Only the adapter writes this bounded mailbox. Removal transfers payload ownership.
+pub struct Inbox { priv items: Vec<Event> = [] }
+
+/// Reserve the driver actions for the layer; both directions pass through checked wrappers.
+pub service Engine {
+    fn send(route: channel.Route, move command: Command) -> Dispatch fails { Failure }
+    fn next(mut inbox: Inbox) -> Option<Checked>
+}
+
+/// No operation gains permission to fetch an address in the isolated implementation.
+pub layer Isolated: Engine {
+    fn send(_route: channel.Route, move command: Command) -> Dispatch fails { Failure } {
+        match command {
+            .Open(size) => {
+                if !offline_size(size) { fail .Unsupported }
+                .Launch
+            }
+            .Close => .Retire
+            .Resize { size, .. } => {
+                if !offline_size(size) { fail .Unsupported }
+                .Write(.Resize { width: size.width, height: size.height })
+            }
+            .Mouse { kind, x, y, buttons, modifiers } => {
+                if kind != .Click || buttons != 1 || modifiers != 0 { fail .Unsupported }
+                .Write(.Input { x, y })
+            }
+            .Scroll { dx, dy, phase } => {
+                if dx != 0 || phase != .None { fail .Unsupported }
+                .Write(.Scroll(dy))
+            }
+            .Tick(ms) => .Write(.Tick(ms))
+            _ => fail .Unsupported
+        }
+    }
+    fn next(mut inbox: Inbox) -> Option<Checked> { take(mut inbox) }
+}
+
+/// The experiment rasterizes a CSS-pixel list. Retina text scaling stays in the host.
+priv fn offline_size(size: Size) -> bool {
+    size.scale_milli == 1000 && size.width * size.height <= display.PIXELS_MAX
+}
+
+/// The fixture supplies completions explicitly, including late ones. No synthetic auto-ack.
+pub layer Scripted: Engine {
+    fn send(_route: channel.Route, move _command: Command) -> Dispatch { .Handled }
+    fn next(mut inbox: Inbox) -> Option<Checked> { take(mut inbox) }
+}
+
+/// Check guest-independent input limits before handing the command to any provider.
+pub fn send(route: channel.Route, move command: Command) -> Dispatch needs { Engine }
+    fails { Failure } {
+    if route.renderer == 0 || route.document == 0 { fail .Invalid }
+    let valid = match command {
+        .Open(size) => valid_size(size)
+        .Resize { size, viewport } => valid_size(size) && viewport > 0
+        .Navigate(url) => valid_url(url)
+        .Mouse { x, y, buttons, modifiers, .. } =>
+            x < 8192 && y < 8192 && buttons < 8 && modifiers < 16
+        .Key { modifiers, .. } => modifiers < 16
+        .Text { text, length_utf16, .. } =>
+            text.len() <= TEXT_BYTES_MAX && length_utf16 >= 0 && !text.contains("\0")
+        _ => true
+    }
+    if !valid { fail .Invalid }
+    Engine.send(route, move command)?
+}
+
+/// Drop invalid payloads before retaining them, including nested display-list lengths.
+pub fn offer(mut inbox: Inbox, move event: Event) fails { Failure } {
+    if inbox.items.len() >= EVENTS_MAX { fail .Full }
+    if !valid(event) { fail .Invalid }
+    inbox.items.push(move event)
+}
+
+/// Only this package can seal an event, after admission through offer.
+pub struct Checked { priv event: Event }
+
+/// Transfer a checked event without copying the display list.
+pub fn take(mut inbox: Inbox) -> Option<Checked> {
+    let event = inbox.items.remove(0) ?? return .None
+    .Some(Checked { event })
+}
+
+/// The window rechecks routing and viewport after delivery.
+pub fn next(mut inbox: Inbox) -> Option<Event> needs { Engine } {
+    let .Some(value) = Engine.next(mut inbox) else { return .None }
+    .Some(move value.event)
+}
+
+/// Retained events need another turn even if no more host input arrives.
+pub fn pending(inbox: Inbox) -> bool { !inbox.items.is_empty() }
+
+/// Reject invalid metadata atomically with the pixels it describes.
+priv fn valid(event: Event) -> bool {
+    if event.route.renderer == 0 || event.route.document == 0 { return false }
+    match event.update {
+        .Painted(p) => {
+            if p.viewport == 0 || p.title.len() > 1024 || !printable(p.title) { return false }
+            if p.link is .Some(link) && link.len() > 4096 { return false }
+            (try display.validate(p.frame)) is .Ok(_)
+        }
+        .Frame { token, size, viewport } => token > 0 && viewport > 0 && valid_size(size)
+        .Title(title) => title.len() <= 1024 && printable(title)
+        .Address(url) => valid_url(url)
+        _ => true
+    }
+}

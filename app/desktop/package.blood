@@ -32,5 +32,6 @@ Package {
         }
         Dep { name: "ui.app", source: .Blood, caps: [], allow_ffi: true }
         Dep { name: "ui.tokens", source: .Blood, caps: [] }
+        Dep { name: "views", caps: [] }
     ]
 }

@@ -1,0 +1,11 @@
+/// Host-independent window commands and bounded engine replies.
+Package {
+    name: "views"
+    version: "0.0.1"
+    caps: []
+    deps: [
+        Dep { name: "address", caps: [] }
+        Dep { name: "channel", caps: [] }
+        Dep { name: "display", caps: [] }
+    ]
+}

@@ -81,7 +81,7 @@ priv fn app_members() -> Vec<Member> {
                 "font_store", "fonts_macos",
                 "identity", "navigation", "network", "policy", "renderers", "resources",
                 "sandbox", "sandbox_macos", "session", "shell",
-                "storage", "transport", "ui", "ui.app", "ui.tokens",
+                "storage", "transport", "ui", "ui.app", "ui.tokens", "views",
             ],
             // Two threads read fonts and draw pages so that the window never waits for either.
             caps: "Clock Env Fs Net Process Scheduler Stdio", program: true, symbols: .Some([])
@@ -176,6 +176,7 @@ priv fn policy() -> Vec<Member> {
 priv fn renderer_members() -> Vec<Member> {
     [
         Member { path: "platform/sandbox", name: "sandbox" },
+        Member { path: "services/views", name: "views", deps: ["address", "channel", "display"] },
         Member {
             path: "platform/sandbox_macos", name: "sandbox_macos", deps: ["sandbox"],
             symbols: .Some([
