@@ -28,7 +28,7 @@ and grants. Review each new external dependency separately.
 
 | Step | What makes it fail |
 |---|---|
-| Git inventory | A non-regular file, file over 1 MiB, disallowed source, private data pattern, unowned source, wrong namespace, missing manifest, unexpected grant or stale exception. The inventory includes untracked, non-ignored files. |
+| Git inventory | A non-regular file, file over 1 MiB, disallowed source, a picture outside `assets/` and `docs/images/` or with camera notes inside, private data pattern, unowned source, wrong namespace, missing manifest, unexpected grant or stale exception. The inventory includes untracked, non-ignored files. |
 | Source rules | A Blood line over 100 characters, function over 70 lines, file over 400 lines, unstated loop termination, self-call, combined assertion, discarded error, prohibited host API in pure code or insufficient assertions. See [the rules](../tools/check/rules.blood). |
 | Architecture and authority | A bad proposal, dependency cycle, forbidden layer, unexpected toolchain, manifest or lock. Compiler `pkg info` must agree with workspace policy. `tools/models` is the sole permitted consumer of the pinned, capability-free `verify` leaf. |
 | Compiler | `blood check` must succeed. `map --all --json` must cover the working source files and the locked package. Direct `show --callers --kind all` reports must match the requested names, files, kinds and counts. Undeclared references, cross-package access to private namespaces and cyclic function references fail. |

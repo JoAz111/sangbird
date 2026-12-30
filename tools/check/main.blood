@@ -68,6 +68,10 @@ priv fn inspect_all(
         }
         present.push(path.clone())
         found.append_move(inspect_path(path))
+        if may_be_picture(path) {
+            found.append_move(inspect_picture(path, std.sys.Fs.read(path)?))
+            continue
+        }
         let text = std.sys.Fs.read_text(path)?
         if path == EXCEPTIONS { excuses = text.clone() }
         if path == "package.lock" { lock = compact(text) }
