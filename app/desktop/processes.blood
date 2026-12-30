@@ -20,15 +20,29 @@ priv fn locate(s: State, child: renderers.Live) -> Option<u64> {
 /// Spawn at most one child per newly prepared card. Unsupported platforms fail closed.
 priv fn start_child(mut card: Card, mut pool: Vec<renderers.Live>, program: str)
     needs { std.sys.Process, sandbox.Guard } {
-    provide { Bitmap } { spawn_card(mut card, mut pool, program) }
+    provide { Bitmap, views.Isolated } { spawn_card(mut card, mut pool, program) }
 }
 
 /// Only a scoped read descriptor crosses spawn, including when the launch fails.
 priv fn spawn_card(mut card: Card, mut pool: Vec<renderers.Live>, program: str)
-    needs { std.sys.Process, sandbox.Guard, Typography } {
+    needs { std.sys.Process, sandbox.Guard, Typography, views.Engine } {
     let .Some(data) = card.html.take() else { return }
     let endpoint = card.endpoint ?? return
     let .Some(key) = card.source else { return }
+    let size = views.Size { width: key.width, height: key.height }
+    match try views.send(endpoint, .Open(size)) {
+        .Ok(.Launch) => {}
+        .Ok(.Handled) => {
+            if !((try views.send(endpoint, .Navigate(key.url.clone()))) is .Ok(.Handled)) {
+                failed(mut card)
+            }
+            return
+        }
+        _ => {
+            failed(mut card)
+            return
+        }
+    }
     if program.is_empty() {
         failed(mut card)
         return
@@ -63,7 +77,8 @@ priv fn commit_page(mut s: State, pane: u64, mut ids: navigation.Routes) -> bool
 
 /// All visual and navigation events are discarded together if validation fails.
 priv fn publish_frame(mut s: State, pane: u64, mut ids: navigation.Routes,
-    move reply: renderers.Reply) -> bool needs { font_store.Installed, Typography } {
+    move reply: views.Paint) -> bool needs { font_store.Installed, Typography } {
+    if !fits(s.cards[pane], reply) { return true }
     if Typography.enabled() {
         let route = s.cards[pane].endpoint ?? return false
         let work = Work.Draw {
@@ -85,7 +100,8 @@ priv fn publish_frame(mut s: State, pane: u64, mut ids: navigation.Routes,
 
 /// Only the matching document may publish title, navigation and pixels together.
 priv fn present_surface(mut s: State, pane: u64, mut ids: navigation.Routes,
-    move reply: renderers.Reply, move surface: compositor.Surface) -> bool {
+    move reply: views.Paint, move surface: compositor.Surface) -> bool {
+    if !fits(s.cards[pane], reply) { return true }
     if !commit_page(mut s, pane, mut ids) { return false }
     if s.cards[pane].revision != .Some(reply.frame.revision) || s.cards[pane].moved {
         s.cards[pane].surface = .Some(move surface)
@@ -106,13 +122,12 @@ priv fn present_surface(mut s: State, pane: u64, mut ids: navigation.Routes,
 }
 
 /// One bounded transport poll per card per turn. Never wait for a second message.
-priv fn advance(mut s: State, pane: u64, mut ids: navigation.Routes, mut child: renderers.Live)
-    -> bool needs { std.sys.Fs, std.sys.Clock, sandbox.Monitor, font_store.Installed, Typography } {
+priv fn advance(mut s: State, pane: u64, mut child: renderers.Live)
+    -> bool needs { std.sys.Fs, std.sys.Clock, sandbox.Monitor, Typography } {
     if s.cards[pane].drawing {
         let resident = sandbox.Monitor.resident(renderers.pid(child)) ?? return false
         return resident <= renderers.RESIDENT_BYTES_MAX
     }
-    if !renderers.submit(mut child, mut s.cards[pane].queue) { return false }
     let event = renderers.supervised(mut child, std.sys.Clock.now()) ?? return false
     match event {
         .Font(id) => {
@@ -126,9 +141,14 @@ priv fn advance(mut s: State, pane: u64, mut ids: navigation.Routes, mut child: 
             (try renderers.answer(mut child, d.slot, move body)) is .Ok(_)
         }
         .Painted(reply) => {
-            let ok = publish_frame(mut s, pane, mut ids, move reply)
-            if !s.cards[pane].drawing && renderers.settled(child) { s.cards[pane].moved = false }
-            ok
+            // Stop-and-wait: the reply predates every resize still awaiting dispatch.
+            if renderers.resizing(child.queue) { return true }
+            let route = s.cards[pane].endpoint ?? return false
+            let renderers.Reply { frame, title, deadline, link, wire: _ } = move reply
+            let viewport = s.cards[pane].viewport
+            let paint = views.Paint { frame, title, deadline, link, viewport }
+            let item = views.Event { route, update: .Painted(move paint) }
+            (try views.offer(mut s.inbox, move item)) is .Ok(_)
         }
         .Pending | .Idle => true
         .Closed => false
@@ -140,16 +160,22 @@ priv fn pump(mut s: State, mut ids: navigation.Routes, mut pool: Vec<renderers.L
     program: str) -> bool needs {
     std.sys.Process, sandbox.Guard, sandbox.Monitor, std.sys.Fs, std.sys.Clock
 } {
-    provide { font_store.Memory([]), Bitmap } { host_pump(mut s,mut ids,mut pool,program) }
+    provide { font_store.Memory([]), Bitmap, views.Isolated } {
+        host_pump(mut s,mut ids,mut pool,program)
+    }
 }
 
 /// Retire obsolete routes before dispatch. Walk backwards so removal cannot skip a child.
 priv fn host_pump(mut s: State, mut ids: navigation.Routes, mut pool: Vec<renderers.Live>,
     program: str) -> bool needs {
-    Typography,
+    Typography, views.Engine,
     std.sys.Process, sandbox.Guard, sandbox.Monitor, std.sys.Fs, std.sys.Clock, font_store.Installed
 } {
-    for i in 0..s.cards.len() { spawn_card(mut s.cards[i], mut pool, program) }
+    reconcile_routes(mut s)
+    for i in 0..s.cards.len() {
+        spawn_card(mut s.cards[i], mut pool, program)
+        if !flush_input(mut s.cards[i], mut pool) { failed(mut s.cards[i]) }
+    }
     for _ in 0..4 {
         let item = Typography.take() ?? break
         complete_job(mut s, mut ids, mut pool, move item)
@@ -159,7 +185,7 @@ priv fn host_pump(mut s: State, mut ids: navigation.Routes, mut pool: Vec<render
     for back in 0..count {
         let i = count - back - 1
         if locate(s, pool[i]) is .Some(pane) {
-            if advance(mut s, pane, mut ids, mut pool[i]) { continue }
+            if advance(mut s, pane, mut pool[i]) { continue }
             failed(mut s.cards[pane])
         }
         if !renderers.retire(mut pool[i]) {
@@ -169,6 +195,13 @@ priv fn host_pump(mut s: State, mut ids: navigation.Routes, mut pool: Vec<render
         let child = pool.swap_remove(i) ?? continue
         let _ = renderers.dispose(move child)
     }
+    let changed = drain_events(mut s, mut ids)
+    for i in 0..pool.len() {
+        if !renderers.settled(pool[i]) { continue }
+        let pane = locate(s, pool[i]) ?? continue
+        if !s.cards[pane].drawing { s.cards[pane].moved = false }
+    }
+    if changed { return true }
     for card in s.cards { if card.dirty { return true } }
     retiring
 }
@@ -177,7 +210,7 @@ priv fn host_pump(mut s: State, mut ids: navigation.Routes, mut pool: Vec<render
 /// presentation turns, leaving texture upload and screenshot ownership with capture.
 priv fn prepare_capture(mut s: State, mut ids: navigation.Routes, mut pool: Vec<renderers.Live>,
     program: str) -> bool needs {
-    Typography,
+    Typography, views.Engine,
     std.sys.Process, sandbox.Guard, sandbox.Monitor, std.sys.Fs, std.sys.Clock, std.sys.Net,
     font_store.Installed
 } {

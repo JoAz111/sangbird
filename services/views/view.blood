@@ -86,6 +86,9 @@ pub struct Event { pub route: channel.Route, pub update: Update }
 /// Only the adapter writes this bounded mailbox. Removal transfers payload ownership.
 pub struct Inbox { priv items: Vec<Event> = [] }
 
+/// Each window owns its own event credit.
+pub fn inbox() -> Inbox { Inbox {} }
+
 /// Reserve the driver actions for the layer; both directions pass through checked wrappers.
 pub service Engine {
     fn send(route: channel.Route, move command: Command) -> Dispatch fails { Failure }

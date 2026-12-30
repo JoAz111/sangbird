@@ -6,12 +6,12 @@ namespace desktop
 priv struct FontRange { id: u64, start: u64 = 0, length: u64 = 0, original: u64 = 0 }
 priv enum Work {
     Read(u64)
-    Draw { reply: renderers.Reply, cache: Option<compositor.FontCache>, retina: bool }
+    Draw { reply: views.Paint, cache: Option<compositor.FontCache>, retina: bool }
 }
 priv struct Job { route: channel.Route, work: Work }
 priv enum Finished {
     Read(FontRange)
-    Draw { reply: renderers.Reply, cache: compositor.FontCache, surface: compositor.Surface }
+    Draw { reply: views.Paint, cache: compositor.FontCache, surface: compositor.Surface }
     Failed
 }
 priv struct Completion { route: channel.Route, result: Finished }
@@ -53,7 +53,7 @@ priv fn lookup_face(w: Worker, raw: font_store.Catalog, mut ranges: Vec<FontRang
 }
 
 /// The compositor receives only original system files selected by its own trusted catalog.
-priv fn draw_job(raw: font_store.Catalog, move reply: renderers.Reply,
+priv fn draw_job(raw: font_store.Catalog, move reply: views.Paint,
     move prior: Option<compositor.FontCache>, retina: bool) -> Finished
     needs { font_store.Installed } {
     let cache = prior ?? compositor.font_cache(raw)

@@ -306,17 +306,18 @@ priv fn drive(mut s: State, options: Options, mut ids: navigation.Routes, broker
     std.sys.Process, sandbox.Guard, sandbox_macos.Darwin, sandbox.Monitor,
     ui.WindowHost, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Net
 } {
-    provide { SystemFonts(broker) } { drive_fonts(mut s, options, mut ids) }
+    provide { SystemFonts(broker), views.Isolated } { drive_fonts(mut s, options, mut ids) }
 }
 
 /// The browser driver owns the process handles until the last surface is retired.
 priv fn drive_fonts(mut s: State, options: Options, mut ids: navigation.Routes) -> u8 needs {
-    font_store.Installed, Typography,
+    font_store.Installed, Typography, views.Engine,
     std.sys.Process, sandbox.Guard, sandbox_macos.Darwin, sandbox.Monitor,
     ui.WindowHost, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Net
 } {
     let pool = Vec.new_linear<renderers.Live>()
     defer shutdown(move pool)
+    defer close_views(mut s)
     let program = sandbox_macos.helper() ?? ""
     if options.screenshot is .Some(path) {
         s.view.scale = options.scale.to_f64()

@@ -93,6 +93,13 @@ priv struct Source {
 }
 
 priv struct Card {
+    viewport: u64 = 1
+    reported_url: str = ""
+    loading: bool = false
+    back: bool = false
+    forward: bool = false
+    cursor: views.Cursor = .Arrow
+    texture_token: Option<u64> = .None
     drawing: bool = false
     masks: Option<compositor.FontCache> = .None
     grant: Option<Authority> = .None

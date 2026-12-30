@@ -12,6 +12,17 @@ pub fn settled(live: Live) -> bool { live.phase is .Idle && live.queue.items.is_
 /// Report pending UI input without exposing the queue's storage.
 pub fn queued(queue: Queue) -> bool { !queue.items.is_empty() }
 
+/// The desktop provider translates one coalesced command at a time.
+pub fn take_command(mut queue: Queue) -> Option<channel.Message> {
+    .Some(queue.items.remove(0) ?? return .None)
+}
+
+/// A resize still behind the outstanding paint invalidates even an equal-size old frame.
+pub fn resizing(queue: Queue) -> bool {
+    for message in queue.items { if message is .Resize { .. } { return true } }
+    false
+}
+
 /// Transfer bounded pane input into the transport, preserving its coalescing barriers.
 pub fn submit(mut live: Live, mut queue: Queue) -> bool {
     for command in queue.items {

@@ -38,7 +38,7 @@ priv fn measure_page(b: Broker, html: str) -> bool needs {
     let start = std.sys.Clock.now()
     let before = (0u64, 0u64)
     let scrolled = false
-    provide { SystemFonts(b) } {
+    provide { SystemFonts(b), views.Isolated } {
         // Ends: two validated frames, process failure or the wall deadline.
         while std.sys.Clock.now() - start < 6000000000 {
             let _ = host_pump(mut s, mut ids, mut pool, "./out/renderer")
@@ -99,7 +99,7 @@ priv fn compare_fonts(path: str, broker: Broker, raw: font_store.Catalog) -> boo
         s.view.scale = scale.to_f64()
         let pool = Vec.new_linear<renderers.Live>()
         defer shutdown(move pool)
-        let ok = provide { SystemFonts(broker) } {
+        let ok = provide { SystemFonts(broker), views.Isolated } {
             prepare_capture(mut s, mut ids, mut pool, "./out/renderer")
         }
         if !ok { return false }

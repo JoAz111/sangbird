@@ -90,7 +90,7 @@ priv fn service(mut s: State, mut ids: navigation.Routes, mut pool: Vec<renderer
     program: str) -> bool needs {
     std.sys.Process, sandbox.Guard, sandbox.Monitor, std.sys.Fs, std.sys.Clock
 } {
-    provide { font_store.Memory([]), Bitmap } {
+    provide { font_store.Memory([]), Bitmap, views.Isolated } {
         host_service(mut s, mut ids, mut pool, program)
     }
 }
@@ -99,10 +99,10 @@ priv fn service(mut s: State, mut ids: navigation.Routes, mut pool: Vec<renderer
 priv fn host_service(mut s: State, mut ids: navigation.Routes, mut pool: Vec<renderers.Live>,
     program: str) -> bool needs {
     std.sys.Process, sandbox.Guard, sandbox.Monitor, std.sys.Fs, std.sys.Clock, Typography,
-    font_store.Installed
+    font_store.Installed, views.Engine
 } {
     let changed = host_pump(mut s, mut ids, mut pool, program)
-    s.polling = false
+    s.polling = views.pending(s.inbox)
     // A page process looks settled while a browser thread still draws its last frame.
     for c in s.cards { if c.drawing { s.polling = true } }
     for i in 0..pool.len() { if !renderers.settled(pool[i]) { s.polling = true } }

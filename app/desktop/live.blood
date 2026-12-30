@@ -13,6 +13,9 @@ priv fn resized(mut card: Card, key: Option<Source>) -> bool {
     let .Some(old) = card.source else { return false }
     let .Some(next) = key else { return false }
     if next.tab != old.tab || next.url != old.url { return false }
+    if card.viewport == std.u64.MAX { return false }
+    card.viewport += 1
+    card.texture_token = .None
     card.source = key.clone()
     enqueue(mut card, .Resize { width: next.width, height: next.height })
     true
@@ -82,6 +85,10 @@ priv fn repaint(mut card: Card, mut w: ui.Window) needs { ui.WindowHost } {
 /// Revoke publication and leave the tab's committed history intact.
 priv fn failed(mut card: Card) {
     card.endpoint = .None
+    card.texture_token = .None
+    card.pending = .None
+    card.drawing = false
+    card.queue = renderers.queue()
     card.html = .None
     card.surface = .None
     card.grant = .None
