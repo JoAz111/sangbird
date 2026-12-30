@@ -9,6 +9,8 @@ pub struct Options {
     quick: bool,
     @cli.Command(help: "Run the quick checks and require zero lint findings")
     fast: bool,
+    @cli.Command(help: "Check the experimental engine and its tools instead of Sangbird")
+    engine: bool,
     @cli.Command(help: "Repeat tests in changed files, alone and under load")
     flaky: bool,
     @cli.Command(help: "Compare the working tree with this revision (default HEAD)")
@@ -165,13 +167,29 @@ pub fn run(o: Options) -> bool needs {
     if o.quick { return true }
     if !blood_passes(["lint"])? { return false }
     if o.fast { return true }
-    // Desktop tests launch the page process that a user would run and a hostile stand-in.
+    if o.engine { return engine_passes(members)? }
+    if !blood_passes(tests(members, false))? { return false }
+    if !blood_passes(["run", "refs.main", "--", "--check"])? { return false }
+    if !blood_passes(["run", "goldens.main", "--", CHECKS])? { return false }
+    if !blood_passes(["run", "models.main"])? { return false }
+    if !blood_passes(["run", "scenarios.main"])? { return false }
+    std.sys.Stdio.write_out("\nThe engine was not checked. Add --engine to check it.\n")?
+    true
+}
+
+priv fn tests(members: Vec<Member>, engine: bool) -> Vec<str> {
+    let args: Vec<str> = ["test"]
+    args.append_move(half(members, engine))
+    args
+}
+
+/// Isolation tests launch the page process that a user would run and a hostile stand-in.
+priv fn engine_passes(members: Vec<Member>) -> bool needs {
+    std.sys.Env, std.sys.Process, std.sys.Stdio
+} fails { std.sys.IoError } {
     for name in ["renderer", "isolation"] {
         if !blood_passes(["build", "$name.main", "-o", "out/$name"])? { return false }
     }
-    if !blood_passes(["test"])? { return false }
-    if !blood_passes(["run", "refs.main", "--", "--check"])? { return false }
-    if !blood_passes(["run", "goldens.main"])? { return false }
-    if !blood_passes(["run", "models.main"])? { return false }
-    blood_passes(["run", "scenarios.main"])?
+    if !blood_passes(tests(members, true))? { return false }
+    blood_passes(["run", "goldens.main", "--", PAGES])?
 }

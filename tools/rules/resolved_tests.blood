@@ -111,6 +111,18 @@ test "native sources and prebuilt libraries stay out of workspace packages" {
     assert inspect_path("engine/js/README.md").is_empty()
 }
 
+/// Blood refuses this first since 0.0.28. Our own rule must hold without it.
+test "a reference to another package needs a declared dependency" {
+    let from = Member { path: "app/shop", name: "shop", deps: ["js"] }
+    let target = Symbol {
+        name: "js.scan", kind: "fn", file: "engine/js/lib.blood", sig: "pub fn scan()"
+    }
+    let to = Member { path: "engine/js", name: "js" }
+    assert boundary(from, to, target).is_none()
+    from.deps = []
+    assert boundary(from, to, target) == .Some(.Dependency)
+}
+
 /// The file decides, so a folder cannot publish a name through the package namespace.
 test "another package uses only what the root folder declares" {
     let from = Member { path: "app/shop", name: "shop", deps: ["js"] }

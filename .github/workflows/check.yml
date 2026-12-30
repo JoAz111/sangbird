@@ -40,40 +40,67 @@ jobs:
   linux:
     runs-on: ubuntu-24.04
     timeout-minutes: 120
+    env:
+      PART: ""
     steps: &full
       - id: started
         run: echo 'ran=yes' >> "$GITHUB_OUTPUT"
       - *checkout
       - *install
       - run: blood pkg fetch
-      - run: blood --frozen run check.main
+      - run: blood --frozen run check.main -- $PART
       - run: git diff --exit-code -- package.lock goldens
       - name: Repeat changed tests
-        if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+        if: ${{ !cancelled() && github.event_name == 'pull_request' && env.PART == '' }}
         timeout-minutes: 30
         run: blood --frozen run check.main -- --flaky --base HEAD^1
 
   mac:
     runs-on: macos-15
     timeout-minutes: 120
+    env:
+      PART: ""
+    outputs:
+      ran: ${{ steps.started.outputs.ran }}
+    steps: *full
+
+  # The experimental engine. The jobs above check Sangbird and what both share.
+  engine-linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      PART: --engine
+    steps: *full
+
+  engine-mac:
+    runs-on: macos-15
+    timeout-minutes: 120
+    env:
+      PART: --engine
     outputs:
       ran: ${{ steps.started.outputs.ran }}
     steps: *full
 
   mac-result:
-    needs: mac
+    needs: [mac, engine-mac]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 2
     steps:
       - name: Record Mac coverage
         env:
-          RESULT: ${{ needs.mac.result }}
-          RAN: ${{ needs.mac.outputs.ran }}
+          SANGBIRD: ${{ needs.mac.result }} ${{ needs.mac.outputs.ran }}
+          ENGINE: ${{ needs.engine-mac.result }} ${{ needs.engine-mac.outputs.ran }}
         run: |
-          if [ "$RAN" != yes ]; then RESULT=missing; fi
-          case "$RESULT" in
-            success) echo 'macOS: passed' >> "$GITHUB_STEP_SUMMARY" ;;
-            failure) echo 'macOS: failed' >> "$GITHUB_STEP_SUMMARY"; exit 1 ;;
-            *) echo '::error::macOS: not run'; echo 'macOS: not run' >> "$GITHUB_STEP_SUMMARY"; exit 1 ;;
-          esac
+          status=0
+          record() {
+            case "$2" in
+              'success yes') echo "macOS, $1: passed" >> "$GITHUB_STEP_SUMMARY" ;;
+              'failure yes') echo "macOS, $1: failed" >> "$GITHUB_STEP_SUMMARY"; status=1 ;;
+              *) echo "::error::macOS, $1: not run"
+                 echo "macOS, $1: not run" >> "$GITHUB_STEP_SUMMARY"; status=1 ;;
+            esac
+          }
+          record Sangbird "$SANGBIRD"
+          record engine "$ENGINE"
+          exit $status

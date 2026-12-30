@@ -37,11 +37,17 @@ priv fn compare(folder: str) -> bool needs { std.sys.Fs, std.sys.Stdio } fails {
     !paths.is_empty() && wrong == 0
 }
 
-/// A disagreement exits with 1. Malformed inputs and I/O errors exit with 2.
+/// Name one suite, or none for both. A disagreement exits with 1, unusable input with 2.
 pub fn main() -> u8 {
     provide { std.sys.Host } {
         try {
-            if compare(rules.CHECKS)? && compare(rules.PAGES)? { 0 } else { 1 }
+            let suites = std.os.args()
+            if suites.is_empty() { suites = [rules.CHECKS, rules.PAGES] }
+            for name in suites {
+                if name != rules.CHECKS && name != rules.PAGES { return stop("no suite $name") }
+                if !compare(name)? { return 1 }
+            }
+            0
         } catch {
             std.sys.IoError { path, .. } => stop("cannot read $path")
             std.Malformed { .. } => stop("malformed input")
