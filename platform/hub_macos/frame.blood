@@ -1,0 +1,139 @@
+/// A publication owns its attachment rights until superseded or closed.
+namespace hub_macos
+
+/// Only one set per view; an install replaces all prior associations.
+pub linear struct Stores {
+    priv packets: Vec<Packet> = []
+    priv page: u64 = 0
+    priv front: u32 = 0
+    priv presented: bool = false
+    priv retired: Vec<u32> = []
+}
+
+/// Empty state accepts no presentations until a complete install.
+pub fn stores() -> Stores { Stores {} }
+
+/// Drop even the unconsumed attachments on shutdown.
+pub fn dispose(move s: Stores) needs { Mach } {
+    let Stores { packets, .. } = move s
+    Vec.drain_with<Packet>(move packets) { move item => release(move item) }
+}
+
+/// Two equal-length vectors, one descriptor per shared image, unique bitmap IDs.
+priv fn installation(data: [u8], n: u64) -> bool { vectors(data, n, 24) }
+
+/// Incremental additions omit the page ID.
+priv fn vectors(data: [u8], n: u64, at: u64) -> bool {
+    if n < 1 || n > 8 || data.len != at+8+n*4 { return false }
+    if std.bytes.load_u32_le(data, at).to_u64() != n { return false }
+    if std.bytes.load_u32_le(data, at+4+n*4).to_u64() != n { return false }
+    for i in 0..n {
+        let id = std.bytes.load_u32_le(data, at+4+i*4)
+        for j in 0..i { if std.bytes.load_u32_le(data, at+4+j*4) == id { return false } }
+    }
+    true
+}
+
+/// Keep the kernel message intact so Mach destroys its rights exactly once.
+pub fn install(mut s: Stores, move msg: Packet) -> bool needs { Mach } {
+    if !installation(msg.data, msg.count) {
+        release(move msg)
+        return false
+    }
+    clear(mut s)
+    s.page = std.bytes.load_u64_le(msg.data, 16)
+    s.front = std.bytes.load_u32_le(msg.data, 28)
+    s.presented = false
+    s.packets.push(move msg)
+    true
+}
+
+/// Drop the bounded publication and any extra stores together.
+pub fn clear(mut s: Stores) needs { Mach } {
+    for _ in 0..8 {
+        let .Ok(old) = try s.packets.pop() else { break }
+        release(move old)
+    }
+    s.presented = false
+    s.retired = []
+}
+
+/// Keep at most eight publications including additions during rapid repaints.
+pub fn extend_stores(mut s: Stores, move msg: Packet) -> bool needs { Mach } {
+    let valid = !s.packets.is_empty() && s.packets.len() < 8 && vectors(msg.data, msg.count, 16)
+    if valid {
+        for i in 0..msg.count {
+            if port(s, std.bytes.load_u32_le(msg.data, 20+i*4)).is_some() { valid = false }
+        }
+    }
+    if !valid {
+        release(move msg)
+        return false
+    }
+    s.packets.push(move msg)
+    true
+}
+
+/// Retired descriptors remain owned by the bounded batch but cannot be looked up.
+pub fn retire(mut s: Stores, data: [u8]) -> bool {
+    if data.len < 20 { return false }
+    let n = std.bytes.load_u32_le(data, 16).to_u64()
+    if n+s.retired.len() > 64 || data.len != 20+n*4 { return false }
+    for i in 0..n { s.retired.push(std.bytes.load_u32_le(data, 20+i*4)) }
+    true
+}
+
+/// Match only a known attachment of this publication.
+priv fn port(s: Stores, id: u32) -> Option<u32> {
+    if s.retired.contains(id) { return .None }
+    for k in 0..s.packets.len() {
+        let at = if k == 0 { 28u64 } else { 20u64 }
+        for i in 0..s.packets[k].count {
+            if std.bytes.load_u32_le(s.packets[k].data, at+4*i) == id {
+                return .Some(std.bytes.load_u32_le(s.packets[k].raw, 28+12*i))
+            }
+        }
+    }
+    .None
+}
+
+/// Return the previous front after the last read, as in RemoteView.cpp:284–290.
+pub fn present(p: Ports, mut s: Stores, data: [u8], w: u32, h: u32) -> bool needs { Mach } {
+    if data.len != 44 || std.bytes.load_u64_le(data, 16) != s.page { return false }
+    if std.bytes.load_u32_le(data, 28) != w || std.bytes.load_u32_le(data, 32) != h {
+        return false
+    }
+    if std.bytes.load_u64_le(data, 36) != std.f64.to_bits(1.0) { return false }
+    let id = std.bytes.load_u32_le(data, 24)
+    if port(s, id).is_none() || id == s.front { return false }
+    let reply = encode_release_backing_store(s.page, s.front)
+    s.front = id
+    s.presented = true
+    send(p, reply)
+}
+
+/// Copy only the visible BGRA rows of an accepted front under a read lock.
+pub fn pixels(s: Stores, data: [u8], w: u64, h: u64) -> Option<Vec<u8>> needs { Mach } {
+    if data.len != 36 || !s.presented || std.bytes.load_u32_le(data, 16) != s.front {
+        return .None
+    }
+    if w == 0 || h == 0 || w > 4096 || h > 4096 { return .None }
+    if std.os.target() is .MacOs {
+        let surface = Mach.lookup(port(s, s.front) ?? return .None)
+        if surface == 0 { return .None }
+        defer Mach.drop_surface(surface)
+        if Mach.width(surface) < w || Mach.height(surface) < h { return .None }
+        let stride = Mach.stride(surface)
+        if stride < w*4 || stride > 65536 || Mach.size(surface) < stride*h { return .None }
+        if Mach.format(surface) != 0x42475241 || Mach.lock(surface, 1, 0) != 0 { return .None }
+        defer { let _ = Mach.unlock(surface, 1, 0) }
+        let base = Mach.base(surface)
+        if base == 0 { return .None }
+        let bytes = Vec.filled<u8>(w*h*4, 0)
+        for y in 0..h {
+            let _ = Mach.copy(mut bytes[y*w*4..(y+1)*w*4], base+y*stride, w*4)
+        }
+        return .Some(move bytes)
+    }
+    .None
+}

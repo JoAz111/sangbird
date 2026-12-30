@@ -1,0 +1,236 @@
+/// Native calls stay private to this transport.
+namespace hub_macos
+
+pub extern service Mach {
+    @target(os: "macos")
+    priv fn pid() -> i32 = "getpid";
+    @target(os: "macos")
+    priv fn task() -> u32 = "mach_task_self";
+    @target(os: "macos")
+    priv fn special(t: u32, which: i32, @ptr mut out: [u32]) -> i32 = "task_get_special_port";
+    @target(os: "macos")
+    priv fn register(bp: u32, @ptr name: [u8], port: u32) -> i32 = "bootstrap_register";
+    @target(os: "macos")
+    priv fn allocate(t: u32, kind: i32, @ptr mut out: [u32]) -> i32 = "mach_port_allocate";
+    @target(os: "macos")
+    priv fn insert(t: u32, port: u32, right: u32, kind: u32) -> i32 = "mach_port_insert_right";
+    @target(os: "macos")
+    priv fn drop_send(t: u32, port: u32) -> i32 = "mach_port_deallocate";
+    @target(os: "macos")
+    priv fn refs(t: u32, port: u32, kind: i32, delta: i32) -> i32 = "mach_port_mod_refs";
+    @target(os: "macos")
+    priv fn message(@ptr mut bytes: [u8], flags: i32, sent: u32, capacity: u32,
+        port: u32, timeout_ms: u32, notify: u32) -> i32 = "mach_msg";
+    @target(os: "macos")
+    priv fn destroy(@ptr mut bytes: [u8]) = "mach_msg_destroy";
+    @target(os: "macos")
+    priv fn copy(@ptr mut dst: [u8], addr: u64, n: u64) -> u64 = "memcpy";
+    @target(os: "macos")
+    priv fn lookup(port: u32) -> u64 = "IOSurfaceLookupFromMachPort";
+    @target(os: "macos")
+    priv fn width(s: u64) -> u64 = "IOSurfaceGetWidth";
+    @target(os: "macos")
+    priv fn height(s: u64) -> u64 = "IOSurfaceGetHeight";
+    @target(os: "macos")
+    priv fn stride(s: u64) -> u64 = "IOSurfaceGetBytesPerRow";
+    @target(os: "macos")
+    priv fn size(s: u64) -> u64 = "IOSurfaceGetAllocSize";
+    @target(os: "macos")
+    priv fn format(s: u64) -> u32 = "IOSurfaceGetPixelFormat";
+    @target(os: "macos")
+    priv fn base(s: u64) -> u64 = "IOSurfaceGetBaseAddress";
+    @target(os: "macos")
+    priv fn lock(s: u64, flags: u32, seed: u64) -> i32 = "IOSurfaceLock";
+    @target(os: "macos")
+    priv fn unlock(s: u64, flags: u32, seed: u64) -> i32 = "IOSurfaceUnlock";
+    @target(os: "macos")
+    priv fn drop_surface(s: u64) = "CFRelease";
+}
+
+/// Linear owner of the listener and both ends until bootstrap transfers one receive right.
+pub linear struct Ports {
+    priv server: u32
+    priv incoming: u32
+    priv outgoing: u32
+    priv handed: bool = false
+}
+
+/// Authenticate the requesting child with its kernel trailer, never an in-band PID.
+pub fn pid() -> u32 needs { Mach } {
+    if std.os.target() is .MacOs { return Mach.pid().to_u32() }
+    0
+}
+
+/// Receive rights are released separately from any local send references.
+priv fn receive_right() -> u32 needs { Mach } {
+    if std.os.target() is .MacOs {
+        let out: [u32; 1] = [0]
+        if Mach.allocate(Mach.task(), 1, mut out) == 0 { return out[0] }
+    }
+    0
+}
+
+/// End sends first; leave the receive port alive while the Hub drains queued events.
+pub fn disconnect(mut p: Ports) needs { Mach } {
+    if std.os.target() is .MacOs && p.handed && p.outgoing != 0 {
+        let _ = Mach.drop_send(Mach.task(), p.outgoing)
+        p.outgoing = 0
+    }
+}
+
+/// Release every right still owned by the client, including on setup failure.
+pub fn close(move ports: Ports) needs { Mach } {
+    let Ports { server, incoming, outgoing, handed } = move ports
+    if std.os.target() is .MacOs {
+        let task = Mach.task()
+        if server != 0 { let _ = Mach.refs(task, server, 1, -1) }
+        if incoming != 0 { let _ = Mach.refs(task, incoming, 1, -1) }
+        if outgoing != 0 {
+            if !handed { let _ = Mach.refs(task, outgoing, 1, -1) }
+            let _ = Mach.drop_send(task, outgoing)
+        }
+    }
+}
+
+/// Register a fresh server for just this run. No lookup of existing UI connections.
+pub fn listen(name: str) -> Ports needs { Mach } fails { std.Malformed } {
+    let p = Ports { server: receive_right(), incoming: receive_right(), outgoing: receive_right() }
+    errdefer close(move p)
+    if std.os.target() is .MacOs {
+        if name.len() > 127 || name.contains("\0") { fail std.Malformed { at: 1 } }
+        if p.server == 0 || p.incoming == 0 || p.outgoing == 0 { fail std.Malformed { at: 2 } }
+        let task = Mach.task()
+        if Mach.insert(task, p.outgoing, p.outgoing, 20) != 0 { fail std.Malformed { at: 3 } }
+        let bp: [u32; 1] = [0]
+        if Mach.special(task, 4, mut bp) != 0 { fail std.Malformed { at: 4 } }
+        defer { let _ = Mach.drop_send(task, bp[0]) }
+        let bytes = std.bytes.of_str(name)
+        bytes.push(0)
+        if Mach.register(bp[0], bytes, p.server) != 0 { fail std.Malformed { at: 5 } }
+        return move p
+    }
+    fail std.Malformed { at: 0 }
+}
+
+/// mach.rs:1415–1476. Audit trailer begins at byte 40 of this fixed-size request.
+priv fn request(bytes: [u8], child: u32) -> bool {
+    if bytes.len < 92 || std.bytes.load_u32_le(bytes, 4) != 40 { return false }
+    let bits = std.bytes.load_u32_le(bytes, 0)
+    if (bits & 0x80001f1f) != 0x80001112 { return false }
+    if std.bytes.load_u32_le(bytes, 20) != 0x1234cafe { return false }
+    if std.bytes.load_u32_le(bytes, 24) != 1 { return false }
+    if std.bytes.load_u32_le(bytes, 36) >> 16 != 17 { return false }
+    if std.bytes.load_u32_le(bytes, 44) < 52 { return false }
+    child != 0 && std.bytes.load_u32_le(bytes, 80) == child
+}
+
+/// Move the reply right and the child's receive right; make a send right to our inbox.
+pub fn connect(mut p: Ports, child: u32) -> i32 needs { Mach } {
+    if std.os.target() is .MacOs {
+        if p.handed { return -1 }
+        let buf = Vec.filled<u8>(128, 0)
+        let rc = Mach.message(mut buf, 0x03000102, 0, 128, p.server, 10000, 0)
+        if rc != 0 { return rc }
+        defer Mach.destroy(mut buf)
+        if !request(buf, child) { return -2 }
+        let data = Vec.filled<u8>(52, 0)
+        std.bytes.store_u32_le_slice(mut data, 0, 0x80000012)
+        std.bytes.store_u32_le_slice(mut data, 4, 52)
+        std.bytes.store_u32_le_slice(mut data, 8, std.bytes.load_u32_le(buf, 8))
+        std.bytes.store_u32_le_slice(mut data, 20, 0x4950c002)
+        std.bytes.store_u32_le_slice(mut data, 24, 2)
+        std.bytes.store_u32_le_slice(mut data, 28, p.outgoing)
+        std.bytes.store_u32_le_slice(mut data, 36, 16 << 16)
+        std.bytes.store_u32_le_slice(mut data, 40, p.incoming)
+        std.bytes.store_u32_le_slice(mut data, 48, 20 << 16)
+        let result = Mach.message(mut data, 17, 52, 0, 0, 100, 0)
+        if result == 0 {
+            std.bytes.store_u32_le_slice(mut buf, 8, 0)
+            p.handed = true
+        }
+        return result
+    }
+    -3
+}
+
+/// Only small, attachment-free UI requests are needed for the proof.
+pub fn send(p: Ports, bytes: [u8]) -> bool needs { Mach } {
+    if std.os.target() is .MacOs {
+        if !p.handed || bytes.len < 8 || bytes.len > 4068 { return false }
+        let size = ((28 + bytes.len + 3) / 4) * 4
+        let data = Vec.filled<u8>(size, 0)
+        std.bytes.store_u32_le_slice(mut data, 0, 19)
+        std.bytes.store_u32_le_slice(mut data, 4, size.to_u32())
+        std.bytes.store_u32_le_slice(mut data, 8, p.outgoing)
+        std.bytes.store_u32_le_slice(mut data, 20, 0x4950c002)
+        std.bytes.store_u32_le_slice(mut data, 24, bytes.len.to_u32())
+        for i in 0..bytes.len { data[28 + i] = bytes[i] }
+        return Mach.message(mut data, 17, size.to_u32(), 0, 0, 100, 0) == 0
+    }
+    false
+}
+
+/// Keep all received rights in the kernel message until the caller finishes reading.
+pub linear struct Packet {
+    priv raw: Vec<u8>
+    pub data: Vec<u8>
+    priv count: u64
+}
+
+/// Includes ignored packets, header rights, port descriptors and out-of-line mappings.
+pub fn release(move packet: Packet) needs { Mach } {
+    let Packet { raw, data: _, count: _ } = move packet
+    if std.os.target() is .MacOs { Mach.destroy(mut raw) }
+}
+
+/// Bound descriptors and payload length before touching kernel-transferred memory.
+priv fn unpack(mut packet: Packet) -> bool needs { Mach } {
+    let raw = packet.raw.view_of()
+    let size = std.bytes.load_u32_le(raw, 4).to_u64()
+    if size < 28 || size > raw.len { return false }
+    let id = std.bytes.load_u32_le(raw, 20)
+    let offset = 24u64
+    if (std.bytes.load_u32_le(raw, 0) & 0x80000000) != 0 {
+        let n = std.bytes.load_u32_le(raw, 24).to_u64()
+        if n == 0 || n > 65 { return false }
+        let count = if id == 0x4950c001 { n - 1 } else { n }
+        offset = 28 + 12 * count
+        if offset > size { return false }
+        for i in 0..count {
+            if std.bytes.load_u32_le(raw, 36 + 12*i) >> 16 != 17 { return false }
+        }
+        packet.count = count
+        if id == 0x4950c001 && std.os.target() is .MacOs {
+            if offset + 16 != size || raw[offset+11] != 1 { return false }
+            let length = std.bytes.load_u32_le(raw, offset+12).to_u64()
+            let addr = std.bytes.load_u64_le(raw, offset)
+            if addr == 0 || length < 8 || length > 1048576 { return false }
+            packet.data = Vec.filled<u8>(length, 0)
+            let _ = Mach.copy(mut packet.data, addr, length)
+            return true
+        }
+    }
+    if id != 0x4950c002 || offset + 4 > size { return false }
+    let length = std.bytes.load_u32_le(raw, offset).to_u64()
+    if length < 8 || offset + 4 + length > size { return false }
+    packet.data = std.slice.to_vec(raw[offset+4..offset+4+length])
+    true
+}
+
+/// One receive per call. A timeout is distinct from malformed or closed transport.
+pub fn receive(p: Ports, timeout_ms: u32) -> Option<Packet> needs { Mach }
+    fails { std.Malformed } {
+    if std.os.target() is .MacOs {
+        let raw = Vec.filled<u8>(65536, 0)
+        let rc = Mach.message(mut raw, 258, 0, 65536, p.incoming, timeout_ms, 0)
+        if rc == 0x10004003 { return .None }
+        if rc != 0 { fail std.Malformed { at: 10 } }
+        let packet = Packet { raw, count: 0, data: [] }
+        if !unpack(mut packet) {
+            release(move packet)
+            fail std.Malformed { at: 11 }
+        }
+        return .Some(move packet)
+    }
+    fail std.Malformed { at: 0 }
+}

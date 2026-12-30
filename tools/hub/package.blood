@@ -1,0 +1,9 @@
+/// Installed Ladybird smoke test with an ephemeral profile.
+Package {
+    name: "hub"
+    version: "0.0.1"
+    entry: "hub.main"
+    caps: [.Clock, .Env, .Fs, .Process, .Stdio]
+    ffi: Ffi { symbols: [] }
+    deps: [Dep { name: "hub_macos", caps: [], allow_ffi: true }]
+}

@@ -169,6 +169,7 @@ priv fn policy() -> Vec<Member> {
     rows.append_move(app_members())
     rows.append_move(renderer_members())
     rows.append_move(transport_members())
+    rows.append_move(hub_members())
     rows
 }
 
@@ -298,6 +299,11 @@ priv fn inspect_policy(members: Vec<Member>) -> Vec<Finding> {
 
 /// A workspace callback is an exported symbol. Fetched-package grants are separate.
 priv fn valid_native(m: Member) -> bool {
+    if m.path == "platform/hub_macos" && m.symbols.is_some() {
+        let expected = hub_members()[1]
+        return m.symbols == expected.symbols && m.callbacks.is_empty() && !m.block_bridge &&
+            m.frameworks == expected.frameworks
+    }
     if !m.frameworks.is_empty() || !m.callbacks.is_empty() || m.block_bridge {
         if m.path != "platform/transport_macos" || m.symbols.is_none() { return false }
     }

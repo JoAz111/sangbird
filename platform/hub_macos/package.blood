@@ -1,0 +1,17 @@
+/// macOS Hub transport, with no host callbacks.
+Package {
+    name: "hub_macos"
+    version: "0.0.1"
+    caps: []
+    ffi: Ffi {
+        symbols: [
+            "getpid", "mach_task_self", "task_get_special_port", "bootstrap_register",
+            "mach_port_allocate", "mach_port_insert_right", "mach_port_deallocate",
+            "mach_port_mod_refs", "mach_msg", "mach_msg_destroy", "memcpy",
+            "IOSurfaceLookupFromMachPort", "IOSurfaceGetWidth", "IOSurfaceGetHeight",
+            "IOSurfaceGetBytesPerRow", "IOSurfaceGetAllocSize", "IOSurfaceGetPixelFormat",
+            "IOSurfaceGetBaseAddress", "IOSurfaceLock", "IOSurfaceUnlock", "CFRelease"
+        ]
+        macos: Link { frameworks: ["IOSurface", "CoreFoundation"] }
+    }
+}

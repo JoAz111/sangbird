@@ -1,0 +1,35 @@
+/// Independent little-endian bytes for the installed 2026.52.1 exchange.
+namespace hub_macos
+
+test "startup and navigation match HubServer fields" {
+    assert std.enc.hex_str(encode_initialize()) == "c4cc182501000000"
+    assert std.enc.hex_str(encode_ui_did_start()) == "c4cc182507000000"
+    assert std.enc.hex_str(encode_create_view()) ==
+        "c4cc18250300000001000000000000f03f0000000000004e400000000000000001"
+    assert std.enc.hex_str(encode_view_set_viewport(1, 960, 640, 1.0)) ==
+        "c4cc1825a30000000100000000000000c003000080020000000000000000f03f"
+    assert std.enc.hex_str(encode_view_load_html(1, [65u8])) ==
+        "c4cc1825af00000001000000000000000100000041"
+    assert std.enc.hex_str(encode_view_load(1, "https://example.com/")) ==
+        "c4cc1825ad0000000100000000000000011400000068747470733a2f2f6578616d706c652e636f6d2f0000"
+    let visible = encode_view_set_system_visibility_state(1, false)
+    assert std.enc.hex_str(visible) == "c4cc1825b3000000010000000000000000"
+    let back = encode_release_backing_store(1, 0)
+    assert std.enc.hex_str(back) == "c4cc1825a7000000010000000000000000000000"
+    assert std.enc.hex_str(encode_destroy_view(1)) ==
+        "c4cc1825a20000000100000000000000"
+}
+
+test "reject truncated publication duplicate IDs and mismatched rights" {
+    let data = Vec.filled<u8>(44, 0)
+    std.bytes.store_u32_le_slice(mut data, 24, 3)
+    std.bytes.store_u32_le_slice(mut data, 32, 1)
+    std.bytes.store_u32_le_slice(mut data, 36, 2)
+    std.bytes.store_u32_le_slice(mut data, 40, 3)
+    assert installation(data, 3)
+    for i in 0..44 { assert !installation(data[..i], 3) }
+    assert !installation(data, 2)
+    assert !installation(data, 9)
+    data[36] = 1
+    assert !installation(data, 3)
+}

@@ -192,6 +192,7 @@ protocol/address     → standard library only
 platform/window      → protocol/display
 platform/process     → platform/sandbox
 platform/ipc         → standard library only
+platform/hub_macos   → standard library only
 platform/sandbox     → standard library only
 platform/sandbox_macos → platform/sandbox
 platform/transport   → standard library only

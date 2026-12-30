@@ -58,6 +58,9 @@ Workspace {
         "platform/transport",
         "platform/transport_macos",
         "tools/transport",
+        "tools/hubgen",
+        "platform/hub_macos",
+        "tools/hub",
     ]
     toolchain: "0.0.25"
 }

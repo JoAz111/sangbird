@@ -1,6 +1,16 @@
 /// Tiny workspaces isolate one rule at a time. Every rejection must match its exact location.
 namespace check
 
+test "Hub platform only grants the reviewed Mach and surface calls" {
+    let platform = hub_members()[1]
+    assert valid_native(platform)
+    platform.symbols = .Some(["*"])
+    assert !valid_native(platform)
+    let reviewed = hub_members()
+    platform.symbols = reviewed[1].symbols.clone()
+    assert valid_native(platform)
+}
+
 test "the reviewed block bridge cannot admit a second native source" {
     assert inspect_path("platform/transport_macos/blocks.m").is_empty()
     for path in ["platform/transport_macos/extra.m", "platform/transport_macos/blocks.c",

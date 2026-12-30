@@ -1,0 +1,33 @@
+/// HubServer request payloads. All integer and IEEE fields use host byte order on arm64.
+namespace hub_macos
+
+/// Header precedes each LibIPC payload, independent of Mach envelope padding.
+pub fn header(id: u32) -> Vec<u8> {
+    let data: Vec<u8> = []
+    data.push_u32_le(HubServer_MAGIC)
+    data.push_u32_le(id)
+    data
+}
+
+/// Private tab, 1x SDR, 60 Hz, no page host or theme override.
+priv fn private_view(mut data: Vec<u8>) {
+    data.push(1)
+    data.push_u64_le(std.f64.to_bits(1.0))
+    data.push_u64_le(std.f64.to_bits(60.0))
+    data.push_bytes([0u8, 0, 0, 0, 0, 0, 0, 1])
+}
+
+/// Verify the endpoint and discriminator before reading the common prefix.
+priv fn client_view(data: [u8], kind: u32) -> Option<u64> {
+    if data.len < 16 || std.bytes.load_u32_le(data, 0) != HubClient_MAGIC { return .None }
+    if std.bytes.load_u32_le(data, 4) != kind { return .None }
+    .Some(std.bytes.load_u64_le(data, 8))
+}
+
+/// Serialized URL with no blob entry and the IDL default history behavior.
+priv fn optional_url(mut data: Vec<u8>, url: str) {
+    data.push(1)
+    data.push_u32_le(url.len().to_u32())
+    data.push_bytes(std.bytes.of_str(url))
+    data.push(0)
+}

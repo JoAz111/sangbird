@@ -1,0 +1,161 @@
+/// Isolated installed-engine smoke test. Never use the user's default browser profile.
+namespace hub
+
+/// Compare the app's short version with the reviewed release before starting any helper.
+priv fn application() -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let app = std.os.env("SANGBIRD_LADYBIRD") ?? "/Applications/Ladybird.app"
+    if !app.starts_with("/") { return .None }
+    let pin = std.sys.Fs.read_text("bridge/ladybird.pin") ?? return .None
+    let cmd = std.sys.command("/usr/bin/plutil")
+    cmd.args = ["-extract", "CFBundleShortVersionString", "raw", "$app/Contents/Info.plist"]
+    let result = std.sys.Process.run(cmd) ?? return .None
+    if result.stdout.trim() != pin.split(" ")[0] { return .None }
+    .Some("$app/Contents/MacOS/ladybird-hub")
+}
+
+/// The generated response ID follows the request. Asynchronous packets can precede it.
+priv fn wait_reply(p: hub_macos.Ports, id: u32) -> Option<u64> needs {
+    hub_macos.Mach, std.sys.Stdio, std.sys.Clock
+} {
+    let start = std.sys.Clock.now()
+    for _ in 0..256 {
+        if std.sys.Clock.now()-start > 10000000000 { break }
+        let packet = hub_macos.receive(p, 250) ?? return .None
+        let .Some(msg) = move packet else { continue }
+        defer hub_macos.release(move msg)
+        let magic = std.bytes.load_u32_le(msg.data, 0)
+        let kind = std.bytes.load_u32_le(msg.data, 4)
+        std.sys.Stdio.eprintln("reply $magic/$kind bytes=${msg.data.len()}")
+        if magic == hub_macos.HubClient_MAGIC { continue }
+        if magic != hub_macos.HubServer_MAGIC || id != kind { return .None }
+        if msg.data.len() < 16 { return .None }
+        return .Some(std.bytes.load_u64_le(msg.data, 8))
+    }
+    .None
+}
+
+/// Wait for a real paint notification after loading the local test document.
+priv fn exchange(mut p: hub_macos.Ports, child: u32) -> bool needs {
+    hub_macos.Mach, std.sys.Stdio, std.sys.Clock, std.sys.Fs
+} {
+    let status = hub_macos.connect(mut p, child)
+    std.sys.Stdio.eprintln("bootstrap child=$child status=$status")
+    if status != 0 { return false }
+    if !hub_macos.send(p, hub_macos.encode_initialize()) { return false }
+    let _ = wait_reply(p, hub_macos.HubServer_initialize_reply) ?? return false
+    if !hub_macos.send(p, hub_macos.encode_create_view()) { return false }
+    let id = wait_reply(p, hub_macos.HubServer_create_view_reply) ?? return false
+    if id == 0 { return false }
+    defer { let _ = hub_macos.send(p, hub_macos.encode_destroy_view(id)) }
+    if !hub_macos.send(p, hub_macos.encode_view_set_viewport(id, 960, 640, 1.0)) { return false }
+    let visible = hub_macos.encode_view_set_system_visibility_state(id, false)
+    if !hub_macos.send(p, visible) { return false }
+    if !hub_macos.send(p, hub_macos.encode_ui_did_start()) { return false }
+    let stores = hub_macos.stores()
+    defer hub_macos.dispose(move stores)
+    let src = std.sys.Fs.read_regular_bounded_nofollow("bridge/page.html", 2048) ?? return false
+    if !hub_macos.send(p, hub_macos.encode_view_load_html(id, src)) { return false }
+    if !capture(p, mut stores, id, "local") { return false }
+    for name in ["example", "wikipedia"] {
+        let url = if name == "example" { "https://example.com/" }
+            else { "https://en.wikipedia.org/wiki/Web_browser" }
+        let load = hub_macos.encode_view_load(id, url)
+        if !hub_macos.send(p, load) || !capture(p, mut stores, id, name) { return false }
+    }
+    true
+}
+
+/// Allow an asynchronous paint to follow load finish, bounded by time and event count.
+priv fn capture(p: hub_macos.Ports, mut stores: hub_macos.Stores, id: u64, name: str) -> bool
+    needs { hub_macos.Mach, std.sys.Stdio, std.sys.Clock, std.sys.Fs } {
+    let start = std.sys.Clock.now()
+    let finish = 0u64
+    let image: Vec<u8> = []
+    for _ in 0..4096 {
+        let now = std.sys.Clock.now()
+        if now-start > 30000000000 { break }
+        if finish != 0 && now-finish > 2000000000 && !image.is_empty() {
+            return save(name, image)
+        }
+        let packet = hub_macos.receive(p, 100) ?? return false
+        let .Some(msg) = move packet else { continue }
+        if hub_macos.route_view_install_backing_stores(msg.data) == .Some(id) {
+            if !hub_macos.install(mut stores, move msg) { return false }
+            continue
+        }
+        if hub_macos.route_view_add_backing_stores(msg.data) == .Some(id) {
+            if !hub_macos.extend_stores(mut stores, move msg) { return false }
+            continue
+        }
+        defer hub_macos.release(move msg)
+        if hub_macos.route_view_load_finish(msg.data) == .Some(id) {
+            std.sys.Stdio.eprintln("$name finished")
+            finish = now
+        }
+        if hub_macos.route_view_clear_backing_stores(msg.data) == .Some(id) {
+            hub_macos.clear(mut stores)
+            image = []
+        }
+        if hub_macos.route_view_retire_backing_stores(msg.data) == .Some(id) {
+            if !hub_macos.retire(mut stores, msg.data) { return false }
+        }
+        if hub_macos.route_view_web_content_crashed(msg.data) == .Some(id) { return false }
+        if hub_macos.route_view_present_backing_store(msg.data) == .Some(id) {
+            if !hub_macos.present(p, mut stores, msg.data, 960, 640) { return false }
+        }
+        if hub_macos.route_view_accept_presented_backing_store(msg.data) == .Some(id) {
+            let t = std.sys.Clock.now()
+            image = hub_macos.pixels(stores, msg.data, 960, 640) ?? return false
+            std.sys.Stdio.eprintln("$name copy_us=${(std.sys.Clock.now()-t)/1000}")
+        }
+    }
+    false
+}
+
+/// Match Q/Application.cpp's startup fields; explicitly request a new temporary profile.
+priv fn launch(program: str, root: str) -> bool needs {
+    std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Fs, hub_macos.Mach
+} {
+    let pid = hub_macos.pid()
+    let name = "org.sangbird.probe.$pid.${std.sys.Clock.now()}"
+    let .Ok(p) = try hub_macos.listen(name) else { return false }
+    let cmd = std.sys.command(program)
+    let info = std.enc.hex_str(Vec.filled<u8>(40, 0))
+    cmd.args = [
+        "--profile-path=$root", "--ui-info=$info", "--ui-pid=$pid", "--ui-mach-server=$name"
+    ]
+    cmd.timeout_ns = 0
+    let options = std.sys.SpawnOptions.piped()
+    options.stderr = .Inherit
+    options.stdout = .Inherit
+    let .Ok(child) = try std.sys.spawn_io(cmd, options) else {
+        hub_macos.close(move p)
+        return false
+    }
+    let ok = exchange(mut p, child.pid())
+    hub_macos.disconnect(mut p)
+    defer hub_macos.close(move p)
+    if (try child.wait_within(2000000000)) is .Ok(.Some(_)) {
+        let result = child.wait() ?? return false
+        std.sys.Stdio.eprintln("Hub exit=$result")
+        return ok && result == (.Code { code: 0 })
+    }
+    child.abort()
+    false
+}
+
+/// No fallback to an arbitrary build or the user's session.
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.Unsafe, hub_macos.Mach } {
+        let .Some(program) = application() else {
+            std.sys.Stdio.eprintln("Missing pinned Ladybird.app; set SANGBIRD_LADYBIRD.")
+            return 2
+        }
+        let dir = std.r#test.TempDir.new() ?? return 3
+        defer dir.close_quiet()
+        let root = std.sys.Fs.resolve(dir.path()) ?? return 4
+        if !root.starts_with("/") { return 5 }
+        if launch(program, root) { return 0 }
+        1
+    }
+}

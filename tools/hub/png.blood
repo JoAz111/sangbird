@@ -1,0 +1,32 @@
+/// Export the fixed-size proof image with the same PNG framing as app/headless.
+namespace hub
+
+/// CRC covers the chunk name and bytes.
+priv fn chunk(mut file: std.bytes.Bytes, kind: str, data: [u8]) {
+    file.push_u32_be(data.len.to_u32())
+    file.push_str(kind)
+    file.push_bytes(data)
+    file.push_u32_be(std.hash.crc32_from(std.hash.crc32(kind), data))
+}
+
+/// Swizzle an opaque BGRA frame to RGB with filter zero on every scanline.
+priv fn save(name: str, image: [u8]) -> bool needs { std.sys.Fs } {
+    if image.len != 960*640*4 { return false }
+    let file = std.bytes.Bytes.new()
+    file.push_bytes([137u8, 80, 78, 71, 13, 10, 26, 10])
+    chunk(mut file, "IHDR", [0u8, 0, 3, 192, 0, 0, 2, 128, 8, 2, 0, 0, 0])
+    let raw = std.bytes.Bytes.new()
+    for y in 0..640 {
+        raw.push_byte(0)
+        for x in 0..960 {
+            let i = (y*960+x)*4
+            raw.push_byte(image[i+2])
+            raw.push_byte(image[i+1])
+            raw.push_byte(image[i])
+        }
+    }
+    chunk(mut file, "IDAT", std.compress.deflate.deflate_zlib(raw))
+    chunk(mut file, "IEND", [])
+    let bytes = std.bytes.Bytes.into_vec(move file)
+    (try std.sys.Fs.write("out/hub-$name.png", bytes)) is .Ok(_)
+}

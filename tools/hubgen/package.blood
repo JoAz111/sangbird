@@ -1,0 +1,7 @@
+/// Translate the pinned endpoint definitions without executing upstream scripts.
+Package {
+    name: "hubgen"
+    version: "0.0.1"
+    entry: "hubgen.main"
+    caps: [.Env, .Fs, .Stdio]
+}

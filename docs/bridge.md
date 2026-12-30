@@ -1,6 +1,37 @@
 # One Ladybird page in a Blood window
 
-Design for 4C. Evidence below uses [the pin](../bridge/ladybird.pin),
+## Installed Hub: step 1 (macOS arm64)
+
+`blood --frozen run hub.main` starts a separate 2026.52.1 Hub in a temporary
+absolute `--profile-path` (LibWebView/Application.cpp:533). Set `SANGBIRD_LADYBIRD`
+to the absolute app bundle or use `/Applications/Ladybird.app`. The probe refuses
+a missing or different version. It reads `bridge/page.html` into `view_load_html`,
+then sends `view_load` for example.com and Wikipedia's Web browser article.
+Outputs: `out/hub-local.png`, `out/hub-example.png`, `out/hub-wikipedia.png`.
+These network captures are observations, not reproducible goldens.
+
+The native Blood client follows UI/Qt/Application.cpp:605–740. It checks the
+bootstrap audit PID against its own child, sends the pair of rights, then
+receives initialize and create replies interleaved with asynchronous events.
+Regenerate with `blood --frozen run hubgen.main -- /absolute/path/to/ladybird`.
+The generator counts response IDs, hashes endpoint names and emits selected
+request encoders and client routing prefixes. Nested types and frame payloads
+are reviewed by hand. See LibIPC/Rust/src/{mach,wire}.rs and LibIPC/Encoder.cpp:149–154.
+
+No page host: visibility after the viewport was essential. Installation alone
+produced no frame. HubClient.ipc:511–518 supplies IDs and IOSurface send rights;
+RemoteView.cpp:269–297 returns the previous front on present. Wikipedia required
+incremental additions. Eight batches per installation, eight images per batch;
+exhaustion fails the probe. Mach owns skipped attachments through message destruction.
+The final 960×640 run copied twelve BGRA frames in 0.533–8.328 ms each including
+lookup, lock, allocation and unlock, excluding PNG encoding. All three loads
+finished. Hub exited 0; an invalid destination warning during teardown remains.
+The article capture showed a blank thumbnail. A process-table check found only
+the pre-existing Ladybird tree. No Qt UI, C++ wrapper or local engine build.
+
+## Earlier 4C proposal (superseded for the installed-app path)
+
+Evidence below uses [the pin](../bridge/ladybird.pin),
 20fa4e74ebbca7b0db7c9ecd9ccc37f28756c649. `H` means `Services/Hub`, `Q` means
 `UI/Qt`, `L` means `Libraries`. All proposed behavior still needs a Mac build.
 
