@@ -11,9 +11,11 @@ blood pkg fetch
 blood --frozen run check.main
 ```
 
-`blood --frozen run check.main -- --quick` runs only the rules and the compiler.
-Pull requests run the full check on GitHub. The [guardrail guide](docs/guardrails.md)
-explains each rule.
+`blood --frozen run check.main -- --quick` checks the rules and compiler. Use `--fast`
+instead to include lint, as the quick CI job does.
+Use `blood --frozen run check.main -- --flaky --base main` to repeat tests in changed
+files. Omit `--base main` for local edits since HEAD. Pull requests run both checks
+and the full gate. See the [guardrail guide](docs/guardrails.md) for limits.
 
 - Fix a bug with a test that fails without the fix.
 - Match Cra and Arc for anything visible, and show both in the pull request.

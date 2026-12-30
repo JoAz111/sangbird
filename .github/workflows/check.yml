@@ -18,23 +18,62 @@ env:
   BLOOD_COMMIT: 427981f4d5a53da52eaa1f70b75170bd23c2de46
 
 jobs:
-  offline:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [macos-15, ubuntu-24.04]
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 90
+  quick:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+      - &checkout
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
           persist-credentials: false
-      - name: Install Blood
+          fetch-depth: 2
+      - &install
+        name: Install Blood
         run: |
           curl -fsSLo "$RUNNER_TEMP/install.sh" \
             "https://raw.githubusercontent.com/anomalyco/blood/$BLOOD_COMMIT/tools/install/install.sh"
           sh "$RUNNER_TEMP/install.sh" --version "$BLOOD_VERSION"
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
       - run: blood pkg fetch
+      - run: blood --frozen run check.main -- --fast
+
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps: &full
+      - id: started
+        run: echo 'ran=yes' >> "$GITHUB_OUTPUT"
+      - *checkout
+      - *install
+      - run: blood pkg fetch
       - run: blood --frozen run check.main
       - run: git diff --exit-code -- package.lock goldens
+      - name: Repeat changed tests
+        if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+        timeout-minutes: 30
+        run: blood --frozen run check.main -- --flaky --base HEAD^1
+
+  mac:
+    runs-on: macos-15
+    timeout-minutes: 120
+    outputs:
+      ran: ${{ steps.started.outputs.ran }}
+    steps: *full
+
+  mac-result:
+    needs: mac
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Record Mac coverage
+        env:
+          RESULT: ${{ needs.mac.result }}
+          RAN: ${{ needs.mac.outputs.ran }}
+        run: |
+          if [ "$RAN" != yes ]; then RESULT=missing; fi
+          case "$RESULT" in
+            success) echo 'macOS: passed' >> "$GITHUB_STEP_SUMMARY" ;;
+            failure) echo 'macOS: failed' >> "$GITHUB_STEP_SUMMARY"; exit 1 ;;
+            *) echo '::error::macOS: not run'; echo 'macOS: not run' >> "$GITHUB_STEP_SUMMARY"; exit 1 ;;
+          esac

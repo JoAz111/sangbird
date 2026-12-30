@@ -41,6 +41,23 @@ The quick hook stops after compiler and repository policy checks. The commit-mes
 checks the proposed message, including the optional local word list in Git's common
 `info/private-words` file. Keep each private word on its own line. Findings print the location
 and rule, without the matched text. The full gate is configured for macOS and Linux in CI.
+The independent Linux job uses `--fast` to add lint to the quick hook checks.
+
+### Repeat changed tests
+
+`blood --frozen run check.main -- --flaky --base HEAD^1` compares the working tree with
+the first parent (the base of a GitHub pull request merge). The default is HEAD. Untracked
+sources count too. A helper edit can affect every test in its file, so the compiler map
+selects the entire file, including inline tests. Changes in other files are not traced.
+Use `--file app/desktop/failure_tests.blood` instead of `--base` to check one file.
+
+Each test runs ten times alone and ten with one busy CPU worker. Seeded tests use seeds
+0 through 19. Every run requires one execution and zero cached verdicts in Blood's JSON.
+Mixed outcomes mean flaky; any failure, timeout or incomplete check fails the command.
+The limits are 120 seconds and 1 MiB per stream per attempt, and 20 minutes for repeats
+after discovery and builds. The PR step has a 30 minute limit including setup.
+Passing a sample cannot rule out a race. Check the Mac result separately: a dropped
+runner means the Mac tests did not run.
 
 Use `// Ends: …` immediately above a `while` or `loop` to explain progress and its bound.
 For `browser/`, `engine/` and `protocol/`, average at least two internal assertions or contracts
