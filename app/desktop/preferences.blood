@@ -54,8 +54,9 @@ priv fn preference(domain: str, key: str) -> str needs { std.sys.Process } {
 priv fn material(dark: bool, reduce: bool) -> ui.Style {
     let frost = !reduce
     // Metal blends linear light over the blurred page. Fold HUD attenuation into the
-    // tint so the 0.85 sRGB over HUD endpoints are preserved over the raw texture.
-    let tint = if dark { ui.Color.from_rgb(0x1a1a1a, if frost { 0.976 } else { 1.0 }) }
+    // tint so the 0.85 sRGB over HUD endpoints are preserved over the raw texture. Since Blood
+    // 0.0.28 the shadow no longer darkens the page below, so the tint covers that share too.
+    let tint = if dark { ui.Color.from_rgb(0x1a1a1a, if frost { 0.982 } else { 1.0 }) }
         else { ui.Color.from_rgb(0xffffff, if frost { 0.94 } else { 1.0 }) }
     ui.Style {
         overlay: true, blocks_input: false, frost: if frost { 1.0 } else { 0.0 },
