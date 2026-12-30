@@ -47,46 +47,97 @@ priv fn stop_color(c: shell.Rgba) -> ui.Color {
     )
 }
 
-/// Each pair of triangles shares a constant-color edge on x+y=d. Clipping the oversized
-/// fan to the window preserves Cra's angle for every aspect ratio. At most 34 triangles.
-priv fn backdrop(mut v: ui.View<Msg>, theme: session.Theme, bounds: shell.Rect) {
+/// Paint what the opaque cards leave visible of the space's gradient. The GPU shades the whole
+/// bounding box of a triangle, and a full window of them cost 23 ms in every frame.
+priv fn backdrop(mut v: ui.View<Msg>, theme: session.Theme, bounds: shell.Rect,
+    cards: Vec<ui.Rect>) {
+    if theme.end_rgb.is_none() { return }
+    let size = ui.Size { w: bounds.width.to_f32(), h: bounds.height.to_f32() }
+    let tiles = exposed_tiles(size, cards)
+    v.canvas("space gradient", size) { mut c, _ =>
+        for r in tiles { paint_tile(mut c, theme, size, r) }
+    }
+    if theme.overlay_rgb is .Some(rgb) {
+        tint(mut v, stop_color(theme_stop(rgb, theme.dark)), size)
+    }
+}
+
+/// Cut the window around the cards and split the rest into pieces of one color step at most.
+/// Too many panes for one canvas fall back to the whole window, which takes at most 36.
+priv fn exposed_tiles(size: ui.Size, cards: Vec<ui.Rect>) -> Vec<ui.Rect> {
+    let whole = ui.Rect { x: 0.0, y: 0.0, w: size.w, h: size.h }
+    let rest: Vec<ui.Rect> = [whole]
+    for card in cards {
+        let next: Vec<ui.Rect> = []
+        for r in rest { next.append_move(around(r, card)) }
+        rest = next
+    }
+    let step = shell.axis(size.w.to_f64(), size.h.to_f64()).end.x.to_f32() / 4.0
+    let tiles = grid(rest, step)
+    if tiles.len()*2 <= ui.canvas.CTX_TRIS { tiles } else { grid([whole], step) }
+}
+
+/// The parts of `r` above, below, left and right of `card`.
+priv fn around(r: ui.Rect, card: ui.Rect) -> Vec<ui.Rect> {
+    let left = card.x.clamp(r.x, r.x+r.w)
+    let right = (card.x+card.w).clamp(left, r.x+r.w)
+    let top = card.y.clamp(r.y, r.y+r.h)
+    let bottom = (card.y+card.h).clamp(top, r.y+r.h)
+    if left == right || top == bottom { return [r] }
+    [
+        ui.Rect { x: r.x, y: r.y, w: r.w, h: top-r.y },
+        ui.Rect { x: r.x, y: bottom, w: r.w, h: r.y+r.h-bottom },
+        ui.Rect { x: r.x, y: top, w: left-r.x, h: bottom-top },
+        ui.Rect { x: right, y: top, w: r.x+r.w-right, h: bottom-top }
+    ]
+}
+
+priv fn grid(rects: Vec<ui.Rect>, step: f32) -> Vec<ui.Rect> {
+    let out: Vec<ui.Rect> = []
+    for r in rects {
+        if r.w <= 0.0 || r.h <= 0.0 { continue }
+        let (cols, rows) = ((r.w/step).ceil(), (r.h/step).ceil())
+        let (w, h) = (r.w/cols, r.h/rows)
+        for row in 0..rows.to_u64() {
+            for col in 0..cols.to_u64() {
+                out.push(ui.Rect { x: r.x+w*col.to_f32(), y: r.y+h*row.to_f32(), w, h })
+            }
+        }
+    }
+    out
+}
+
+/// Two triangles with the gradient's exact color, which depends only on x+y, at every corner.
+/// Antialiasing shared edges would expose a hairline of the window fill.
+priv fn paint_tile(mut c: ui.canvas.Ctx, theme: session.Theme, size: ui.Size, r: ui.Rect) {
     let end = theme.end_rgb ?? return
     let start = theme_stop(theme.base_rgb, theme.dark)
-    let stops = shell.samples([start, theme_stop(end, theme.dark)], 9)
-    let size = ui.Size { w: bounds.width.to_f32(), h: bounds.height.to_f32() }
-    let reach = shell.axis(bounds.width, bounds.height).end.x.to_f32() * 2.0
-    v.canvas("space gradient", size) { mut c, _ =>
-        // Antialiasing shared edges would expose a hairline of the window fill.
-        let edges = ui.engine.TRI_SHARP_AB | ui.engine.TRI_SHARP_BC | ui.engine.TRI_SHARP_CA
-        let d: f32 = 0.0
-        let from = stop_color(stops[0])
-        for i in 1..10 {
-            let next = if i == 9 { size.w + size.h } else { reach * i.to_f32() / 8.0 }
-            let to = if i == 9 { from } else { stop_color(stops[i]) }
-            let a = ui.canvas.Pt.new(0.0, d)
-            let b = ui.canvas.Pt.new(d, 0.0)
-            let p = ui.canvas.Pt.new(next, 0.0)
-            let q = ui.canvas.Pt.new(0.0, next)
-            c.tri(a, b, p, from, from, to, edges)
-            c.tri(a, p, q, from, to, to, edges)
-            d = next
+    let stops: Vec<shell.Rgba> = [start, theme_stop(end, theme.dark)]
+    let reach = shell.axis(size.w.to_f64(), size.h.to_f64()).end.x * 2.0
+    let edges = ui.engine.TRI_SHARP_AB | ui.engine.TRI_SHARP_BC | ui.engine.TRI_SHARP_CA
+    let a = ui.canvas.Pt.new(r.x, r.y)
+    let b = ui.canvas.Pt.new(r.x+r.w, r.y)
+    let p = ui.canvas.Pt.new(r.x, r.y+r.h)
+    let q = ui.canvas.Pt.new(r.x+r.w, r.y+r.h)
+    let inks = [stop_color(shell.color(stops, (at.x+at.y).to_f64()/reach)) for at in [a, b, p, q]]
+    c.tri(a, b, p, inks[0], inks[1], inks[2], edges)
+    c.tri(b, q, p, inks[1], inks[3], inks[2], edges)
+}
+
+/// Fade the third color in from the top. Whole points keep the seams between bands sharp.
+priv fn tint(mut v: ui.View<Msg>, color: ui.Color, size: ui.Size) {
+    v.col("space tint", ui.Box { w: .Fixed(size.w), h: .Fixed(size.h) }) { mut v =>
+        let top: f32 = 0.0
+        let from = color.with_alpha(0.0)
+        for i in 1..9 {
+            let bottom = (size.h*i.to_f32()/8.0).round()
+            let alpha = shell.overlay_opacity((bottom/size.h).to_f64())
+            let to = color.with_alpha(alpha.to_f32())
+            let gradient = ui.Gradient { from, to, vertical: true }
+            let style = v.style(ui.Style { gradient: .Some(gradient) })
+            v.rect("band$i", ui.Box { w: .Fixed(size.w), h: .Fixed(bottom-top), style })
+            top = bottom
             from = to
-        }
-        if theme.overlay_rgb is .Some(rgb) {
-            let tint = stop_color(theme_stop(rgb, theme.dark))
-            let alpha = shell.overlay_opacities(9)
-            for i in 0..8 {
-                let top = size.h * i.to_f32() / 8.0
-                let bottom = size.h * (i + 1).to_f32() / 8.0
-                let a = ui.canvas.Pt.new(0.0, top)
-                let b = ui.canvas.Pt.new(size.w, top)
-                let p = ui.canvas.Pt.new(size.w, bottom)
-                let q = ui.canvas.Pt.new(0.0, bottom)
-                let x = tint.with_alpha(alpha[i].to_f32())
-                let y = tint.with_alpha(alpha[i + 1].to_f32())
-                c.tri(a, b, p, x, x, y, edges)
-                c.tri(a, p, q, x, y, y, edges)
-            }
         }
     }
 }

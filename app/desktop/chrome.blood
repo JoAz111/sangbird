@@ -240,12 +240,24 @@ priv fn sidebar(mut v: ui.View<Msg>, s: State) {
 }
 
 /// Only expose a texture when it matches the current pane, viewport and address.
+priv const CARD_RADIUS: f32 = 6.0
+
+/// A card and its toolbar on screen. It is opaque except for its rounded corners.
+priv fn card_rect(s: State, r: shell.Rect) -> ui.Rect {
+    let h: f32 = if shell.has_toolbar(s.view, s.snap.space) { 32.0 } else { 0.0 }
+    let placed = slide_rect(s, r)
+    ui.Rect {
+        x: placed.x.to_f32(), y: (r.y.to_f32()-h).max(0.0), w: placed.width.to_f32(),
+        h: r.height.to_f32()+h
+    }
+}
+
 priv fn card(mut v: ui.View<Msg>, s: State, r: shell.Rect, i: u64) {
     let bar = shell.has_toolbar(s.view, s.snap.space)
     let h: f32 = if bar { 32.0 } else { 0.0 }
-    let placed = slide_rect(s, r)
-    let pad = ui.Insets { left: placed.x.to_f32(), top: (r.y.to_f32()-h).max(0.0) }
-    let size = ui.Size { w: placed.width.to_f32(), h: r.height.to_f32() }
+    let at = card_rect(s, r)
+    let pad = ui.Insets { left: at.x, top: at.y }
+    let size = ui.Size { w: at.w, h: at.h-h }
     let p = s.snap.space
     v.col("place$i", ui.Box { w: .Hug, pad }) { mut v =>
         let style = v.style(ui.Style {
@@ -310,8 +322,9 @@ priv fn draw(s: State, mut v: ui.View<Msg>) {
     let style = v.style(ui.Style { bg: .Some(base) })
     v.stack("window", ui.Box { h: .Fill, style }) { mut v =>
         v.key(.Char { ch: 'f' }, ui.Mods { ctrl: true, cmd: true }, .Fullscreen)
-        backdrop(mut v, s.snap.space.theme, s.view.bounds)
         let rects = shell.panes(s.view, s.snap)
+        backdrop(mut v, s.snap.space.theme, s.view.bounds,
+            [card_rect(s, r).inset(CARD_RADIUS) for r in rects])
         for i in 0..rects.len() { card(mut v, s, rects[i], i) }
         sidebar(mut v, s)
         edge(mut v, s)

@@ -169,3 +169,26 @@ test "a native hover reveals the close mark and the matching hit closes the sele
         assert s.snap.space.selected != .Some(id)
     }
 }
+
+/// Shading hidden triangles took three quarters of every frame's GPU time.
+test "the gradient covers each visible point once and nothing hidden by a card" {
+    let size = ui.Size { w: 1440.0, h: 900.0 }
+    let one: Vec<ui.Rect> = [ui.Rect { x: 334.0, y: 16.0, w: 1090.0, h: 868.0 }]
+    let two: Vec<ui.Rect> = [ui.Rect { x: 334.0, y: 16.0, w: 534.0, h: 868.0 },
+        ui.Rect { x: 890.0, y: 16.0, w: 534.0, h: 868.0 }]
+    let sets: Vec<Vec<ui.Rect>> = [[], one, two]
+    for cards in sets {
+        let tiles = exposed_tiles(size, cards)
+        assert tiles.len()*2 <= ui.canvas.CTX_TRIS
+        for row in 0..90 {
+            for col in 0..144 {
+                let (x, y) = (col.to_f32()*10.0+5.0, row.to_f32()*10.0+5.0)
+                let hidden = false
+                for card in cards { hidden = hidden || card.contains(x, y) }
+                let n = 0u64
+                for tile in tiles { if tile.contains(x, y) { n += 1 } }
+                assert n == if hidden { 0 } else { 1 }
+            }
+        }
+    }
+}
