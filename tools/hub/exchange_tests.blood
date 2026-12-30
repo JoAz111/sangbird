@@ -69,7 +69,48 @@ priv fn actions(p: hub_macos.Ports) -> bool needs {
     let wheel = hub_macos.Pointer { kind: 5, x: 450, y: 320, dy: 100.0 }
     if !hub_macos.send(p, hub_macos.encode_view_enqueue_mouse_event(id, 4, wheel)) { return false }
     if !until_title(p, mut stores, id, "scroll") { return false }
+    if !continuous(p, mut stores, id) { return false }
     second_tab(p, id)
+}
+
+/// Three full compositor pools cannot pass if received Mach rights pin every surface.
+priv fn continuous(p: hub_macos.Ports, mut stores: hub_macos.Stores, id: u64) -> bool
+    needs { hub_macos.Mach, std.sys.Clock, std.sys.Stdio } {
+    let html = "<body><script>let i=0;function tick(){document.body.style.background="
+    html.push("++i%2?'red':'blue';requestAnimationFrame(tick)}tick()</script>")
+    if !hub_macos.send(p, hub_macos.encode_view_load_html(id, std.bytes.of_str(html))) {
+        return false
+    }
+    let frames = 0u64
+    let start = std.sys.Clock.now()
+    for _ in 0..2048 {
+        if std.sys.Clock.now()-start > 8000000000 { break }
+        let next = hub_macos.receive(p, 100) ?? return false
+        let .Some(msg) = move next else { continue }
+        if hub_macos.route_view_install_backing_stores(msg.data) == .Some(id) {
+            if !hub_macos.install(mut stores, move msg) { return false }
+            continue
+        }
+        if hub_macos.route_view_add_backing_stores(msg.data) == .Some(id) {
+            if !hub_macos.extend_stores(mut stores, move msg) { return false }
+            continue
+        }
+        defer hub_macos.release(move msg)
+        if hub_macos.route_view_retire_backing_stores(msg.data) == .Some(id) {
+            if !hub_macos.retire(mut stores, msg.data) { return false }
+        }
+        if hub_macos.route_view_present_backing_store(msg.data) == .Some(id) {
+            if !hub_macos.present(p, mut stores, msg.data, 960, 640, 1.0) { return false }
+        }
+        if hub_macos.route_view_accept_presented_backing_store(msg.data) == .Some(id) {
+            if !hub_macos.snapshot(stores, msg.data, 960, 640, 0) { return false }
+            let _ = hub_macos.texture(0, true)
+            frames += 1
+            if frames == 24 { return true }
+        }
+    }
+    std.sys.Stdio.eprintln("Animation stopped after $frames accepted frames")
+    false
 }
 
 /// Exercise a second concurrent view, a scale change, and return to the original view.
