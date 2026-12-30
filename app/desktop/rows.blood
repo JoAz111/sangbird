@@ -157,10 +157,10 @@ priv fn tab(mut v: ui.View<Msg>, s: State, entry: shell.Entry, width: f64) {
     }
 }
 
-/// A pane stops reporting loading when its first frame commits or the load fails.
+/// A pane stops reporting loading when Ladybird says so or the page fails.
 priv fn loading(s: State, tab: session.TabId) -> bool {
     for c in s.cards {
-        if c.source is .Some(k) && k.tab == tab && c.pending.is_some() { return true }
+        if c.source is .Some(k) && k.tab == tab && c.loading { return true }
     }
     false
 }

@@ -15,7 +15,7 @@ priv enum WebAction { Find, Change(ui.FieldChange), Next(bool), End, Zoom(i32), 
 
 /// Resolve by selected tab, including when two panes display the same URL.
 priv fn active_web(s: State) -> Option<u64> {
-    if !s.installed_hub || s.view.bar.is_some() || s.renaming.is_some() { return .None }
+    if s.view.bar.is_some() || s.renaming.is_some() { return .None }
     let selected = s.snap.space.selected ?? return .None
     let index = session.find(s.snap.space, selected) ?? return .None
     let tab = s.snap.space.items[index].tab

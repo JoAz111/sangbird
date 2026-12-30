@@ -2,20 +2,17 @@
 namespace desktop
 
 test "scripted Hub cannot reuse a popup click for a local or credential URL" {
-    let s = start(.None)
-    s.installed_hub = true
     for text in ["file:///tmp/page.html", "https://x@example.org/", "blood://welcome"] {
         let data = Vec.filled<u8>(8, 0)
         data.push_u32_le(text.len().to_u32())
         data.push_bytes(std.bytes.of_str(text))
         data.push_bytes([0u8, 1])
-        assert new_address(s, data).is_none()
+        assert new_address(data).is_none()
     }
 }
 
 test "scripted Hub delivers marked and committed text only to a focused web card" {
     let s = start(.None)
-    s.installed_hub = true
     let key = source(s.snap.space, INITIAL, 0) ?? fail views.Failure.Invalid
     let route = channel.Route { renderer: key.tab.value, document: key.tab.value }
     s.cards.push(Card { source: .Some(key), endpoint: .Some(route) })
@@ -31,10 +28,8 @@ test "scripted Hub delivers marked and committed text only to a focused web card
 
 test "scripted Hub actions are queued only on the current card" {
     let s = start(.None)
-    assert window_url(s, "https://example.com/").is_none()
-    s.installed_hub = true
-    assert window_url(s, "file:///etc/passwd").is_none()
-    assert window_url(s, "https://user@example.com/").is_none()
+    assert window_url("file:///etc/passwd").is_none()
+    assert window_url("https://user@example.com/").is_none()
     open(mut s, .Today, "https://example.com/", "")
     let key = source(s.snap.space, INITIAL, 0) ?? fail views.Failure.Invalid
     let route = channel.Route { renderer: key.tab.value, document: key.tab.value }

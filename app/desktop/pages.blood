@@ -1,4 +1,4 @@
-/// Local document registry and one bounded, replaceable texture per visible pane.
+/// Built-in documents and one bounded, replaceable texture per visible pane.
 namespace desktop
 
 priv const WELCOME: str = "blood://welcome"
@@ -70,17 +70,13 @@ priv fn order() -> str {
     doc
 }
 
-/// Only the browser may select built-in content or authorize reading the main document.
-priv fn local_bytes(url: address.Address) -> Option<Vec<u8>> needs { std.sys.Fs } {
-    if !policy.offline(url) { return .None }
+/// Only the browser may select built-in content.
+priv fn local_bytes(url: address.Address) -> Option<Vec<u8>> {
     match url.href().split("#")[0] {
         "blood://welcome" => .Some(std.bytes.of_str(welcome()))
         "blood://flex" => .Some(std.bytes.of_str(flex()))
         "blood://order" => .Some(std.bytes.of_str(order()))
-        _ => {
-            let bytes = files.read(url, channel.HTML_BYTES_MAX) ?? return .None
-            .Some(std.slice.to_vec(bytes.view_of()))
-        }
+        _ => .None
     }
 }
 
@@ -92,33 +88,20 @@ priv struct Source {
     height: u64
 }
 
+/// Straight RGBA8 in device pixels, tightly packed.
+priv struct Surface { width: u64, height: u64, rgba: Vec<u8> }
+
 priv struct Card {
     viewport: u64 = 1
-    reported_url: str = ""
     loading: bool = false
-    back: bool = false
-    forward: bool = false
     cursor: views.Cursor = .Arrow
-    texture_token: Option<u64> = .None
-    drawing: bool = false
-    masks: Option<compositor.FontCache> = .None
-    grant: Option<Authority> = .None
-    pending: Option<navigation.Request> = .None
     endpoint: Option<channel.Route> = .None
-    html: Option<Vec<u8>> = .None
     queue: views.Commands = views.commands()
-    deadline: u64 = std.u64.MAX
-    title: str = ""
-    revision: Option<u64> = .None
-    moved: bool = false
-    link: Option<str> = .None
-    document: Option<navigation.Document> = .None
     source: Option<Source> = .None
-    surface: Option<compositor.Surface> = .None
+    surface: Option<Surface> = .None
     image: Option<ui.ImageId> = .None
     dirty: bool = false
     remainder: f64 = 0.0
-    born_ms: u64 = 0
     problem: str = ""
 }
 
@@ -138,50 +121,4 @@ priv fn source(p: session.Space, rect: shell.Rect, index: u64) -> Option<Source>
         width: (width * scale).floor().max(1.0).to_u64(),
         height: (height * scale).floor().max(1.0).to_u64()
     })
-}
-
-/// Convert packed RGBA words in network order regardless of host endianness.
-priv fn upload(
-    mut w: ui.Window, surface: compositor.Surface, old: Option<ui.ImageId>
-) -> ui.ImageId needs { ui.WindowHost } {
-    let bytes = compositor.rgba_bytes(surface)
-    if old is .Some(id) {
-        return w.replace_image(id, bytes, surface.width, surface.height)
-    }
-    w.upload_image(bytes, surface.width, surface.height)
-}
-
-/// Retire removed panes before loading replacements. The shell caps visible cards at four.
-priv fn reconcile(mut s: State, mut w: ui.Window, mut ids: navigation.Routes)
-    -> bool needs { std.sys.Fs, ui.WindowHost, std.sys.Net, std.sys.Clock }
-{
-    let request = s.request.take()
-    let rects = shell.panes(s.view, s.snap)
-    let changed = rects.len() != s.cards.len()
-    // Ends: each iteration removes one surplus pane.
-    while s.cards.len() > rects.len() {
-        let card = s.cards.pop() ?? break
-        if card.image is .Some(id) { w.release_image(id) }
-    }
-    for i in 0..rects.len() {
-        if i == s.cards.len() { s.cards.push(Card {}) }
-        let key = source(s.snap.space, rects[i], i)
-        let visit = false
-        if request is .Some(v) && key is .Some(k) { visit = v.tab == k.tab }
-        if visit || s.cards[i].source != key {
-            if visit || !resized(mut s.cards[i], key) {
-                let old = s.cards[i].image
-                if key is .Some(k) {
-                    present(mut s, i, k, request, mut ids)
-                } else { s.cards[i] = Card {} }
-                if old is .Some(id) && s.cards[i].image.is_none() { w.release_image(id) }
-            }
-            changed = true
-        }
-        if s.cards[i].dirty {
-            repaint(mut s.cards[i], mut w)
-            changed = true
-        }
-    }
-    changed
 }

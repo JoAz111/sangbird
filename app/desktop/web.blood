@@ -19,6 +19,14 @@ priv linear struct WebTab {
     crashed: bool = false
 }
 
+/// Resolve a tab's pane by identity, even after panes were reordered.
+priv fn mounted_pane(s: State, route: channel.Route) -> Option<u64> {
+    for i in 0..s.cards.len() {
+        if s.cards[i].endpoint == .Some(route) { return .Some(i) }
+    }
+    .None
+}
+
 /// New routes are never derived from pane positions.
 priv fn reconcile_web(mut s: State, mut w: ui.Window) -> bool needs { ui.WindowHost } {
     let rects = shell.panes(s.view, s.snap)
@@ -119,7 +127,7 @@ priv fn reply(mut tabs: Vec<WebTab>, data: [u8], mut ready: bool, p: hub_macos.P
 
 /// Cap packet handling separately from user input to give AppKit a turn under load.
 priv fn web_pump(mut s: State, p: hub_macos.Ports, mut tabs: Vec<WebTab>, mut ready: bool)
-    -> bool needs { hub_macos.Mach, views.Engine, std.sys.Fs } {
+    -> bool needs { hub_macos.Mach, views.Engine } {
     for _ in 0..views.EVENTS_PER_TURN {
         let packet = hub_macos.receive(p, 0) ?? return false
         let .Some(msg) = move packet else { break }
@@ -163,8 +171,8 @@ priv fn web_pump(mut s: State, p: hub_macos.Ports, mut tabs: Vec<WebTab>, mut re
 
 /// Share the native and headless runner. Capture only after upload and one more draw.
 priv fn web_loop(mut s: State, mut session: hub_macos.Session, options: Options,
-    mut runner: ui.app.Runner<ui.app.Main, Msg>, mut ids: navigation.Routes) -> u8 needs {
-    hub_macos.Mach, views.Engine, std.sys.Clock, std.sys.Fs, std.sys.Net, ui.WindowHost
+    mut runner: ui.app.Runner<ui.app.Main, Msg>) -> u8 needs {
+    hub_macos.Mach, views.Engine, std.sys.Clock, std.sys.Process, ui.WindowHost
 } {
     let tabs = Vec.new_linear<WebTab>()
     defer {
@@ -176,7 +184,11 @@ priv fn web_loop(mut s: State, mut session: hub_macos.Session, options: Options,
     let start = std.sys.Clock.now()
     let uploaded = false
     // Ends: window close; startup and test screenshots have independent deadlines.
-    while turn(mut s, mut runner, mut ids) {
+    while turn(mut s, mut runner) {
+        if s.refresh && options.screenshot.is_none() {
+            refresh_preferences(mut s)
+            runner.invalidate(ui.app.MAIN)
+        }
         let elapsed = std.sys.Clock.now()-start
         if !ready && elapsed > 10000000000 { return 1 }
         if options.screenshot is .Some(path) {
@@ -205,26 +217,38 @@ priv fn web_loop(mut s: State, mut session: hub_macos.Session, options: Options,
     0
 }
 
+/// An unreadable session starts fresh and is never overwritten.
+priv fn first_window(mut path: Option<str>) -> State needs {
+    std.sys.Fs, std.sys.Stdio
+} {
+    let file = path ?? return start(.None)
+    if !(std.sys.Fs.exists(file) ?? true) { return start(.None) }
+    if reopen(file) is .Some(restored) { return restored }
+    std.sys.Stdio.eprintln("desktop: unreadable session; starting without saving")
+    path = .None
+    start(.None)
+}
+
 /// Every window gets a new profile, even if the user's Ladybird UI is already open.
 priv fn web_window(options: Options) -> u8 needs {
-    std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Net,
+    std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock,
     hub_macos.Mach, views.Engine, ui.WindowHost
 } {
     let .Some(program) = hub_macos.application() else {
-        std.sys.Stdio.eprintln("Need pinned Ladybird. Set SANGBIRD_LADYBIRD or use --offline.")
+        std.sys.Stdio.eprintln("Sangbird needs the Ladybird release named in bridge/ladybird.pin.")
+        std.sys.Stdio.eprintln("Install it in /Applications or set SANGBIRD_LADYBIRD to its path.")
         return 2
     }
     let dir = std.r#test.TempDir.new() ?? return 2
     defer dir.close_quiet()
     let root = std.sys.Fs.resolve(dir.path()) ?? return 2
-    let s = start(.None)
-    s.installed_hub = true
+    let path = if options.private_window { Option<str>.None } else { options.session_file.clone() }
+    let s = first_window(mut path)
+    if options.screenshot.is_none() { refresh_preferences(mut s) }
     if options.input is .Some(url) {
-        if window_url(s, url).is_none() { return 2 }
+        if window_url(url).is_none() { return 2 }
         open(mut s, .Today, url, "")
     }
-    let ids = navigation.Routes.open()
-    defer navigation.Routes.dispose(move ids)
     let session = hub_macos.launch(program, root) ?? return 2
     let backing: ui.BackingScale = if options.scale == 2 { .Retina2x } else { .Scale1x }
     let runner = if options.screenshot.is_some() {
@@ -232,7 +256,11 @@ priv fn web_window(options: Options) -> u8 needs {
     } else { ui.app.Runner.open<ui.app.Main, Msg>() }
     defer runner.close()
     runner.set_idle_wait_ms(16)
-    let status = web_loop(mut s, mut session, options, mut runner, mut ids)
+    let status = web_loop(mut s, mut session, options, mut runner)
     if !hub_macos.stop(move session) { return 1 }
+    if status == 0 && path is .Some(file) && !save_window(s, file, options.private_window) {
+        std.sys.Stdio.eprintln("desktop: session save failed")
+        return 1
+    }
     status
 }

@@ -28,17 +28,13 @@ priv fn load_catalog(mut s: State) {
 /// Presentation follows each sample so the next event sees the new field revision.
 @target(os: "macos")
 test "palette key to rows with 1000 tabs and 10000 history entries at 2x" {
-    provide { std.sys.Host, ui.WindowHost, std.Unsafe, sandbox_macos.Host } {
-        let ids = navigation.Routes.open()
-        defer navigation.Routes.dispose(move ids)
+    provide { std.sys.Host, ui.WindowHost, std.Unsafe, hub_macos.Mach, views.Installed } {
         let r = ui.app.Runner.open_headless<ui.app.Main, Msg>(.Retina2x)
         defer r.close()
         r.set_idle_wait_ms(0)
         let s = start(.None)
-        let pool = Vec.new_linear<renderers.Live>()
-        defer shutdown(move pool)
-        assert settle(mut s, mut r, mut ids, mut pool)
-        assert press_key(mut r, mut s, mut ids, .Char { ch: 't' }, ui.Mods { cmd: true })
+        assert settle(mut s, mut r)
+        assert press_key(mut r, mut s, .Char { ch: 't' }, ui.Mods { cmd: true })
         load_catalog(mut s)
         let times: Vec<u64> = []
         for _ in 0..10 {
@@ -50,9 +46,9 @@ test "palette key to rows with 1000 tabs and 10000 history entries at 2x" {
                 assert s.results.len() == 15
                 assert s.results[0].hint == "Switch to Tab"
                 assert s.results[1].title == s.field.value
-                assert turn(mut s, mut r, mut ids)
+                assert turn(mut s, mut r)
             }
-            assert press_key(mut r, mut s, mut ids, .Char { ch: 'a' }, ui.Mods { cmd: true })
+            assert press_key(mut r, mut s, .Char { ch: 'a' }, ui.Mods { cmd: true })
         }
         times.sort()
         let dir = std.os.env("BLOOD_PALETTE_OUT") ?? ""
@@ -67,23 +63,19 @@ test "palette key to rows with 1000 tabs and 10000 history entries at 2x" {
 /// Capture synthetic profiles only; no session data or real clipboard is read.
 @target(os: "macos")
 test "palette light and dark results are presented at 2x" {
-    provide { std.sys.Host, ui.WindowHost, std.Unsafe, sandbox_macos.Host } {
+    provide { std.sys.Host, ui.WindowHost, std.Unsafe, hub_macos.Mach, views.Installed } {
         for mode in ["light", "dark"] {
-            let ids = navigation.Routes.open()
-            defer navigation.Routes.dispose(move ids)
             let r = ui.app.Runner.open_headless<ui.app.Main, Msg>(.Retina2x)
             defer r.close()
             r.set_idle_wait_ms(0)
             let s = start(.None)
-            let pool = Vec.new_linear<renderers.Live>()
-            defer shutdown(move pool)
-            assert settle(mut s, mut r, mut ids, mut pool)
+            assert settle(mut s, mut r)
             s.system_dark = mode == "dark"
             project(mut s)
-            assert press_key(mut r, mut s, mut ids, .Char { ch: 't' }, ui.Mods { cmd: true })
+            assert press_key(mut r, mut s, .Char { ch: 't' }, ui.Mods { cmd: true })
             assert inject(mut r, mut s, .Commit { text: "tab" })
-            assert turn(mut s, mut r, mut ids)
-            assert press_key(mut r, mut s, mut ids, .Down, ui.Mods {})
+            assert turn(mut s, mut r)
+            assert press_key(mut r, mut s, .Down, ui.Mods {})
             assert s.results.len() >= 5
             assert s.results[0].hint != ""
             let dir = std.os.env("BLOOD_PALETTE_OUT") ?? ""

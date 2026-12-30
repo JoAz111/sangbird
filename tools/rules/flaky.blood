@@ -142,10 +142,7 @@ priv fn observed(text: str, status: std.sys.Exit, name: str, seed: u64) -> Outco
 priv fn rerun(item: Choice, index: u64) -> str {
     let quoted = item.name.replace("'", "'\\''")
     let seed = if item.seeded { " --seed $index" } else { "" }
-    let slow = if index >= ROUNDS && item.name.starts_with("desktop.") {
-        "SANGBIRD_SLOW_INPUT=1 "
-    } else { "" }
-    "${slow}BLOOD_NO_VERDICT_CACHE=1 blood --frozen test --exact -k '$quoted'$seed"
+    "BLOOD_NO_VERDICT_CACHE=1 blood --frozen test --exact -k '$quoted'$seed"
 }
 
 /// Blood 0.0.28 lists no seed arity. It refuses a seed for a plain test before running it, so
@@ -174,10 +171,6 @@ priv fn attempt(item: Choice, index: u64, budget: u64) -> Outcome needs {
     let cmd = compiler(args)
     if (try cmd.args.insert(2, "BLOOD_NO_VERDICT_CACHE=1")) is .Err(_) {
         fail std.sys.io(.Invalid, "compiler environment")
-    }
-    let slow = if index >= ROUNDS { "1" } else { "0" }
-    if (try cmd.args.insert(2, "SANGBIRD_SLOW_INPUT=$slow")) is .Err(_) {
-        fail std.sys.io(.Invalid, "input delay")
     }
     cmd.timeout_ns = budget
     let result = std.sys.run_bytes(cmd, 1 << 20)?
@@ -223,14 +216,14 @@ priv fn loaded(item: Choice, end: u64, mut counts: Counts) needs {
     if child.try_wait()?.is_some() { fail std.sys.io(.Invalid, "load process stopped") }
 }
 
-/// Prepare the same desktop peers as the full gate, then spend at most twenty minutes sampling.
+/// Prepare the same page processes as the full gate, then spend at most twenty minutes sampling.
 priv fn repeat_changed(o: Options) -> bool needs {
     std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Stdio
 } fails { std.sys.IoError, std.sys.Nonzero, std.json.Bad } {
     let tests = discover(o)?
     std.sys.Stdio.write_out("${tests.len()} tests selected; $ROUNDS alone, $ROUNDS loaded\n")?
     for item in tests {
-        if !item.name.starts_with("desktop.") { continue }
+        if !item.name.starts_with("isolation.") { continue }
         for name in ["renderer", "isolation"] {
             if !blood_passes(["build", "$name.main", "-o", "out/$name"])? { return false }
         }

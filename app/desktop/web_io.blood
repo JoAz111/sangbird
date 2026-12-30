@@ -1,9 +1,8 @@
 /// Translate service commands and asynchronous Hub events on the window thread.
 namespace desktop
 
-/// Keep the offline destination policy unchanged even when the app is installed.
-priv fn window_url(s: State, text: str) -> Option<address.Address> {
-    if !s.installed_hub { return destination(text, s.cwd) }
+/// The window opens web addresses without credentials, its built-in pages and a blank page.
+priv fn window_url(text: str) -> Option<address.Address> {
     if text.is_empty() || text.len() > 4000 { return .None }
     let url = address.parse(text) ?? return .None
     if !url.username().is_empty() || !url.password().is_empty() { return .None }
@@ -21,7 +20,7 @@ priv fn web_action(mut s: State, tab: session.TabId, action: session.Action) {
         let key = s.cards[j].source ?? continue
         if key.tab != tab { continue }
         let cmd: views.Command = match action {
-            .Navigate { url } => .Navigate((window_url(s, url) ?? return).href())
+            .Navigate { url } => .Navigate((window_url(url) ?? return).href())
             .Reload => if s.cards[j].loading { .Stop } else { .Reload }
             .Back => .Back
             .Forward => .Forward
@@ -34,14 +33,13 @@ priv fn web_action(mut s: State, tab: session.TabId, action: session.Action) {
 
 /// Restrict the in-memory HTML path to packaged pages. The Hub owns all HTTP loads.
 priv fn web_load(p: hub_macos.Ports, id: u64, text: str) -> bool
-    needs { hub_macos.Mach, std.sys.Fs } {
+    needs { hub_macos.Mach } {
     let url = address.parse(text) ?? return false
     if policy.network(url) {
         if !url.password().is_empty() || !url.username().is_empty() { return false }
         return hub_macos.send(p, hub_macos.encode_view_load(id, text))
     }
     if text == "about:blank" { return hub_macos.send(p, hub_macos.encode_view_load_html(id, [])) }
-    if url.scheme() != "blood" { return false }
     let bytes = local_bytes(url) ?? return false
     return hub_macos.send(p, hub_macos.encode_view_load_html(id, bytes))
 }
@@ -56,7 +54,7 @@ priv fn pointer(p: hub_macos.Ports, mut tab: WebTab, e: hub_macos.Pointer)
 
 /// Validate at the shared boundary before encoding the provider-specific payload.
 priv fn web_command(p: hub_macos.Ports, mut tab: WebTab, move cmd: views.Command) -> bool
-    needs { hub_macos.Mach, views.Engine, std.sys.Fs } {
+    needs { hub_macos.Mach, views.Engine } {
     let .Ok(.Native(command)) = try views.send(tab.route, move cmd) else { return false }
     let id = tab.id
     let ratio = tab.size.scale_milli.to_f64()/1000.0
@@ -105,7 +103,7 @@ priv fn web_command(p: hub_macos.Ports, mut tab: WebTab, move cmd: views.Command
 
 /// Reconcile visibility, focus and device scale even when the CSS bounds are unchanged.
 priv fn update_web(mut s: State, p: hub_macos.Ports, mut tab: WebTab)
-    -> bool needs { hub_macos.Mach, views.Engine, std.sys.Fs } {
+    -> bool needs { hub_macos.Mach, views.Engine } {
     let .Some(i) = mounted_pane(s, tab.route) else {
         if tab.visible && !web_command(p, mut tab, .Visible(false)) { return false }
         tab.visible = false
@@ -161,7 +159,7 @@ priv fn publish_web(mut s: State, mut tab: WebTab, move update: views.Update)
     if checked.route != tab.route { return }
     match checked.update {
         .Address(url) => {
-            let target = window_url(s, url) ?? return
+            let target = window_url(url) ?? return
             if !policy.network(target) { return }
             tab.url = target.href()
         }
@@ -193,11 +191,13 @@ priv fn accept_web(mut s: State, tab: WebTab, data: [u8]) needs { hub_macos.Mach
     let width = tab.size.width
     let height = tab.size.height
     let bgra = hub_macos.pixels(tab.stores, data, width, height) ?? return
-    let pixels = Vec.filled<u32>(width*height, 0)
-    for i in 0..pixels.len() {
-        pixels[i] = (std.bytes.load_u32_le(bgra, i*4) << 8) | 255
+    let rgba = Vec.filled<u8>(width*height*4, 255)
+    for i in 0..width*height {
+        rgba[4*i] = bgra[4*i+2]
+        rgba[4*i+1] = bgra[4*i+1]
+        rgba[4*i+2] = bgra[4*i]
     }
-    s.cards[pane].surface = .Some(compositor.Surface { width, height, pixels: move pixels })
+    s.cards[pane].surface = .Some(Surface { width, height, rgba: move rgba })
     s.cards[pane].dirty = true
     s.web_changed = true
 }

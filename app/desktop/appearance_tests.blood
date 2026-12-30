@@ -28,21 +28,19 @@ priv fn lavender_pixel(data: [u8], x: u64, y: u64) -> bool {
 
 @target(os: "macos")
 test "reopening a window with the original three-field theme preserves its flat pixel" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Net.Live, ui.WindowHost } {
-        let ids = navigation.Routes.open()
-        defer navigation.Routes.dispose(move ids)
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, ui.WindowHost } {
         let r = ui.app.Runner.open_headless<ui.app.Main, Msg>(.Scale1x)
         defer r.close()
         r.set_idle_wait_ms(0)
         let s = start(.None)
-        let saved = SavedWindow { model: s.model.clone(), histories: [] }
+        let saved = SavedWindow { model: s.model.clone() }
         let old = "{\"base_rgb\":2303807,\"accent_rgb\":4804480,\"dark\":true}"
         let payload = std.json.encode(saved).replace(std.json.encode(s.snap.space.theme), old)
         assert payload.contains(old)
         storage.save("/legacy", payload)?
-        let restored = reopen("/legacy", mut ids) ?? fail navigation.Exhausted {}
-        assert turn(mut restored, mut r, mut ids)
-        assert turn(mut restored, mut r, mut ids)
+        let restored = reopen("/legacy") ?? fail views.Failure.Invalid
+        assert turn(mut restored, mut r)
+        assert turn(mut restored, mut r)
         assert pixel(pixels(mut r), 360, 4) == 0x23273fff
     }
 }
@@ -66,31 +64,16 @@ test "Ink space selects without a light shadow and uses the blank tile fallback"
 }
 
 @target(os: "macos")
-test "native history buttons and dock dispatch only available actions" {
-    provide { std.sys.Host, ui.WindowHost, std.Unsafe, sandbox_macos.Host } {
-        let pool = Vec.new_linear<renderers.Live>()
-        defer shutdown(move pool)
-        let ids = navigation.Routes.open()
-        defer navigation.Routes.dispose(move ids)
+test "native history buttons reach the page and the dock opens the command bar" {
+    provide { std.sys.Host, ui.WindowHost, std.Unsafe, hub_macos.Mach, views.Installed } {
         let r = ui.app.Runner.open_headless<ui.app.Main, Msg>(.Scale1x)
         defer r.close()
         r.set_idle_wait_ms(0)
         let s = start(.None)
-        assert settle(mut s, mut r, mut ids, mut pool)
-        assert !enabled(s, .NavBack)
-        assert !enabled(s, .NavForward)
-        assert enabled(s, .NavReload)
+        assert settle(mut s, mut r)
         assert inject(mut r, mut s, .Down { x: 238.0, y: 23.0 })
         assert inject(mut r, mut s, .Up { x: 238.0, y: 23.0 })
-        assert s.request.is_none()
-        act(mut s, .Navigate { url: ORDER })
-        assert settle(mut s, mut r, mut ids, mut pool)
-        assert enabled(s, .NavBack)
-        assert inject(mut r, mut s, .Down { x: 238.0, y: 23.0 })
-        assert inject(mut r, mut s, .Up { x: 238.0, y: 23.0 })
-        assert settle(mut s, mut r, mut ids, mut pool)
-        assert enabled(s, .NavForward)
-        assert address(s.snap.space) == WELCOME
+        assert s.cards[0].queue.take_first() is .Some(.Back)
         assert shell.hit_test(s.view, s.snap, 302.0, 776.0) == .DockPlus
         assert inject(mut r, mut s, .Down { x: 302.0, y: 776.0 })
         assert inject(mut r, mut s, .Up { x: 302.0, y: 776.0 })
@@ -101,18 +84,16 @@ test "native history buttons and dock dispatch only available actions" {
 @target(os: "macos")
 test "five favorites share the same half-point grid for drawing and activation" {
     provide { std.sys.Host, ui.WindowHost } {
-        let ids = navigation.Routes.open()
-        defer navigation.Routes.dispose(move ids)
         let r = ui.app.Runner.open_headless<ui.app.Main, Msg>(.Scale1x)
         defer r.close()
         r.set_idle_wait_ms(0)
         let s = start(.None)
         for i in 0..3 { open(mut s, .Favorite, ORDER, "Item $i") }
         open(mut s, .Today, WELCOME, "Welcome")
-        assert turn(mut s, mut r, mut ids)
-        assert turn(mut s, mut r, mut ids)
+        assert turn(mut s, mut r)
+        assert turn(mut s, mut r)
         let target = shell.hit_test(s.view, s.snap, 165.0, 174.0)
-        let .FavoriteTile { item } = target else { fail navigation.Exhausted {} }
+        let .FavoriteTile { item } = target else { fail views.Failure.Invalid }
         assert inject(mut r, mut s, .Down { x: 165.0, y: 174.0 })
         assert inject(mut r, mut s, .Up { x: 165.0, y: 174.0 })
         assert s.snap.space.selected == .Some(item)
@@ -143,19 +124,17 @@ test "flat session theme remains readable and gradient colors round trip" {
 @target(os: "macos")
 test "a native hover reveals the close mark and the matching hit closes the selected row" {
     provide { std.sys.Host, ui.WindowHost } {
-        let ids = navigation.Routes.open()
-        defer navigation.Routes.dispose(move ids)
         let r = ui.app.Runner.open_headless<ui.app.Main, Msg>(.Scale1x)
         defer r.close()
         r.set_idle_wait_ms(0)
         let s = start(.None)
-        assert turn(mut s, mut r, mut ids)
-        assert turn(mut s, mut r, mut ids)
-        let id = s.snap.space.selected ?? fail navigation.Exhausted {}
+        assert turn(mut s, mut r)
+        assert turn(mut s, mut r)
+        let id = s.snap.space.selected ?? fail views.Failure.Invalid
         assert shell.hit_test(s.view, s.snap, 306.0, 355.0) == .TabClose { item: id }
         let before = pixels(mut r)
         assert inject(mut r, mut s, .Move { x: 100.0, y: 355.0 })
-        assert turn(mut s, mut r, mut ids)
+        assert turn(mut s, mut r)
         let after = pixels(mut r)
         let changed = false
         for y in 344..365 {

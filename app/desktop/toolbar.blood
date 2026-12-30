@@ -1,50 +1,5 @@
-/// Cra d0fc6914 PaneToolbarView.swift:778–887 and ToolbarColor.swift (MIT, NOTICE.md).
+/// Cra d0fc6914 PaneToolbarView.swift:778–887 (MIT, NOTICE.md).
 namespace desktop
-
-/// Read a two by twelve point patch from the first committed frame. Surface pixels are
-/// packed RGBA words in the renderer's logical viewport, independent of backing scale.
-priv fn sample_bar(surface: compositor.Surface) -> Option<u32> {
-    let w = surface.width
-    if w < 2 || surface.height < 12 || w > surface.pixels.len()/12 { return .None }
-    let red = 0u32
-    let green = 0u32
-    let blue = 0u32
-    for y in 0..12 {
-        for x in w-2..w {
-            let pixel = surface.pixels[y*w+x]
-            red += pixel >> 24
-            green += (pixel >> 16) & 255
-            blue += (pixel >> 8) & 255
-        }
-    }
-    assert red <= 6120
-    assert green <= 6120
-    assert blue <= 6120
-    .Some((((red+12)/24) << 16) | (((green+12)/24) << 8) | ((blue+12)/24))
-}
-
-/// The committed document owns the reading. A scroll must not retint the bar.
-@derive(Copy)
-priv struct BarSample { document: navigation.Document, rgb: u32 }
-
-/// Retain only visible pane readings; the session limits splits to eight panes.
-priv fn remember_colors(mut s: State) {
-    if !shell.has_toolbar(s.view, s.snap.space) { return }
-    for i in 0..s.cards.len() {
-        let card = s.cards[i]
-        if card.pending.is_some() { continue }
-        let .Some(document) = card.document else { continue }
-        if i < s.colors.len() && s.colors[i] is .Some(old) && old.document == document {
-            continue
-        }
-        let .Some(surface) = card.surface else { continue }
-        let rgb = sample_bar(surface) ?? continue
-        for _ in s.colors.len()..i+1 { s.colors.push(.None) }
-        assert i < s.colors.len()
-        assert i < 8
-        s.colors[i] = .Some(BarSample { document, rgb })
-    }
-}
 
 /// A toolbar press always targets the pane whose button received it.
 priv fn pane_command(mut s: State, i: u64, key: shell.Key, mut cmds: ui.Cmds<Msg>) {
@@ -77,11 +32,8 @@ priv fn tool(mut v: ui.View<Msg>, pane: u64, key: shell.Key, symbol: str, label:
 /// Reserve equal widths on either side so the host stays centered when the toggle moves.
 priv fn toolbar(mut v: ui.View<Msg>, s: State, i: u64, width: f32, active: bool) {
     let p = s.snap.space
-    let rgb = if p.theme.dark { 0u32 } else { 0xffffffu32 }
-    if i < s.colors.len() && i < s.cards.len() && s.colors[i] is .Some(sample)
-        && s.cards[i].document == .Some(sample.document) { rgb = sample.rgb }
-    let c = ui.rgb_bytes(rgb)
-    let light = 0.2126*c[0].to_f64()+0.7152*c[1].to_f64()+0.0722*c[2].to_f64() > 153.0
+    let light = !p.theme.dark
+    let rgb = if light { 0xffffffu32 } else { 0u32 }
     let ink = ui.Color.from_rgb(if light { 0 } else { 0xffffff }, 0.75)
     let style = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(rgb, 1.0)) })
     let split = p.focused_pane.is_some() && p.panes.len() > 1
@@ -100,7 +52,7 @@ priv fn toolbar(mut v: ui.View<Msg>, s: State, i: u64, width: f32, active: bool)
             tool(mut v, i, .Back, "arrow.left", "Back", ink, back)
             tool(mut v, i, .Forward, "arrow.right", "Forward", ink, forward)
             if wide && (active || hovered) {
-                if s.installed_hub && i < s.cards.len() && s.cards[i].loading {
+                if i < s.cards.len() && s.cards[i].loading {
                     tool(mut v, i, .Reload, "xmark", "Stop", ink, true)
                 } else {
                     tool(mut v, i, .Reload, "arrow.clockwise", "Reload", ink, p.selected.is_some())

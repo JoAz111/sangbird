@@ -9,7 +9,7 @@ priv fn choose_result(mut s: State, i: u64) {
     route(mut s, .KeyPress { key: .Return })
 }
 
-/// Dismiss an offline explanation without sending Escape into the document.
+/// Dismiss an explanation without sending Escape into the document.
 priv fn command_key(mut s: State, key: shell.Key, mut cmds: ui.Cmds<Msg>) {
     if s.notice.is_some() && key == .Escape && s.view.bar.is_none() {
         s.notice = .None
@@ -35,21 +35,7 @@ priv fn window_focus(mut r: ui.app.Runner<ui.app.Main, Msg>) -> ui.Id {
 /// Building the folded profile index is an opening cost, never a draw or arrow-key cost.
 priv fn index_window(mut s: State) {
     let index = shell.catalog(s.snap, s.now_ms)
-    let tabs = std.BTreeSet.new<u64>()
-    for row in s.snap.space.items { let _ = tabs.insert(row.tab.value) }
-    for space in session.other_spaces(s.model) {
-        shell.add_space_rows(mut index, space, false)
-        for row in space.items { let _ = tabs.insert(row.tab.value) }
-    }
-    // A writer belongs to one tab. Only visit the active profile's committed history.
-    for track in s.tracks {
-        if !tabs.contains(track.tab.value) { continue }
-        for i in 0..track.writer.history.len() {
-            if i != track.writer.cursor {
-                shell.add_visit(mut index, track.writer.history[i].url.href())
-            }
-        }
-    }
+    for space in session.other_spaces(s.model) { shell.add_space_rows(mut index, space, false) }
     s.index = .Some(move index)
 }
 
@@ -98,13 +84,9 @@ priv fn palette_key(mut s: State, key: shell.Key) -> bool {
                 s.notice = .Some("Search is not enabled yet. No search provider is configured.")
                 return true
             }
-            // No network request, writer, new tab or session mutation precedes policy.
-            let .Some(target) = window_url(s, url) else {
-                if s.installed_hub {
-                    s.notice = .Some("Enter an HTTP or HTTPS address without credentials.")
-                    return true
-                }
-                s.notice = .Some("The public web is not enabled yet. Open a local HTML file.")
+            // No network request, new tab or session mutation precedes policy.
+            let .Some(target) = window_url(url) else {
+                s.notice = .Some("Enter an HTTP or HTTPS address without credentials.")
                 return true
             }
             if bar.owner == .Address { act(mut s, .Navigate { url: target.href() }) }

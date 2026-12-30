@@ -81,14 +81,10 @@ priv fn app_members() -> Vec<Member> {
         Member {
             path: "app/desktop", name: "desktop",
             deps: [
-                "address", "browser_navigation", "channel", "compositor", "display", "files",
-                "font_store", "fonts_macos", "hub_macos",
-                "identity", "navigation", "network", "policy", "renderers", "resources",
-                "sandbox", "sandbox_macos", "session", "shell",
-                "storage", "transport", "ui", "ui.app", "ui.tokens", "views",
+                "address", "channel", "display", "hub_macos", "policy", "session", "shell",
+                "storage", "ui", "ui.app", "ui.tokens", "views",
             ],
-            // Two threads read fonts and draw pages so that the window never waits for either.
-            caps: "Clock Env Fs Net Process Scheduler Stdio", program: true, symbols: .Some([])
+            caps: "Clock Env Fs Process Stdio", program: true, symbols: .Some([])
         },
     ]
 }

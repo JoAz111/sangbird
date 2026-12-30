@@ -1,10 +1,9 @@
-/// The UI holds only queues and browser-owned textures. Process handles live in drive.
+/// The UI holds only queues and browser-owned textures. The Hub driver empties the queues.
 namespace desktop
 
 /// A saturated input queue retires this card without submitting a partial interaction.
 priv fn enqueue(mut card: Card, move message: views.Command) {
     if card.endpoint.is_none() { return }
-    if message is .Scroll { .. } || message is .Resize { .. } { card.moved = true }
     if !card.queue.enqueue(move message) { failed(mut card) }
 }
 
@@ -15,7 +14,6 @@ priv fn resized(mut card: Card, key: Option<Source>) -> bool {
     if next.tab != old.tab || next.url != old.url { return false }
     if card.viewport == std.u64.MAX { return false }
     card.viewport += 1
-    card.texture_token = .None
     card.source = key.clone()
     let size = views.Size { width: next.width, height: next.height }
     let viewport = card.viewport
@@ -37,7 +35,7 @@ priv fn wheel(mut s: State, pane: u64, dy: f64) {
     if step != 0 { enqueue(mut s.cards[pane], .Scroll { dx: 0, dy: step, phase: .None }) }
 }
 
-/// A click yields at most one link, delivered asynchronously with its matching frame.
+/// Reject a point outside the card, including one that is not a number.
 priv fn click_card(mut card: Card, x: f64, y: f64, rect: shell.Rect) {
     let .Some(key) = card.source else { return }
     if rect.width <= 0.0 || rect.height <= 0.0 || x < 0.0 || y < 0.0 { return }
@@ -47,34 +45,14 @@ priv fn click_card(mut card: Card, x: f64, y: f64, rect: shell.Rect) {
     enqueue(mut card, .Mouse { kind: .Click, x: px, y: py, buttons: 1, modifiers: 0 })
 }
 
-/// Consume each deadline once. Only a validated reply can schedule another tick.
-priv fn run_timers(mut s: State, now_ms: u64) {
-    if now_ms < s.page_ms + 4 && s.page_ms != 0 { return }
-    s.page_ms = now_ms
-    for i in 0..s.cards.len() {
-        let age = now_ms.saturating_sub(s.cards[i].born_ms)
-        if age < s.cards[i].deadline { continue }
-        s.cards[i].deadline = std.u64.MAX
-        enqueue(mut s.cards[i], .Tick(age))
-    }
-}
-
-/// A deadline is in document time, with a four millisecond minimum between ticks.
-priv fn next_wake(s: State) -> Option<u64> {
-    let first = std.u64.MAX
-    for card in s.cards {
-        first = std.num.min(first, card.born_ms.saturating_add(card.deadline))
-    }
-    if first == std.u64.MAX { return .None }
-    .Some(std.num.max(first, s.page_ms + 4))
-}
-
 /// Release the previous texture exactly once, including on process failure.
 priv fn repaint(mut card: Card, mut w: ui.Window) needs { ui.WindowHost } {
     card.dirty = false
     let old = card.image.take()
     if card.surface is .Some(surface) {
-        let image = upload(mut w, surface, old)
+        let image = if old is .Some(id) {
+            w.replace_image(id, surface.rgba, surface.width, surface.height)
+        } else { w.upload_image(surface.rgba, surface.width, surface.height) }
         if !image.is_none() {
             card.image = .Some(image)
             return
@@ -84,17 +62,11 @@ priv fn repaint(mut card: Card, mut w: ui.Window) needs { ui.WindowHost } {
     if old is .Some(id) { w.release_image(id) }
 }
 
-/// Revoke publication and leave the tab's committed history intact.
+/// Revoke publication and leave the tab in the session.
 priv fn failed(mut card: Card) {
     card.endpoint = .None
-    card.texture_token = .None
-    card.pending = .None
-    card.drawing = false
     card.queue = views.commands()
-    card.html = .None
     card.surface = .None
-    card.grant = .None
-    card.deadline = std.u64.MAX
     card.problem = "Page stopped. Reload to try again."
     card.dirty = true
 }

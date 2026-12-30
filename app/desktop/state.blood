@@ -1,89 +1,40 @@
 /// Single-window session adapter. Host resources are reconciled between runner turns.
 namespace desktop
 
-/// The disk format carries URLs only. A previous renderer can never regain its lease.
+/// The disk format carries URLs only. Every tab loads again after a restart.
 @derive(std.Json)
-priv struct SavedTrack { tab: session.TabId, urls: Vec<str>, cursor: u64 }
-@derive(std.Json)
-priv struct SavedWindow {
-    model: session.Session
-    histories: Vec<SavedTrack>
-    frame: Option<WindowFrame> = .None
-}
+priv struct SavedWindow { model: session.Session, frame: Option<WindowFrame> = .None }
 
-/// Serialize only a regular window. Empty tracks are failed first loads.
+/// Serialize only a regular window.
 priv fn save_window(s: State, path: str, private_window: bool) -> bool needs { std.sys.Fs } {
     if private_window || !session.persistable(s.model) { return true }
-    let histories: Vec<SavedTrack> = []
-    for track in s.tracks {
-        if track.writer.history.is_empty() { continue }
-        let urls = [entry.url.href() for entry in track.writer.history]
-        histories.push(SavedTrack { tab: track.tab, urls, cursor: track.writer.cursor })
-    }
-    let saved = SavedWindow { model: s.model.clone(), histories, frame: s.frame }
+    let saved = SavedWindow { model: s.model.clone(), frame: s.frame }
     (try storage.save(path, std.json.encode(saved))) is .Ok(_)
 }
 
-/// Mint fresh, inert history identities. No scripts run while reading a saved session.
-priv fn cold_track(saved: SavedTrack, mut ids: navigation.Routes) -> Option<Track> {
-    if saved.urls.len() > browser_navigation.HISTORY_MAX || saved.cursor >= saved.urls.len() {
-        return .None
-    }
-    let raw = saved.tab.value
-    let (frame, sender) = navigation.bind(raw, raw) ?? return .None
-    let writer = browser_navigation.State.new(frame)
-    for text in saved.urls {
-        let url = destination(text, "") ?? return .None
-        if url.href() != text { return .None }
-        let commands = browser_navigation.start_navigation(mut writer, mut ids, sender,
-            url, true, .None) ?? return .None
-        if commands.len() != 1 { return .None }
-        let .Start(load) = commands[0] else { return .None }
-        if ready(mut writer, mut ids, load, sender).is_none() { return .None }
-    }
-    let delta = saved.cursor.to_i64() - writer.cursor.to_i64()
-    let _ = browser_navigation.traverse_history(mut writer, mut ids, delta)
-    let _ = browser_navigation.handle_renderer_crash(mut writer, sender)
-    .Some(Track { tab: saved.tab, writer })
-}
-
 /// Reject the entire snapshot before publishing any projection or opening documents.
-priv fn reopen(path: str, mut ids: navigation.Routes) -> Option<State> needs { std.sys.Fs } {
+priv fn reopen(path: str) -> Option<State> needs { std.sys.Fs } {
     let data = storage.read(path) ?? return .None
     let saved = std.json.decode<SavedWindow>(data) ?? return .None
-    if !session.restorable(saved.model, WINDOW) || saved.histories.len() > 32 * 512 {
-        return .None
-    }
+    if !session.restorable(saved.model, WINDOW) { return .None }
     for text in session.destinations(saved.model) {
-        let url = destination(text, "") ?? return .None
+        let url = window_url(text) ?? return .None
         if url.href() != text { return .None }
-    }
-    let seen = std.BTreeSet.new<u64>()
-    let tracks: Vec<Track> = []
-    for history in saved.histories {
-        if !seen.insert(history.tab.value) || !session.loaded(saved.model, history.tab) {
-            return .None
-        }
-        let restored = cold_track(history, mut ids) ?? return .None
-        tracks.push(move restored)
     }
     let snap = session.snapshot(saved.model, WINDOW)
     if !session.valid_colors(saved.model) { return .None }
     let frame = checked_frame(saved.frame)
-    .Some(State { model: saved.model, snap, tracks, frame })
+    .Some(State { model: saved.model, snap, frame })
 }
 
 priv const WINDOW: session.WindowId = session.WindowId { value: 1 }
 priv const INITIAL: shell.Rect = shell.Rect { width: 1280.0, height: 800.0 }
 
 priv struct State {
-    installed_hub: bool = false
     web_changed: bool = false
     pointer_pane: Option<u64> = .None
     tools: WebTools = WebTools {}
     inbox: views.Inbox = views.inbox()
-    mounted: Vec<channel.Route> = []
-    installed: Option<font_store.Catalog> = .None
     model: session.Session
     snap: session.Snapshot
     view: shell.State = shell.start(INITIAL)
@@ -104,50 +55,14 @@ priv struct State {
     refresh: bool = false
     focused: bool = false
     fullscreen: bool = false
-    polling: bool = false
     animate: bool = false
     slide: Option<Slide> = .None
     swipe: f32 = 0.0
     swipe_ms: u64 = 0
     cards: Vec<Card> = []
-    colors: Vec<Option<BarSample>> = []
     icons: Vec<IconTexture> = []
-    tracks: Vec<Track> = []
-    cwd: str = ""
-    request: Option<Visit> = .None
     now_ms: u64 = 0
     page_ms: u64 = 0
-}
-
-/// One frame writer per live tab, independent of which pane shows it.
-priv struct Track { tab: session.TabId, writer: browser_navigation.State }
-priv struct Visit { tab: session.TabId, action: session.Action }
-
-/// Address-bar paths are native filenames. Link references always use URL resolution.
-priv fn destination(input: str, cwd: str) -> Option<address.Address> {
-    if input.is_empty() || input.len() > 4096 { return .None }
-    let url = if input.contains("://") || input.starts_with("file:") {
-        address.parse(input) ?? return .None
-    } else {
-        let path = if input.starts_with("/") { input.clone() } else { "$cwd/$input" }
-        address.from_path(path) ?? return .None
-    }
-    if url.href().len() > 4096 || !(policy.offline(url) || policy.loopback(url)) { return .None }
-    .Some(move url)
-}
-
-/// Resolve against the actual clicked document, rejecting a click from an obsolete card.
-priv fn follow_click(mut s: State, pane: u64, x: f64, y: f64, rect: shell.Rect) {
-    let key = source(s.snap.space, rect, pane) ?? return
-    if s.cards[pane].source != .Some(key.clone()) { return }
-    click_card(mut s.cards[pane], x, y, rect)
-    let href = s.cards[pane].link.take() ?? return
-    let base = address.parse(key.url) ?? return
-    let next = address.resolve(base, href) ?? return
-    if policy.loopback(base) {
-        if !policy.loopback(next) { return }
-    } else if !policy.offline(next) || next.href().len() > 4096 { return }
-    route(mut s, .LinkClick { link: shell.Link { url: next.href() } })
 }
 
 priv enum Msg {
@@ -193,7 +108,7 @@ priv fn apply(mut s: State, intent: session.Intent) {
     match intent.action {
         .Open { kind, url, title, source, little } => {
             if kind != .Folder {
-                let target = window_url(s, url) ?? return
+                let target = window_url(url) ?? return
                 request.action = .Open { kind, url: target.href(), title: title.clone(),
                     source, little }
             }
@@ -202,33 +117,14 @@ priv fn apply(mut s: State, intent: session.Intent) {
             let id = s.snap.space.selected ?? return
             let i = session.find(s.snap.space, id) ?? return
             let tab = s.snap.space.items[i].tab
-            if s.installed_hub {
-                web_action(mut s, tab, intent.action)
-                return
-            }
-            s.request = .Some(Visit { tab, action: intent.action.clone() })
+            web_action(mut s, tab, intent.action)
             return
         }
         _ => {}
     }
     if session.apply(mut s.model, request) == .Applied {
         project(mut s)
-        match intent.action {
-            .Close { .. } | .RowClose { .. } | .ClearToday | .AutoArchive => prune(mut s)
-            _ => {}
-        }
         if s.snap.space.selected != .None { s.view.side.hidden_by_toggle = false }
-    }
-}
-
-/// Walk backwards so retiring a writer cannot change the unvisited indices.
-priv fn prune(mut s: State) {
-    let count = s.tracks.len()
-    for n in 0..count {
-        let i = count - n - 1
-        if session.loaded(s.model, s.tracks[i].tab) { continue }
-        let _ = browser_navigation.close_frame(mut s.tracks[i].writer)
-        let _ = s.tracks.remove(i) ?? return
     }
 }
 
@@ -372,7 +268,7 @@ priv fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .Motion { x, y } => dwell(mut s, x, y, mut cmds)
         .PageWheel { pane, dy } => wheel(mut s, pane, dy)
         .PageClick { pane, x, y } => {
-            if s.installed_hub { s.tools.popup_until = s.now_ms+1000 }
+            s.tools.popup_until = s.now_ms+1000
             page_press(mut s, pane, x, y)
         }
         .WebInput { pane, command } => web_input(mut s, pane, move command)

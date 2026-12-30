@@ -1,178 +1,10 @@
 /// Native host and one-shot screenshot share the same window, input and upload loop.
 namespace desktop
 
-/// Each authorized read has its own bounded producer. Cancellation settles its reservation
-/// before returning an error to the parser. No outstanding file operation survives a turn.
-priv fn read_asset(base: address.Address, demand: resources.Demand, mut remaining: u64)
-    -> Option<resources.Asset> needs { std.sys.Fs }
-{
-    let request = policy.asset(base, demand) ?? return .None
-    let budget = resources.begin_read(remaining) ?? return .None
-    let .Ok(bytes) = try files.read(request.url, budget.retained_bytes) else {
-        let _ = resources.end_read(mut budget, .None)
-        return .None
-    }
-    if !resources.end_read(mut budget, .Some(bytes.len())) { return .None }
-    remaining -= bytes.len()
-    .Some(resources.Asset { url: request.url.href(), bytes: move bytes })
-}
-
-/// Keep the security history with the tab even when its previous pane has been destroyed.
-priv fn track(mut s: State, tab: session.TabId, frame: navigation.Frame) -> u64 {
-    for i in 0..s.tracks.len() { if s.tracks[i].tab == tab { return i } }
-    let writer = browser_navigation.State.new(frame)
-    s.tracks.push(Track { tab, writer })
-    s.tracks.len() - 1
-}
-
-/// Publish a title only from the currently displayed generation, including timer mutations.
-priv fn publish_title(mut s: State, pane: u64) {
-    let .Some(key) = s.cards[pane].source else { return }
-    let id = s.cards[pane].document ?? return
-    let title = s.cards[pane].title.clone()
-    if title.len() > 1024 { title = "" }
-    for i in 0..s.tracks.len() {
-        if s.tracks[i].tab != key.tab { continue }
-        if !browser_navigation.set_title(mut s.tracks[i].writer, id, title) { return }
-        if session.publish(mut s.model, key.tab, key.url, title) {
-            project(mut s)
-        }
-        return
-    }
-}
-
-/// A cold tab has no renderer cache. Traversal must prepare a new document before commit.
-priv fn plan(mut writer: browser_navigation.State, key: Source, request: Option<Visit>,
-    cwd: str, sender: navigation.SenderId, mut ids: navigation.Routes, resident: bool)
-    -> Vec<browser_navigation.Command> fails { navigation.Exhausted }
-{
-    let target = address.parse(key.url) ?? return []
-    if !(policy.offline(target) || policy.loopback(target)) { return [] }
-    if request is .Some(v) && v.tab == key.tab {
-        match v.action {
-            .Navigate { url } => {
-                target = destination(url, cwd) ?? return []
-                if resident && target.href().contains("#") {
-                    let commands = browser_navigation.navigate_fragment(mut writer, target)
-                    if !commands.is_empty() { return commands }
-                }
-            }
-            .Back | .Forward => {
-                let delta: i64 = if v.action == .Back { -1 } else { 1 }
-                if resident && adjacent_fragment(writer, delta) {
-                    return browser_navigation.traverse_history(mut writer, mut ids, delta)
-                }
-                return browser_navigation.restore_entry(mut writer, mut ids, sender, delta)?
-            }
-            .Reload => {
-                if writer.committed.is_some() {
-                    return browser_navigation.restore_entry(mut writer, mut ids, sender, 0)?
-                }
-            }
-            _ => return []
-        }
-    } else if writer.committed is .Some(current) && current.url.href() == key.url {
-        return browser_navigation.restore_entry(mut writer, mut ids, sender, 0)?
-    }
-    browser_navigation.start_navigation(mut writer, mut ids, sender, target, true, .None)?
-}
-
-/// Only a still-mounted document can service a traversal without re-reading bytes.
-priv fn adjacent_fragment(writer: browser_navigation.State, delta: i64) -> bool {
-    let .Some(c) = writer.committed else { return false }
-    let index = writer.cursor.to_i64() + delta
-    index >= 0 && index.to_u64() < writer.history.len() &&
-        writer.history[index.to_u64()].doc_id == c.doc_id.id
-}
-
-/// Prepare the authorized main document. Only its first valid frame may commit it.
-priv fn present(mut s: State, pane: u64, key: Source, request: Option<Visit>,
-    mut ids: navigation.Routes) needs {
-    std.sys.Fs, std.sys.Net, std.sys.Clock
-}
-{
-    let (frame, sender) = navigation.bind(key.tab.value, key.tab.value) ?? return
-    let i = track(mut s, key.tab, frame)
-    let resident = s.cards[pane].source == .Some(key.clone()) && s.cards[pane].document.is_some()
-        && s.cards[pane].endpoint.is_some()
-    let commands = plan(mut s.tracks[i].writer, key, request, s.cwd, sender, mut ids,
-        resident) ?? return
-    for command in commands {
-        if command is .Activate(id) && s.cards[pane].document == .Some(id) {
-            let .Some(c) = s.tracks[i].writer.committed else { return }
-            let next = key.clone()
-            next.url = c.url.href()
-            s.cards[pane].source = .Some(move next)
-            publish_title(mut s, pane)
-        }
-        let .Start(initial) = command else { continue }
-        let load = initial.clone()
-        let body = if policy.loopback(load.url) {
-            local_http(mut s.tracks[i].writer, mut load)
-        } else { local_bytes(load.url) }
-        if body.is_none() {
-            let nav = navigation.LoadId { id: load.nav_id }
-            let _ = browser_navigation.handle_failure(mut s.tracks[i].writer, nav, .NetworkFailed)
-            if resident { return }
-            s.cards[pane] = Card { source: .Some(key.clone()), problem: "Cannot load page" }
-            return
-        }
-        let endpoint = channel.Route { renderer: key.tab.value, document: load.nav_id.raw() }
-        s.cards[pane] = Card {
-            source: .Some(key.clone()), born_ms: s.page_ms, html: body,
-            grant: .Some(Authority { base: load.url.clone() }),
-            endpoint: .Some(endpoint), pending: .Some(load)
-        }
-    }
-}
-
-/// Each Location is a fresh policy decision. Transport receives only the approved hop.
-priv fn local_http(mut writer: browser_navigation.State, mut load: navigation.Request)
-    -> Option<Vec<u8>> needs { std.sys.Net, std.sys.Clock }
-{
-    let start = std.sys.Clock.now()
-    for _ in 0..browser_navigation.REDIRECTS_MAX + 1 {
-        if !policy.loopback(load.url) { return .None }
-        if std.sys.Clock.now().saturating_sub(start) > 2000000000 { return .None }
-        let response = provide { std.sys.Poll.Live, network.Plain } {
-            network.fetch(load.url) ?? return .None
-        }
-        match response.status {
-            301 | 302 | 303 | 307 | 308 => {
-                let location = response.location ?? return .Some(move response.body)
-                let next = address.resolve(load.url, location) ?? return .None
-                if !policy.loopback(next) { return .None }
-                let nav = navigation.LoadId { id: load.nav_id }
-                let commands = browser_navigation.handle_redirect(mut writer, nav, next)
-                if commands.len() != 1 || !(commands[0] is .Follow { .. }) { return .None }
-                load.url = move next
-            }
-            204 | 205 | 304 => return .None
-            _ => return .Some(move response.body)
-        }
-    }
-    .None
-}
-
-/// Bind a fresh document to the original request, independent of the current pending route.
-priv fn ready(mut writer: browser_navigation.State, mut ids: navigation.Routes,
-    load: navigation.Request, sender: navigation.SenderId) -> Option<navigation.Document>
-{
-    let doc = ids.issue_document() ?? return .None
-    let ack = navigation.ReadyAck {
-        sender, frame: load.frame, nav_id: load.nav_id, doc_id: doc.id, final_url: load.url.clone()
-    }
-    let reply = browser_navigation.acknowledge(mut writer, mut ids, sender, ack) ?? return .None
-    for command in reply { if command is .Commit(_) { return .Some(doc) } }
-    .None
-}
-
 @derive(cli.Command)
 @cli.Command(name: "desktop")
 priv struct Options {
-    @cli.Command(help: "Use the experimental offline Blood renderer")
-    offline: bool,
-    @cli.Command(help: "Open a local .html document or HTTP test server on 127.0.0.1:1024–65535")
+    @cli.Command(help: "Open this HTTP or HTTPS address")
     input: Option<str>,
     @cli.Command(help: "Read and save a window in this trusted session file")
     session_file: Option<str>,
@@ -208,9 +40,8 @@ priv fn window(s: State, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
 }
 
 /// The runner leases its host only between turns. Request one redraw per texture change.
-priv fn turn(mut s: State, mut runner: ui.app.Runner<ui.app.Main, Msg>,
-    mut ids: navigation.Routes) -> bool needs {
-    ui.WindowHost, std.sys.Fs, std.sys.Clock, std.sys.Net
+priv fn turn(mut s: State, mut runner: ui.app.Runner<ui.app.Main, Msg>) -> bool needs {
+    ui.WindowHost, std.sys.Clock
 } {
     let running = runner.next(
         mut s, window, { _, state, mut v => draw(state, mut v) },
@@ -221,15 +52,12 @@ priv fn turn(mut s: State, mut runner: ui.app.Runner<ui.app.Main, Msg>,
     )
     if !running { return false }
     if s.view.bar.is_none() { s.return_focus = window_focus(mut runner) }
-    run_timers(mut s, runner.now_ns() / 1000000)
+    s.page_ms = runner.now_ns() / 1000000
     let changed = false
     let _ = runner.with_window(ui.app.MAIN) { mut w =>
-        changed = if s.installed_hub { reconcile_web(mut s, mut w) }
-            else { reconcile(mut s, mut w, mut ids) }
-        if s.installed_hub {
-            let _ = w.set_cursor(pointer_cursor(s))
-            transfer_text(mut s, w)
-        }
+        changed = reconcile_web(mut s, mut w)
+        let _ = w.set_cursor(pointer_cursor(s))
+        transfer_text(mut s, w)
         if !s.fullscreen && w.panel_origin() is .Some(pos) {
             let bounds = s.view.bounds
             s.frame = checked_frame(.Some(WindowFrame {
@@ -238,135 +66,16 @@ priv fn turn(mut s: State, mut runner: ui.app.Runner<ui.app.Main, Msg>,
         }
     }
     if advance_slide(mut s, runner.now_ns()) { runner.invalidate(ui.app.MAIN) }
-    if changed {
-        remember_colors(mut s)
-        runner.invalidate(ui.app.MAIN)
-    }
+    if changed { runner.invalidate(ui.app.MAIN) }
     true
-}
-
-/// First turn opens and uploads, second presents the committed image.
-priv fn capture(mut s: State, path: str, scale: u64, mut ids: navigation.Routes) -> bool needs {
-    ui.WindowHost, std.sys.Fs, std.sys.Clock, std.sys.Net
-} {
-    if scale != 1 && scale != 2 { return false }
-    let backing: ui.BackingScale = if scale == 2 { .Retina2x } else { .Scale1x }
-    let runner = ui.app.Runner.open_headless<ui.app.Main, Msg>(backing)
-    defer runner.close()
-    // No native input will arrive between upload and presentation.
-    runner.set_idle_wait_ms(0)
-    if !turn(mut s, mut runner, mut ids) || !turn(mut s, mut runner, mut ids) { return false }
-    if s.cards.is_empty() || s.cards[0].image == .None { return false }
-    let saved = false
-    let _ = runner.with_window(ui.app.MAIN) { mut w => saved = w.screenshot(path) }
-    saved
-}
-
-/// Refuse invalid launch arguments and report native startup or capture failures.
-priv fn run(options: Options) -> u8 needs {
-    std.sys.Threads, std.sys.Env,
-    font_store.Installed,
-    std.sys.Process, sandbox.Guard, sandbox_macos.Darwin, sandbox.Monitor,
-    ui.WindowHost, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Net
-} {
-    let cwd = std.sys.Fs.resolve(".") ?? return 2
-    let input: Option<str> = .None
-    if options.input is .Some(path) {
-        let .Some(url) = destination(path, cwd) else {
-            std.sys.Stdio.eprintln("desktop: expected a local .html path")
-            return 2
-        }
-        input = .Some(url.href())
-    }
-    let ids = navigation.Routes.open()
-    defer navigation.Routes.dispose(move ids)
-    let path = if options.private_window { Option<str>.None } else { options.session_file.clone() }
-    let s = start(.None)
-    if path is .Some(file) {
-        if std.sys.Fs.exists(file) ?? true {
-            if reopen(file, mut ids) is .Some(restored) {
-                s = restored.clone()
-            } else {
-                std.sys.Stdio.eprintln("desktop: unreadable session; starting without saving")
-                path = .None
-            }
-        }
-    }
-    if input is .Some(url) { open(mut s, .Today, url, "") }
-    s.cwd = cwd
-    let raw = font_store.Installed.list() ?? return 1
-    let broker = make_broker(raw) ?? return 1
-    defer stop_broker(move broker)
-    let status = drive(mut s, options, mut ids, broker)
-    if status != 0 { return status }
-    if path is .Some(file) && !save_window(s, file, options.private_window) {
-        std.sys.Stdio.eprintln("desktop: session save failed")
-        return 1
-    }
-    0
-}
-
-/// The snapshot and interactive paths share the same restored generation namespace.
-priv fn drive(mut s: State, options: Options, mut ids: navigation.Routes, broker: Broker)
-    -> u8 needs {
-    font_store.Installed,
-    std.sys.Process, sandbox.Guard, sandbox_macos.Darwin, sandbox.Monitor,
-    ui.WindowHost, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Net
-} {
-    provide { SystemFonts(broker), views.Isolated } { drive_fonts(mut s, options, mut ids) }
-}
-
-/// The browser driver owns the process handles until the last surface is retired.
-priv fn drive_fonts(mut s: State, options: Options, mut ids: navigation.Routes) -> u8 needs {
-    font_store.Installed, Typography, views.Engine,
-    std.sys.Process, sandbox.Guard, sandbox_macos.Darwin, sandbox.Monitor,
-    ui.WindowHost, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Net
-} {
-    let pool = Vec.new_linear<renderers.Live>()
-    defer shutdown(move pool)
-    defer close_views(mut s)
-    let program = sandbox_macos.helper() ?? ""
-    if options.screenshot is .Some(path) {
-        s.view.scale = options.scale.to_f64()
-        if !prepare_capture(mut s, mut ids, mut pool, program) { return 1 }
-        if capture(mut s, path, options.scale, mut ids) { return 0 }
-        std.sys.Stdio.eprintln("desktop: cannot render document or save screenshot")
-        return 1
-    }
-    refresh_preferences(mut s)
-    let runner = ui.app.Runner.open<ui.app.Main, Msg>()
-    defer runner.close()
-    // Ends: the native window closes or fails to open.
-    while turn(mut s, mut runner, mut ids) {
-        if s.refresh {
-            refresh_preferences(mut s)
-            runner.invalidate(ui.app.MAIN)
-        }
-        if host_service(mut s, mut ids, mut pool, program) { runner.invalidate(ui.app.MAIN) }
-    }
-    if runner.has_open_error(ui.app.MAIN) {
-        std.sys.Stdio.eprintln("desktop: cannot open window")
-        return 2
-    }
-    0
 }
 
 /// Supply platform authorities only at the executable boundary.
 pub fn main() -> u8 {
-    provide {
-        std.sys.Host, std.sys.Threads.Live, ui.WindowHost, std.Unsafe, sandbox_macos.Host,
-        fonts_macos.System
-    } {
+    provide { std.sys.Host, ui.WindowHost, std.Unsafe } {
         try {
             let options = cli.parse<Options>(std.os.args())?
-            let input = options.input ?? ""
-            let web = input.starts_with("https://") || input.starts_with("http://")
-            let local = input.starts_with("http://127.0.0.1:")
-            if options.offline || local || (!web && (!input.is_empty() ||
-                options.screenshot.is_some() || options.session_file.is_some())) {
-                return run(options)
-            }
-            provide { hub_macos.Mach, views.Installed, Bitmap } { web_window(options) }
+            provide { hub_macos.Mach, views.Installed } { web_window(options) }
         } catch { usage => cli.report(usage) }
     }
 }

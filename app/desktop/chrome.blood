@@ -20,19 +20,10 @@ priv fn control(theme: session.Theme, raised: bool, active: bool) -> ui.Style {
     }
 }
 
-/// The desktop owns navigation history. A cold tab may have no writer yet.
+/// Ladybird owns each tab's history, so back and forward stay available with a tab.
 priv fn enabled(s: State, target: shell.HitTarget) -> bool {
     if target == .SidebarToggle { return true }
-    let id = s.snap.space.selected ?? return false
-    if target == .NavReload { return true }
-    if s.installed_hub { return true }
-    let i = session.find(s.snap.space, id) ?? return false
-    for track in s.tracks {
-        if track.tab != s.snap.space.items[i].tab { continue }
-        if target == .NavBack { return track.writer.cursor > 0 }
-        return track.writer.cursor + 1 < track.writer.history.len()
-    }
-    false
+    s.snap.space.selected.is_some()
 }
 
 /// Cra d0fc6914 SidebarView.swift and ToolbarComposition.swift: raised hit boxes,
@@ -271,22 +262,20 @@ priv fn card(mut v: ui.View<Msg>, s: State, r: shell.Rect, i: u64) {
             if bar { toolbar(mut v, s, i, size.w, active) }
             if i >= s.cards.len() || s.cards[i].source != source(p, r, i) { return }
             let page_card = s.cards[i]
-            if page_card.pending.is_some() || page_card.loading {
+            if page_card.loading {
                 let progress = v.style(ui.Style { bg: .Some(title_ink(p.theme)) })
-                let amount: f32 = if page_card.html.is_some() { 0.25 } else { 0.65 }
-                v.rect("progress", ui.Box { w: .Fixed(size.w*amount), h: .Fixed(2.0),
+                v.rect("progress", ui.Box { w: .Fixed(size.w*0.65), h: .Fixed(2.0),
                     style: progress })
             }
             if page_card.image is .Some(image) {
                 let radius: f32 = if bar { 0.0 } else { 6.0 }
                 v.image_styled("document", size, image, v.style(ui.Style { radius }))
-                v.describe_image(if s.installed_hub { "Web page" } else { "Local document" })
+                v.describe_image("Web page")
             } else if !page_card.problem.is_empty() {
                 v.text("problem", page_card.problem, v.style(control(p.theme, false, false)))
             }
         }
-        let native = s.installed_hub && s.view.bar.is_none() && s.renaming.is_none() &&
-            !s.tools.finding
+        let native = s.view.bar.is_none() && s.renaming.is_none() && !s.tools.finding
         v.on_input({ move event =>
             if native && web_event(i, event, h) is .Some(message) { return .Send(move message) }
             if event.y < h { return .Pass }
@@ -326,7 +315,7 @@ priv fn draw(s: State, mut v: ui.View<Msg>) {
         }
         if s.view.bar is .Some(bar) { overlay(mut v, s, bar) }
         else {
-            if s.installed_hub && s.renaming.is_none() { web_tools(mut v, s) }
+            if s.renaming.is_none() { web_tools(mut v, s) }
             if !s.tools.finding { shortcuts(mut v, false, s.snap.destinations.len()) }
         }
     }

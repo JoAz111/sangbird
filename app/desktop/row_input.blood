@@ -9,7 +9,8 @@ priv fn page_press(mut s: State, pane: u64, x: f64, y: f64) {
     }
     let rects = shell.panes(s.view, s.snap)
     if pane < s.cards.len() && pane < rects.len() {
-        follow_click(mut s, pane, x, y, rects[pane])
+        let key = source(s.snap.space, rects[pane], pane) ?? return
+        if s.cards[pane].source == .Some(key) { click_card(mut s.cards[pane], x, y, rects[pane]) }
     }
 }
 

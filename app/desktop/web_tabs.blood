@@ -28,7 +28,7 @@ priv fn new_tab_event(data: [u8]) -> bool {
 }
 
 /// Accept only HTTP(S) link navigations. Never replay a form submission as a GET.
-priv fn new_address(s: State, data: [u8]) -> Option<str> {
+priv fn new_address(data: [u8]) -> Option<str> {
     if data.len < 14 { return .None }
     let n = std.bytes.load_u32_le(data, 8).to_u64()
     if n > 4000 || data.len < 14+n || data[12+n] != 0 { return .None }
@@ -38,7 +38,7 @@ priv fn new_address(s: State, data: [u8]) -> Option<str> {
         if data[13+n] != 0 { return .None }
     }
     let text = std.text.from_utf8_slice(data[12..12+n]) ?? return .None
-    let url = window_url(s, text) ?? return .None
+    let url = window_url(text) ?? return .None
     if !policy.network(url) { return .None }
     .Some(url.href())
 }
@@ -52,7 +52,7 @@ priv fn open_from_hub(mut s: State, p: hub_macos.Ports, mut tabs: Vec<WebTab>, d
     let offered = kind == hub_macos.HubClient_view_open_new_view
     if !offered && kind != hub_macos.HubClient_app_open_view_in_new_tab {
         if !allowed { return true }
-        let url = new_address(s, data) ?? return true
+        let url = new_address(data) ?? return true
         open(mut s, .Today, url, "")
         s.web_changed = true
         return true

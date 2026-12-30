@@ -1,34 +1,26 @@
 /// Compare the Metal backdrop against Cra CommandBarPanelTests (MIT, see NOTICE.md).
 namespace desktop
 
-/// Replace only the page texture with a known 512-square RGBA fixture, preserving layout.
+/// Present a known 512-square RGBA page the way a frame from Ladybird arrives.
 priv fn material_fixture(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: State, data: [u8])
-    needs { ui.WindowHost } {
+    needs { ui.WindowHost, std.sys.Clock } {
     assert data.len() == 1048576
     assert s.cards.len() == 1
-    let ok = r.with_window(ui.app.MAIN) { mut w =>
-        if s.cards[0].image is .Some(id) {
-            s.cards[0].image = .Some(w.replace_image(id, data, 512, 512))
-        }
-    }
-    assert ok
-    r.invalidate(ui.app.MAIN)
+    s.cards[0].surface = .Some(Surface { width: 512, height: 512, rgba: std.slice.to_vec(data) })
+    s.cards[0].dirty = true
+    assert turn(mut s, mut r)
 }
 
 /// Sample the field away from ink; optional local photo bytes never enter the repository.
 @target(os: "macos")
 test "dark material takes on the underlying page texture" {
-    provide { std.sys.Host, ui.WindowHost, std.Unsafe, sandbox_macos.Host } {
-        let ids = navigation.Routes.open()
-        defer navigation.Routes.dispose(move ids)
+    provide { std.sys.Host, ui.WindowHost, std.Unsafe, hub_macos.Mach, views.Installed } {
         let r = ui.app.Runner.open_headless<ui.app.Main, Msg>(.Retina2x)
         defer r.close()
-        let pool = Vec.new_linear<renderers.Live>()
-        defer shutdown(move pool)
         let s = start(.None)
-        assert settle(mut s, mut r, mut ids, mut pool)
+        assert settle(mut s, mut r)
         s.snap.space.theme.dark = true
-        assert press_key(mut r, mut s, mut ids, .Char { ch: 't' }, ui.Mods { cmd: true })
+        assert press_key(mut r, mut s, .Char { ch: 't' }, ui.Mods { cmd: true })
         let dir = std.os.env("BLOOD_PALETTE_OUT") ?? ""
         let levels: Vec<u8> = []
         for name in ["black", "white", "photo"] {
@@ -48,7 +40,7 @@ test "dark material takes on the underlying page texture" {
                 }
                 material_fixture(mut r, mut s, bytes)
             }
-            assert turn(mut s, mut r, mut ids)
+            assert turn(mut s, mut r)
             let data = Vec.filled<u8>(2560*1600*4, 0)
             let _ = r.with_window(ui.app.MAIN) { mut w =>
                 assert w.read_pixels(mut data) == 2560*1600*4

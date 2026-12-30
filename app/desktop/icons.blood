@@ -1,10 +1,11 @@
 /// Cra d0fc6914 FaviconCache and CommandBarView.swift:486–494,549 (MIT, NOTICE.md).
-/// Only decoded pixels cross this boundary. File formats and page requests stay in the child.
+/// Only decoded pixels cross this boundary. File formats and page requests stay in Ladybird.
 namespace desktop
 
-/// Straight RGBA8, tightly packed, downsampled in the renderer to 16 points at 2x.
+/// Straight RGBA8, tightly packed, downsampled to 16 points at 2x for one committed address.
 priv struct SiteIcon {
-    document: navigation.Document
+    tab: session.TabId
+    url: str
     side: u64
     rgba: Vec<u8>
 }
@@ -23,8 +24,8 @@ priv fn accept_icon(mut s: State, mut w: ui.Window, pane: u64, icon: SiteIcon)
     if pane >= s.cards.len() || icon.side == 0 || icon.side > 32 { return false }
     if icon.rgba.len() != 4*icon.side*icon.side { return false }
     let card = s.cards[pane]
-    if card.pending.is_some() || card.document != .Some(icon.document) { return false }
     let .Some(key) = card.source else { return false }
+    if key.tab != icon.tab || key.url != icon.url { return false }
     let panes = shell.panes(s.view, s.snap)
     if pane >= panes.len() || source(s.snap.space, panes[pane], pane) != card.source {
         return false
