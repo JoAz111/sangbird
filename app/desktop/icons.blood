@@ -26,7 +26,8 @@ priv fn accept_icon(mut s: State, mut w: ui.Window, pane: u64, icon: SiteIcon)
     if card.pending.is_some() || card.document != .Some(icon.document) { return false }
     let .Some(key) = card.source else { return false }
     let panes = shell.panes(s.view, s.snap)
-    if pane >= panes.len() || source(s.snap.space, panes[pane], pane) != card.source {
+    if pane >= panes.len() ||
+        source(s.snap.space, panes[pane], pane, s.installed_hub) != card.source {
         return false
     }
     let victim = 0u64

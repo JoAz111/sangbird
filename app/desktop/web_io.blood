@@ -1,20 +1,31 @@
 /// Translate service commands and asynchronous Hub events on the window thread.
 namespace desktop
 
-/// Update only visible views on a screen change. The compositor needs one tick per display.
-priv fn refresh_window(s: State, p: hub_macos.Ports, mut tabs: Vec<WebTab>) -> bool
-    needs { hub_macos.Mach } {
-    let active = false
-    for card in s.cards { if card.dirty { active = true } }
-    let d = hub_macos.display(active, false)
-    if d.id == 0 { return true }
-    for i in 0..tabs.len() {
-        if !tabs[i].visible || (tabs[i].display == d.id && tabs[i].hz == d.hz) { continue }
-        if !hub_macos.send(p, hub_macos.metadata(tabs[i].id, d)) { return false }
-        tabs[i].display = d.id
-        tabs[i].hz = d.hz
+/// The display under the window's center, looked up again at most four times a second.
+priv struct Screen { shown: hub_macos.Display = hub_macos.Display {}, next_ms: u64 = 0 }
+
+/// Tell every view which display to pace itself by, and again after a move or a rate change.
+priv fn follow_display(mut s: State, mut r: ui.app.Runner<ui.app.Main, Msg>,
+    p: hub_macos.Ports, mut tabs: Vec<WebTab>) -> bool needs { hub_macos.Mach, ui.WindowHost } {
+    let now = r.now_ns()/1000000
+    if now >= s.screen.next_ms {
+        s.screen.next_ms = now+250
+        let _ = r.with_window(ui.app.MAIN) { mut w =>
+            if w.window_display() is .Some(m) {
+                let f = m.frame.to_array()
+                let x = (f[0]+f[2]/2.0).to_f64()
+                let y = (f[1]+f[3]/2.0).to_f64()
+                if hub_macos.display(x, y) is .Some(found) { s.screen.shown = found }
+            }
+        }
     }
-    if hub_macos.refresh(d) is .Some(bytes) { return hub_macos.send(p, bytes) }
+    let next = s.screen.shown
+    for i in 0..tabs.len() {
+        let old = tabs[i].display
+        if tabs[i].id == 0 || (old.id == next.id && old.hz == next.hz) { continue }
+        if !hub_macos.send(p, hub_macos.metadata(tabs[i].id, next)) { return false }
+        tabs[i].display = next
+    }
     true
 }
 
@@ -119,6 +130,7 @@ priv fn web_command(p: hub_macos.Ports, mut tab: WebTab, move cmd: views.Command
                 event.kind = 1
                 event.held = 0
             } else if kind == .Move { event.kind = 2 }
+            else if kind == .Leave { event.kind = 3 }
             else if kind == .Up { event.kind = if clicks == 0 { 4u8 } else { 1u8 } }
             return pointer(p, mut tab, event)
         }
@@ -162,7 +174,6 @@ priv fn update_web(mut s: State, p: hub_macos.Ports, mut tab: WebTab)
         width: (key.width*scale+500)/1000, height: (key.height*scale+500)/1000, scale_milli: scale
     }
     if tab.size != size || !tab.visible {
-        if tab.size != size { tab.accepted = [] }
         let resize = views.Command.Resize { size, viewport: s.cards[i].viewport }
         if !web_command(p, mut tab, move resize) { return false }
     }
@@ -172,15 +183,11 @@ priv fn update_web(mut s: State, p: hub_macos.Ports, mut tab: WebTab)
         if tab.started {
             let loading = tab.loading
             publish_web(mut s, mut tab, .Loading(loading))
-            if !tab.accepted.is_empty() { accept_web(mut s, tab, tab.accepted) }
+            s.cards[i].dirty = true
         }
         if !tab.started {
             let url = tab.url.clone()
-            if s.speed > 0 {
-                let html = workload(s.speed)
-                let load = hub_macos.encode_view_load_html(tab.id, std.bytes.of_str(html))
-                if !hub_macos.send(p, load) { return false }
-            } else if !web_command(p, mut tab, .Navigate(move url)) { return false }
+            if !web_command(p, mut tab, .Navigate(move url)) { return false }
             tab.started = true
         }
     }
@@ -235,16 +242,6 @@ priv fn publish_web(mut s: State, mut tab: WebTab, move update: views.Update)
     s.web_changed = true
 }
 
-/// A single pending surface per visible pane. The next window turn uploads it.
-priv fn accept_web(mut s: State, tab: WebTab, data: [u8]) needs { hub_macos.Mach } {
-    let pane = mounted_pane(s, tab.route) ?? return
-    let width = tab.size.width
-    let height = tab.size.height
-    if !hub_macos.snapshot(tab.stores, data, width, height, pane) { return }
-    s.cards[pane].dirty = true
-    s.web_changed = true
-}
-
 /// Descriptors move only on install/add. Destroy every other message including unknown IDs.
 priv fn deliver_web(mut s: State, p: hub_macos.Ports, mut tabs: Vec<WebTab>,
     move msg: hub_macos.Packet) -> bool needs { hub_macos.Mach, views.Engine } {
@@ -261,7 +258,6 @@ priv fn deliver_web(mut s: State, p: hub_macos.Ports, mut tabs: Vec<WebTab>,
     }
     let id = tabs[i].id
     if hub_macos.route_view_install_backing_stores(msg.data) == .Some(id) {
-        tabs[i].accepted = []
         return hub_macos.install(mut tabs[i].stores, move msg)
     }
     if hub_macos.route_view_add_backing_stores(msg.data) == .Some(id) {
@@ -273,19 +269,14 @@ priv fn deliver_web(mut s: State, p: hub_macos.Ports, mut tabs: Vec<WebTab>,
         selection_reply(mut s, mut tabs[i], data)
     }
     if hub_macos.route_view_present_backing_store(data) == .Some(id) {
-        tabs[i].presents += 1
         let size = tabs[i].size
         return hub_macos.present(p, mut tabs[i].stores, data, size.width.to_u32(),
             size.height.to_u32(), size.scale_milli.to_f64()/1000.0)
     }
     if hub_macos.route_view_accept_presented_backing_store(data) == .Some(id) {
-        tabs[i].accepts += 1
-        if data.len == 36 { tabs[i].accepted = std.slice.to_vec(data) }
-        if s.speed <= 4 || s.speed == 9 { accept_web(mut s, tabs[i], data) }
-        else if mounted_pane(s, tabs[i].route) is .Some(slot) { s.cards[slot].dirty = true }
+        if mounted_pane(s, tabs[i].route) is .Some(slot) { s.cards[slot].dirty = true }
     }
     if hub_macos.route_view_clear_backing_stores(data) == .Some(id) {
-        tabs[i].accepted = []
         hub_macos.clear(mut tabs[i].stores)
     }
     if hub_macos.route_view_retire_backing_stores(data) == .Some(id) {
@@ -293,6 +284,9 @@ priv fn deliver_web(mut s: State, p: hub_macos.Ports, mut tabs: Vec<WebTab>,
     }
     if hub_macos.route_view_web_content_crashed(data) == .Some(id) {
         publish_web(mut s, mut tabs[i], .Crash)
+    }
+    if hub_macos.unused_swipe(data) is .Some(dx) {
+        if mounted_pane(s, tabs[i].route) is .Some(pane) { take_swipe(mut s, pane, dx) }
     }
     if hub_macos.route_view_cursor_change(data) == .Some(id) {
         if mounted_pane(s, tabs[i].route) is .Some(pane) {

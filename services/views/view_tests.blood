@@ -5,6 +5,8 @@ test "invalid scale, overflowing area and malformed title cannot cross the servi
     assert !valid_size(Size { width: 1, height: 1, scale_milli: 0 })
     assert !valid_size(Size { width: std.u64.MAX, height: 2 })
     assert !valid_size(Size { width: 8192, height: 8192 })
+    // A full 6K display.
+    assert valid_size(Size { width: 6016, height: 3384, scale_milli: 2000 })
     assert decode_title([0xff]).is_none()
     assert decode_title([65, 0, 66]).is_none()
     assert decode_title([65]) == .Some("A")
@@ -41,7 +43,7 @@ test "coalesce before a click and preserve its following delta" {
     let .Some(.Scroll { dy, .. }) = q.take_first() else { fail Failure.Invalid }
     assert dy == -1
     assert !queued(q)
-    for _ in 0..32 { assert q.enqueue(.Focus(true)) }
+    for _ in 0..COMMANDS_MAX { assert q.enqueue(.Focus(true)) }
     assert !q.enqueue(.Focus(false))
 }
 

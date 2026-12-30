@@ -1,6 +1,9 @@
 /// Convert focused Blood control events to portable view commands.
 namespace desktop
 
+/// The current gesture of the window. The page refused a sideways one when `sideways` is set.
+priv struct Scroll { percent: u64 = 100, phase: views.Phase = .None, sideways: bool = false }
+
 /// Range is checked before any browser child is started.
 priv fn valid_scroll(percent: u64) -> bool { percent >= 50 && percent <= 300 }
 
@@ -67,9 +70,9 @@ priv fn pointing(pane: u64, e: ui.InputEvent, h: f32, modifiers: u8) -> Option<M
     let y = (e.y-h).max(0.0).min(8191.0).to_u64()
     let command: views.Command = match e.kind {
         .Wheel { dx, dy, precise } => {
-            if dx.abs() > dy.abs() { return .Some(.Swipe(dx)) }
             .Wheel(views.Wheel {
-                x, y, dx: dx.to_f64(), dy: dy.to_f64(), precise, modifiers, time_ns: e.time_ns
+                x, y, dx: line(dx, precise), dy: line(dy, precise), precise, modifiers,
+                time_ns: e.time_ns
             })
         }
         .Down { button, clicks } => .Mouse {
@@ -82,22 +85,56 @@ priv fn pointing(pane: u64, e: ui.InputEvent, h: f32, modifiers: u8) -> Option<M
         .Move => .Mouse { kind: .Move, x, y, buttons: 0, modifiers, clicks: 0 }
         _ => return .None
     }
-    .Some(.WebInput { pane, command: move command })
+    let inside = e.y >= h && e.x >= 0.0 && e.x < e.rect.w && e.y < e.rect.h
+    .Some(.WebInput { pane, command: move command, outside: !inside })
+}
+
+/// macOS slows a gentle wheel click to a tenth of a line. Scroll at least one 40 point line,
+/// as Ladybird does (WheelInput.cpp:63).
+priv fn line(d: f32, precise: bool) -> f64 {
+    if precise || d == 0.0 || d.abs() >= 40.0 { return d.to_f64() }
+    if d < 0.0 { -40.0 } else { 40.0 }
+}
+
+/// Clear the page's hover state and return the cursor to the window's own controls.
+priv fn web_leave(mut s: State) {
+    let pane = s.pointer_pane.take() ?? return
+    if pane >= s.cards.len() { return }
+    enqueue(mut s.cards[pane], .Mouse { kind: .Leave, x: 0, y: 0, buttons: 0, modifiers: 0 })
+}
+
+/// Take over a gesture whose first step moved nothing on the page, and end it there, so the
+/// compositor does not wait for the rest (WebContentViewMac.mm:74).
+priv fn take_swipe(mut s: State, pane: u64, dx: f32) {
+    if s.scroll.sideways || s.scroll.phase is .None { return }
+    s.scroll.sideways = true
+    enqueue(mut s.cards[pane], .Wheel(views.Wheel { x: 0, y: 0, phase: .End, precise: true }))
+    swipe(mut s, dx)
 }
 
 /// Bound the source before it can address a pane that was removed this turn.
-priv fn web_input(mut s: State, pane: u64, move command: views.Command) {
+/// Only a drag that began on the page follows the pointer outside it.
+priv fn web_input(mut s: State, pane: u64, move command: views.Command, outside: bool = false) {
     if !s.installed_hub || pane >= s.cards.len() { return }
     if command is .Wheel(raw) {
         let w = raw
-        w.phase = s.gesture
-        w.dy *= s.scroll_percent.to_f64()/100.0
+        w.phase = s.scroll.phase
+        if w.phase is .None | .Begin { s.scroll.sideways = false }
+        if s.scroll.sideways {
+            swipe(mut s, w.dx.to_f32())
+            return
+        }
+        w.dy *= s.scroll.percent.to_f64()/100.0
         enqueue(mut s.cards[pane], .Wheel(w))
         return
     }
     if command is .Mouse { kind, x, y, button, clicks, modifiers, .. } {
-        s.pointer_pane = .Some(pane)
         let held = s.cards[pane].held
+        if outside && kind == .Move && held == 0 {
+            web_leave(mut s)
+            return
+        }
+        s.pointer_pane = .Some(pane)
         let changed = button
         if kind == .Down {
             let p = s.snap.space

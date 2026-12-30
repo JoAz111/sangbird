@@ -21,7 +21,7 @@ priv fn draw_slot(mut s: State, mut r: ui.app.Runner<ui.app.Main, Msg>, slot: u6
     let leased = r.take_slot(slot)
     if move leased is .Some(live) {
         defer r.restore_slot(slot, move live)
-        s.gesture = gesture(live.session.scene.input_stashed)
+        s.scroll.phase = gesture(live.session.scene.input_stashed)
         draw(s, mut live.session.scene.draft)
     }
 }

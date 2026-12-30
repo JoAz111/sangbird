@@ -1,58 +1,74 @@
-/// Restart inside an isolated temporary parent; never inspect other windows in this test.
+/// Each case runs below its own temporary TMPDIR, never beside a real profile.
 namespace hub
 
-/// A second startup performs collection before returning its own fresh profile.
-priv fn restart() needs { std.sys.Fs, std.sys.Env, hub_macos.Mach } fails { std.Malformed } {
-    let dir = hub_macos.profile() ?? fail std.Malformed { at: 2 }
-    dir.close_quiet()
+/// What the kernel leaves after kill -9: a directory, and a lock file nobody holds.
+priv fn killed(root: str, name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = "$root/$name"
+    std.sys.Fs.make_dir_all("$path/data/data/FileSystem")?
+    std.sys.Fs.write("$path/data/data/FileSystem/Lock", [])?
+    std.sys.Fs.write("$root/.$name.lock", [])?
+    path
 }
 
-test "startup preserves live and substituted directories then collects an abandoned profile" {
-    provide { std.sys.Host, std.Unsafe, hub_macos.Mach } {
-        let pin = std.sys.Fs.read_text("bridge/ladybird.pin")?
-        assert pin.starts_with("2026.52.1 ")
-        if (std.os.env("SANGBIRD_TEST_HUB") ?? "") != "1" {
-            std.r#test.skip("set SANGBIRD_TEST_HUB=1 for live lease checks")
-            return
-        }
-        let program = hub_macos.application() ?? {
-            std.r#test.skip("matching Ladybird.app unavailable")
-            return
-        }
+/// Another window opens and closes, collecting whatever it may.
+priv fn startup() -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let opened = hub_macos.profile()
+    let .Some(p) = move opened else { return false }
+    p.discard()
+    true
+}
+
+test "startup collects only what a killed window left behind" {
+    provide { std.sys.Host } {
         let parent = std.r#test.TempDir.new()?
         defer parent.close_quiet()
         provide { std.sys.Env.Test } {
             std.sys.Env.Test.set("TMPDIR", parent.path())
-            let dir = hub_macos.profile() ?? fail std.Malformed { at: 0 }
-            defer dir.close_quiet()
-            let path = dir.path()
-            let file = "$path/data/synthetic"
-            std.sys.Fs.write(file, [1u8])?
-            restart()?
-            assert std.sys.Fs.exists(file)?
-            let runtime = hub_macos.launch(program, path) ?? fail std.Malformed { at: 1 }
-            let mark = "$path/.sangbird-lease"
-            let stopped = hub_macos.stop(move runtime)
-            assert stopped
-            let bytes = std.sys.Fs.read(mark)?
-            // Darwin PIDs fit below INT_MAX. First simulate a still-running Hub.
-            assert bytes.len() == 40
-            assert std.bytes.load_u32_le(bytes, 32) == hub_macos.pid()
-            std.bytes.store_u32_le_slice(mut bytes, 32, 2147483647)
-            std.bytes.store_u32_le_slice(mut bytes, 36, hub_macos.pid())
-            std.sys.Fs.write(mark, bytes)?
-            restart()?
-            assert std.sys.Fs.exists(file)?
-            std.bytes.store_u32_le_slice(mut bytes, 36, 2147483647)
-            std.sys.Fs.write(mark, bytes)?
-            std.sys.Fs.rename("$path/data", "$path/old")?
-            std.sys.Fs.make_dir_all("$path/data")?
-            restart()?
-            assert std.sys.Fs.exists("$path/old/synthetic")?
-            std.sys.Fs.remove_tree("$path/data")?
-            std.sys.Fs.rename("$path/old", "$path/data")?
-            restart()?
-            assert !std.sys.Fs.exists(path)?
+            let live = hub_macos.profile() ?? fail std.Malformed { at: 0 }
+            defer live.discard()
+            let root = "${std.r#test.tmp_root()?}/.sangbird-hubs-v1"
+            assert live.path().starts_with("$root/window-")
+            let path = killed(root, "window-9-9")?
+            // Ladybird holds this file until its last thread ends.
+            let hub = std.sys.Fs.open("$path/data/data/FileSystem/Lock", .ReadWriteCreateNoFollow)?
+            let taken = try std.sys.Fs.lock(hub, .ExclusiveNonBlocking)
+            let first = startup()
+            let kept = std.sys.Fs.exists(path) ?? false
+            std.sys.Fs.close_quiet(move hub)
+            assert taken is .Ok(_)
+            assert first
+            assert kept
+            assert startup()
+            // The live directory and its lock file remain.
+            assert std.sys.Fs.exists(live.path())?
+            assert std.sys.Fs.list(root)?.len() == 2
+        }
+    }
+}
+
+test "startup never follows a link, touches other names or trusts a shared directory" {
+    provide { std.sys.Host } {
+        let parent = std.r#test.TempDir.new()?
+        defer parent.close_quiet()
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("TMPDIR", parent.path())
+            assert startup()
+            let base = std.r#test.tmp_root()?
+            let root = "$base/.sangbird-hubs-v1"
+            std.sys.Fs.make_dir_all("$base/mine")?
+            std.sys.Fs.write("$base/mine/file", [1u8])?
+            std.sys.Fs.symlink("$base/mine", "$root/window-1-1")?
+            std.sys.Fs.write("$root/.window-1-1.lock", [])?
+            std.sys.Fs.make_dir_all("$root/window-2-2")?
+            std.sys.Fs.make_dir_all("$root/other")?
+            assert startup()
+            assert std.sys.Fs.exists("$base/mine/file")?
+            assert !std.sys.Fs.exists("$root/window-1-1")?
+            assert std.sys.Fs.exists("$root/window-2-2")?
+            assert std.sys.Fs.exists("$root/other")?
+            std.sys.Fs.remove_tree(root)?
+            std.sys.Fs.create_dir_mode(root, 493)?
+            assert !startup()
         }
     }
 }

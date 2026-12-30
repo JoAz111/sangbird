@@ -16,7 +16,7 @@ pub struct Size {
 /// Check edges before multiplying so a hostile product cannot wrap into the budget.
 pub fn valid_size(size: Size) -> bool {
     size.width > 0 && size.width <= 8192 && size.height > 0 && size.height <= 8192
-        && size.width * size.height <= 16777216
+        && size.width * size.height <= 33554432
         && size.scale_milli >= 1000 && size.scale_milli <= 4000
 }
 
@@ -44,7 +44,7 @@ priv fn valid_url(text: str) -> bool {
 }
 
 @derive(Copy, Eq)
-pub enum Button { Move, Down, Up, Click }
+pub enum Button { Move, Down, Up, Click, Leave }
 @derive(Copy, Eq)
 pub enum Cursor { Arrow, Hand, Text, Crosshair }
 @derive(Copy, Eq)

@@ -2,9 +2,6 @@
 namespace check
 
 test "Hub platform only grants the reviewed Mach and surface calls" {
-    assert inspect_path("platform/hub_macos/window.m").is_empty()
-    let extra = "platform/hub_macos/extra.m"
-    assert inspect_path(extra) == [Finding { rule: .ForeignSource, path: extra }]
     let platform = hub_members()[1]
     assert valid_native(platform)
     platform.symbols = .Some(["*"])

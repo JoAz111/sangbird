@@ -239,6 +239,17 @@ priv fn sidebar(mut v: ui.View<Msg>, s: State) {
     })
 }
 
+/// Draw pixel for pixel. Clip off resize padding, and never stretch the previous size.
+priv fn web_image(mut v: ui.View<Msg>, page: Card, image: ui.ImageId, size: ui.Size, radius: f32) {
+    let clip = v.style(ui.Style { clip_children: true, radius })
+    let w = page.frame.w.min(size.w)
+    let h = page.frame.h.min(size.h)
+    v.col("page", ui.Box { w: .Fixed(w), h: .Fixed(h), style: clip }) { mut v =>
+        v.image("document", page.extent, image)
+        v.describe_image("Web page")
+    }
+}
+
 /// Only expose a texture when it matches the current pane, viewport and address.
 priv const CARD_RADIUS: f32 = 6.0
 
@@ -261,7 +272,7 @@ priv fn card(mut v: ui.View<Msg>, s: State, r: shell.Rect, i: u64) {
     let p = s.snap.space
     v.col("place$i", ui.Box { w: .Hug, pad }) { mut v =>
         let style = v.style(ui.Style {
-            radii: .Some(ui.CornerRadii.new(6.0, 6.0, 6.0, 6.0)), clip_children: true,
+            radius: CARD_RADIUS, clip_children: true,
             bg: .Some(ui.Color.from_rgb(shell.tone(p.theme, false), 1.0))
         })
         let box = ui.Box { w: .Fixed(size.w), h: .Fixed(size.h+h), style }
@@ -281,7 +292,8 @@ priv fn card(mut v: ui.View<Msg>, s: State, r: shell.Rect, i: u64) {
         }
         v.col("card", box) { mut v =>
             if bar { toolbar(mut v, s, i, size.w, active) }
-            if i >= s.cards.len() || s.cards[i].source != source(p, r, i) { return }
+            let shown = source(p, r, i, s.installed_hub)
+            if i >= s.cards.len() || s.cards[i].source != shown { return }
             let page_card = s.cards[i]
             if page_card.pending.is_some() || page_card.loading {
                 let progress = v.style(ui.Style { bg: .Some(title_ink(p.theme)) })
@@ -290,9 +302,13 @@ priv fn card(mut v: ui.View<Msg>, s: State, r: shell.Rect, i: u64) {
                     style: progress })
             }
             if page_card.image is .Some(image) {
-                let radius: f32 = if bar { 0.0 } else { 6.0 }
-                v.image_styled("document", size, image, v.style(ui.Style { radius }))
-                v.describe_image(if s.installed_hub { "Web page" } else { "Local document" })
+                let radius = if bar { 0.0 } else { CARD_RADIUS }
+                if s.installed_hub {
+                    web_image(mut v, page_card, image, size, radius)
+                } else {
+                    v.image_styled("document", size, image, v.style(ui.Style { radius }))
+                    v.describe_image("Local document")
+                }
             } else if !page_card.problem.is_empty() {
                 v.text("problem", page_card.problem, v.style(control(p.theme, false, false)))
             }

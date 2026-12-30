@@ -1,0 +1,79 @@
+/// Temporary browser profiles. A lock file marks each one as in use, and the kernel
+/// releases that lock however the process ends, so a crash leaves nothing to interpret.
+namespace hub_macos
+
+priv const PROFILES_MAX: u64 = 512
+
+/// The lock is held for as long as this window may use the directory.
+pub linear struct Profile {
+    priv path: str
+    priv held: std.sys.Fs.Lock
+}
+
+/// A canonical absolute directory, never a user profile.
+pub fn Profile.path(p: Profile) -> str { p.path.clone() }
+
+/// Collect abandoned profiles, then create this window's own. Another window starting at
+/// the same time waits, so it can never see a directory between its creation and its lock.
+pub fn profile() -> Option<Profile> needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let base = std.r#test.tmp_root() ?? return .None
+    let root = "$base/.sangbird-hubs-v1"
+    if !(std.sys.Fs.exists(root) ?? return .None) {
+        std.sys.Fs.create_dir_mode(root, 448) ?? return .None
+    }
+    let st = std.sys.Fs.stat(root) ?? return .None
+    if st.kind != .Dir || (st.mode & 63) != 0 { return .None }
+    let gate = std.sys.Fs.lock_path_within(root, std.time.seconds(5)) ?? return .None
+    defer gate.release()
+    sweep(root)
+    let path = "$root/window-${std.os.current_pid()}-${std.sys.Clock.now()}"
+    let got = std.sys.Fs.try_lock_path(path) ?? return .None
+    let .Some(held) = move got else { return .None }
+    if (try std.sys.Fs.create_dir_mode(path, 448)) is .Err(_) {
+        held.release()
+        return .None
+    }
+    .Some(Profile { path, held: move held })
+}
+
+/// Delete the directory before its lock file, so an interrupted deletion is collected later.
+pub fn Profile.discard(move p: Profile) needs { std.sys.Fs } {
+    let Profile { path, held } = move p
+    forget(path)
+    held.release()
+}
+
+/// The lock file sits beside the directory, named by std.sys.Fs.Lock.
+priv fn forget(path: str) needs { std.sys.Fs } {
+    let there = std.sys.Fs.exists(path) ?? return
+    if there { std.sys.Fs.remove_tree(path) ?? return }
+    let at = path.rfind("/") ?? return
+    std.sys.Fs.remove("${path[..at]}/.${path[at+1..]}.lock") ?? return
+}
+
+/// Only names this module made, only with their lock free, and bounded per startup.
+priv fn sweep(root: str) needs { std.sys.Fs } {
+    let seen = 0u64
+    let items = std.sys.Fs.list(root) ?? return
+    for item in items {
+        let name = item.name
+        if !name.starts_with(".window-") || !name.ends_with(".lock") { continue }
+        if seen == PROFILES_MAX { return }
+        seen += 1
+        let path = "$root/${name[1..name.len()-5]}"
+        let got = std.sys.Fs.try_lock_path(path) ?? continue
+        let .Some(lock) = move got else { continue }
+        if !hub_holds(path) { forget(path) }
+        lock.release()
+    }
+}
+
+/// A Hub can outlive its window for ten seconds (Hub/Rust/src/ui_exit.rs:17). It locks this
+/// file for its whole life (LibWebView/FileSystemStore.cpp:53).
+priv fn hub_holds(path: str) -> bool needs { std.sys.Fs } {
+    let file = "$path/data/data/FileSystem/Lock"
+    if !(std.sys.Fs.exists(file) ?? return true) { return false }
+    let fd = std.sys.Fs.open(file, .ReadWriteCreateNoFollow) ?? return true
+    defer std.sys.Fs.close_quiet(move fd)
+    (try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)) is .Err(_)
+}

@@ -77,9 +77,8 @@ priv const WINDOW: session.WindowId = session.WindowId { value: 1 }
 priv const INITIAL: shell.Rect = shell.Rect { width: 1280.0, height: 800.0 }
 
 priv struct State {
-    speed: u64 = 0
-    scroll_percent: u64 = 100
-    gesture: views.Phase = .None
+    screen: Screen = Screen {}
+    scroll: Scroll = Scroll {}
     installed_hub: bool = false
     web_changed: bool = false
     pointer_pane: Option<u64> = .None
@@ -141,7 +140,7 @@ priv fn destination(input: str, cwd: str) -> Option<address.Address> {
 
 /// Resolve against the actual clicked document, rejecting a click from an obsolete card.
 priv fn follow_click(mut s: State, pane: u64, x: f64, y: f64, rect: shell.Rect) {
-    let key = source(s.snap.space, rect, pane) ?? return
+    let key = source(s.snap.space, rect, pane, s.installed_hub) ?? return
     if s.cards[pane].source != .Some(key.clone()) { return }
     click_card(mut s.cards[pane], x, y, rect)
     let href = s.cards[pane].link.take() ?? return
@@ -173,7 +172,7 @@ priv enum Msg {
     Motion { x: f64, y: f64 }
     PageClick { pane: u64, x: f64, y: f64 }
     PageWheel { pane: u64, dy: f64 }
-    WebInput { pane: u64, command: views.Command }
+    WebInput { pane: u64, command: views.Command, outside: bool = false }
     WebLeave
     PageTool(WebAction)
     Dwell
@@ -375,8 +374,10 @@ priv fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .Motion { x, y } => dwell(mut s, x, y, mut cmds)
         .PageWheel { pane, dy } => wheel(mut s, pane, dy)
         .PageClick { pane, x, y } => page_press(mut s, pane, x, y)
-        .WebInput { pane, command } => web_input(mut s, pane, move command)
-        .WebLeave => s.pointer_pane = .None
+        .WebInput { pane, command, outside } => {
+            web_input(mut s, pane, move command, outside)
+        }
+        .WebLeave => web_leave(mut s)
         .PageTool(action) => page_tool(mut s, move action, mut cmds)
         .Dwell => {
             if s.view.side.since_ms != .None {

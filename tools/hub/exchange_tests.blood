@@ -103,8 +103,7 @@ priv fn continuous(p: hub_macos.Ports, mut stores: hub_macos.Stores, id: u64) ->
             if !hub_macos.present(p, mut stores, msg.data, 960, 640, 1.0) { return false }
         }
         if hub_macos.route_view_accept_presented_backing_store(msg.data) == .Some(id) {
-            if !hub_macos.snapshot(stores, msg.data, 960, 640, 0) { return false }
-            let _ = hub_macos.texture(0, true)
+            if hub_macos.front(stores, 960, 640).is_none() { return false }
             frames += 1
             if frames == 24 { return true }
         }
@@ -147,6 +146,14 @@ priv fn second_tab(p: hub_macos.Ports, first: u64) -> bool needs {
     hub_macos.send(p, hub_macos.encode_view_set_system_visibility_state(first, false))
 }
 
+/// None when the pinned release stopped creating the file.
+priv fn held(path: str) -> Option<bool> needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(path) ?? false) { return .None }
+    let fd = std.sys.Fs.open(path, .ReadWriteCreateNoFollow) ?? return .None
+    defer std.sys.Fs.close_quiet(move fd)
+    .Some((try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)) is .Err(_))
+}
+
 test "installed private Hub accepts desktop input" {
     provide { std.sys.Host, std.Unsafe, hub_macos.Mach } {
         let pin = std.sys.Fs.read_text("bridge/ladybird.pin")?
@@ -159,14 +166,22 @@ test "installed private Hub accepts desktop input" {
             std.r#test.skip("matching Ladybird.app unavailable")
             return
         }
-        let dir = hub_macos.profile() ?? fail std.Malformed { at: 0 }
-        errdefer dir.close_quiet()
-        let root = std.sys.Fs.resolve(dir.path())?
-        let runtime = hub_macos.launch(program, root) ?? fail std.Malformed { at: 1 }
+        let profile = hub_macos.profile() ?? fail std.Malformed { at: 0 }
+        let root = profile.path()
+        let started = hub_macos.launch(program, root)
+        let .Some(runtime) = move started else {
+            profile.discard()
+            fail std.Malformed { at: 1 }
+        }
         let ok = actions(runtime.ports)
+        let during = held("$root/data/data/FileSystem/Lock")
         let stopped = hub_macos.stop(move runtime)
-        dir.close_quiet()
+        let after = held("$root/data/data/FileSystem/Lock")
+        profile.discard()
         assert stopped
         assert ok
+        // Startup cleanup relies on both.
+        assert during == .Some(true)
+        assert after == .Some(false)
     }
 }

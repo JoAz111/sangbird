@@ -118,14 +118,18 @@ priv struct Card {
     source: Option<Source> = .None
     surface: Option<compositor.Surface> = .None
     image: Option<ui.ImageId> = .None
+    frame: ui.Size = ui.Size { w: 0.0, h: 0.0 }
+    extent: ui.Size = ui.Size { w: 0.0, h: 0.0 }
     dirty: bool = false
     remainder: f64 = 0.0
     born_ms: u64 = 0
     problem: str = ""
 }
 
-/// Limit large windows uniformly to the display protocol's per-frame budget.
-priv fn source(p: session.Space, rect: shell.Rect, index: u64) -> Option<Source> {
+/// Limit large windows uniformly to the display protocol's per-frame budget. Only the
+/// installed Hub paints every device pixel, so its page always matches the card.
+priv fn source(p: session.Space, rect: shell.Rect, index: u64, hub: bool = false)
+    -> Option<Source> {
     let .Some(selected) = p.selected else { return .None }
     let id = if p.focused_pane != .None && index < p.panes.len() {
         p.panes[index].item
@@ -135,6 +139,7 @@ priv fn source(p: session.Space, rect: shell.Rect, index: u64) -> Option<Source>
     let width = rect.width.round().min(display.SIDE_MAX.to_f64()).max(1.0)
     let height = rect.height.round().min(display.SIDE_MAX.to_f64()).max(1.0)
     let scale = (display.PIXELS_MAX.to_f64() / (width * height)).sqrt().min(1.0)
+    if hub { scale = 1.0 }
     .Some(Source {
         tab: row.tab, url: row.live_url.clone(),
         width: (width * scale).floor().max(1.0).to_u64(),

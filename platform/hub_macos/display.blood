@@ -1,58 +1,63 @@
-/// Display identity follows the AppKit window. Headless sessions have no screen.
+/// The compositor follows the display it is told about with its own display link
+/// (Compositor/VSyncScheduler.cpp:192). It needs an identity and a rate, never our ticks.
 namespace hub_macos
 
+/// Zero means no display: a headless window, where the compositor paces itself by `hz`.
 @derive(Copy)
-pub struct Display {
-    pub id: u64 = 0
-    pub hz: u64 = 0
-    pub stamp: u64 = 0
-    pub interval: u64 = 0
-}
+pub struct Display { pub id: u64 = 0, pub hz: f64 = 60.0 }
 
-/// Read a single coalesced display link callback; arm for four ticks after painting.
-pub fn display(active: bool, stop: bool) -> Display needs { Mach } {
-    let out: [u64; 4] = [0, 0, 0, 0]
+/// Find the display under a point in AppKit coordinates, whose origin is the bottom left
+/// of the main display. CoreGraphics measures down from its top left.
+pub fn display(x: f64, y: f64) -> Option<Display> needs { Mach } {
     if std.os.target() is .MacOs {
-        Mach.display(if stop { 2u64 } else if active { 1u64 } else { 0u64 }, mut out)
+        let ids: [u32; 1] = [0]
+        let count: [u32; 1] = [0]
+        let top = Mach.display_height(Mach.main_display()).to_f64()
+        // The C signature takes a CGPoint, which both Mac ABIs pass as two doubles.
+        if Mach.displays_at(x, top-y, 1, mut ids, mut count) != 0 || count[0] == 0 { return .None }
+        let mode = Mach.display_mode(ids[0])
+        if mode == 0 { return .None }
+        defer Mach.drop_ref(mode)
+        let hz = Mach.refresh_rate(mode)
+        // Qt also assumes 60 when a display reports no rate.
+        return .Some(Display { id: ids[0].to_u64(), hz: if hz >= 1.0 { hz } else { 60.0 } })
     }
-    if out[1] < 1 || out[1] > 1000 { return Display {} }
-    Display { id: out[0], hz: out[1], stamp: out[2], interval: out[3] }
-}
-
-/// LibIPC/Encoder.cpp:114–132: monotonic ns followed by seconds and fractional ns.
-pub fn refresh(d: Display) -> Option<Vec<u8>> {
-    if d.id == 0 || d.stamp == 0 || d.interval < 1000000 || d.interval >= 1000000000 {
-        return .None
-    }
-    let bytes = header(HubServer_did_refresh_display)
-    bytes.push_u64_le(d.id)
-    bytes.push_u64_le(d.stamp)
-    bytes.push_u64_le(0)
-    bytes.push_u32_le(d.interval.to_u32())
-    .Some(move bytes)
+    .None
 }
 
 /// Optional display ID, maximum fps, absent HDR headroom (SDR only).
 pub fn metadata(view: u64, d: Display) -> Vec<u8> {
     let bytes = header(HubServer_view_set_display_metadata)
     bytes.push_u64_le(view)
-    bytes.push(1)
-    bytes.push_u64_le(d.id)
-    bytes.push_u64_le(std.f64.to_bits(d.hz.to_f64()))
+    bytes.push(if d.id == 0 { 0u8 } else { 1u8 })
+    if d.id != 0 { bytes.push_u64_le(d.id) }
+    bytes.push_u64_le(std.f64.to_bits(d.hz))
     bytes.push(0)
     bytes
 }
 
-test "120 Hz display timestamps keep the fractional nanoseconds" {
-    let d = Display { id: 8, hz: 120, stamp: 123, interval: 8333333 }
-    let bytes = refresh(d) ?? fail std.Malformed { at: 0 }
-    assert bytes.len() == 36
-    assert std.bytes.load_u32_le(bytes, 4) == 168
-    assert std.bytes.load_u64_le(bytes, 16) == 123
-    assert std.bytes.load_u32_le(bytes, 32) == 8333333
-    let meta = metadata(9, d)
+test "display metadata carries the rate with and without an identity" {
+    let meta = metadata(9, Display { id: 8, hz: 120.0 })
     assert meta.len() == 34
     assert std.bytes.load_u32_le(meta, 4) == 210
+    assert std.bytes.load_u64_le(meta, 17) == 8
     assert std.bytes.load_u64_le(meta, 25) == std.f64.to_bits(120.0)
-    assert refresh(Display {}).is_none()
+    let bare = metadata(9, Display { hz: 120.0 })
+    assert bare.len() == 26
+    assert bare[16] == 0
+    assert std.bytes.load_u64_le(bare, 17) == std.f64.to_bits(120.0)
+}
+
+@target(os: "macos")
+test "the main display reports an identity and a rate" {
+    provide { std.Unsafe, Mach } {
+        let Display { id, hz } = display(10.0, 10.0) ?? {
+            std.r#test.skip("no display attached")
+            return
+        }
+        assert id != 0
+        assert hz >= 1.0
+        assert hz <= 1000.0
+        assert display(-1e7, -1e7).is_none()
+    }
 }

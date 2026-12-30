@@ -30,7 +30,7 @@ test "runner retains momentum from the host event through the input probe" {
     provide { std.sys.Host, std.Unsafe, ui.WindowHost } {
         let s = start(.None)
         s.installed_hub = true
-        s.scroll_percent = 150
+        s.scroll.percent = 150
         let r = ui.app.Runner.open_headless<ui.app.Main, Msg>(.Retina2x)
         defer r.close()
         r.set_idle_wait_ms(0)
@@ -64,8 +64,8 @@ test "momentum retains its phase, timestamp and vertical fractional distance" {
     let s = start(.None)
     s.installed_hub = true
     s.cards.push(Card { endpoint: .Some(channel.Route { renderer: 1, document: 1 }) })
-    s.scroll_percent = 150
-    s.gesture = .Momentum
+    s.scroll.percent = 150
+    s.scroll.phase = .Momentum
     web_input(mut s, 0, .Wheel(views.Wheel {
         x: 9, y: 8, dx: 0.03125, dy: -0.125, time_ns: 73, precise: true
     }))
@@ -80,8 +80,8 @@ test "slow finger deltas reach the wire without whole pixel truncation" {
     let s = start(.None)
     s.installed_hub = true
     s.cards.push(Card { endpoint: .Some(channel.Route { renderer: 1, document: 1 }) })
-    s.scroll_percent = 50
-    s.gesture = .Change
+    s.scroll.percent = 50
+    s.scroll.phase = .Change
     for _ in 0..16 {
         web_input(mut s, 0, .Wheel(views.Wheel { x: 5, y: 4, dy: 0.0625, precise: true }))
     }
@@ -92,6 +92,82 @@ test "slow finger deltas reach the wire without whole pixel truncation" {
     assert valid_scroll(50)
     assert valid_scroll(300)
     assert !valid_scroll(301)
+}
+
+test "pointer motion during a long stall never stops the page" {
+    let s = start(.None)
+    s.installed_hub = true
+    s.cards.push(Card { endpoint: .Some(channel.Route { renderer: 1, document: 1 }) })
+    s.scroll.phase = .Change
+    for x in 0..views.COMMANDS_MAX {
+        web_input(mut s, 0, .Mouse { kind: .Move, buttons: 0, x, y: 9, modifiers: 0 })
+        web_input(mut s, 0, .Wheel(views.Wheel { x, y: 9, dy: -8.0, precise: true }))
+    }
+    assert s.cards[0].problem.is_empty()
+    assert s.cards[0].endpoint.is_some()
+}
+
+/// An event over an 800 by 600 card with a 32 point toolbar.
+priv fn over_card(move kind: ui.InputKind, x: f32, y: f32) -> ui.InputEvent {
+    ui.InputEvent {
+        kind, x, y, rect: ui.Rect { x: 0.0, y: 0.0, w: 800.0, h: 632.0 }, mods: ui.Mods {},
+        time_ns: 1
+    }
+}
+
+test "leaving for the toolbar ends hover, but a drag keeps following the pointer" {
+    let s = start(.None)
+    s.installed_hub = true
+    s.cards.push(Card { endpoint: .Some(channel.Route { renderer: 1, document: 1 }) })
+    let steps = [
+        (ui.InputKind.Move, 50.0f32), (.Move, 10.0), (.Down { button: .Left, clicks: 1 }, 50.0),
+        (.Move, 10.0), (.Up { button: .Left }, 10.0)
+    ]
+    for (kind, y) in steps {
+        let event = over_card(kind.clone(), 5.0, y)
+        let .Some(.WebInput { pane, command, outside }) = web_event(0, event, 32.0)
+            else { fail views.Failure.Invalid }
+        web_input(mut s, pane, move command, outside)
+    }
+    for kind in [views.Button.Move, .Leave, .Down, .Move, .Up] {
+        let .Some(.Mouse { kind: sent, .. }) = s.cards[0].queue.take_first()
+            else { fail views.Failure.Invalid }
+        assert sent == kind
+    }
+    assert s.cards[0].queue.take_first().is_none()
+}
+
+test "a wheel click moves a whole line and a sideways one stays with the page" {
+    for (precise, d, sent) in [(false, 4.0f32, 40.0f64), (false, -90.0, -90.0), (true, 0.5, 0.5)] {
+        let kind = ui.InputKind.Wheel { dx: d, dy: 0.0, precise }
+        let event = over_card(move kind, 5.0, 50.0)
+        let .Some(.WebInput { command: .Wheel(w), .. }) = web_event(0, event, 32.0)
+            else { fail views.Failure.Invalid }
+        assert w.dx == sent
+        assert w.dy == 0.0
+    }
+}
+
+test "a sideways gesture the page cannot use switches spaces and leaves the page at once" {
+    let s = start(.None)
+    s.installed_hub = true
+    s.cards.push(Card { endpoint: .Some(channel.Route { renderer: 1, document: 1 }) })
+    let step = views.Wheel { x: 5, y: 9, dx: -8.0, precise: true }
+    s.scroll.phase = .Begin
+    web_input(mut s, 0, .Wheel(step))
+    take_swipe(mut s, 0, -8.0)
+    s.scroll.phase = .Change
+    web_input(mut s, 0, .Wheel(step))
+    s.scroll.phase = .End
+    web_input(mut s, 0, .Wheel(step))
+    for phase in [views.Phase.Begin, .End] {
+        let .Some(.Wheel(w)) = s.cards[0].queue.take_first() else { fail views.Failure.Invalid }
+        assert w.phase == phase
+    }
+    assert s.cards[0].queue.take_first().is_none()
+    s.scroll.phase = .Begin
+    web_input(mut s, 0, .Wheel(step))
+    assert s.cards[0].queue.take_first() is .Some(.Wheel(_))
 }
 
 test "press and release preserve the document position below the toolbar" {

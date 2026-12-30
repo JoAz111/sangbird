@@ -1,0 +1,117 @@
+/// The installed window against a real private Hub, without a screen. Opt in with
+/// SANGBIRD_TEST_HUB=1; normal checks never start Ladybird.
+namespace desktop
+
+/// Post a pointer event at a point of the first card's page.
+priv fn at_page(mut rig: Rig, s: State, kind: u32, x: f64, y: f64) -> bool needs { ui.WindowHost } {
+    let page = shell.panes(s.view, s.snap)[0]
+    let px = ((page.x+x)*16.0).to_i64()
+    let py = ((page.y+y)*16.0).to_i64()
+    post_input(mut rig, kind, 0, px, py)
+}
+
+/// The page's top left pixel as the window shows it.
+priv fn shown_pixel(mut rig: Rig, s: State) -> u32 needs { ui.WindowHost } {
+    let page = shell.panes(s.view, s.snap)[0]
+    let out = 0u32
+    let _ = rig.runner.with_window(ui.app.MAIN) { mut w =>
+        let (width, height) = (w.pixel_size().w.to_u64(), w.pixel_size().h.to_u64())
+        let bytes = Vec.filled<u8>(width*height*4, 0)
+        assert w.read_pixels(mut bytes) == bytes.len()
+        let at = 4*(((page.y*2.0).to_u64()+2)*width+(page.x*2.0).to_u64()+2)
+        out = std.bytes.load_u32_le(bytes, at)
+    }
+    out
+}
+
+/// Large enough that the offline renderer's page limit would shrink it.
+priv fn input_case(mut rig: Rig, mut s: State) -> Option<str> needs {
+    hub_macos.Mach, views.Engine, std.sys.Clock, std.sys.Fs, std.sys.Net, ui.WindowHost,
+    std.os.KqueueSys, ui.MacUnsafeHost
+} {
+    let html = "<body style='margin:0;font:20px monospace'><p style='margin:20px'>pick this</p>"
+    html.push("<div id=w style='width:300px;overflow-x:scroll'><p style='width:900px'>wide</div>")
+    html.push("<i style='position:fixed;right:0;bottom:0;width:4px;height:4px;background:red'>")
+    html.push("</i><script>const t=x=>document.title=x;t(innerWidth+'x'+innerHeight+'@'+")
+    html.push("devicePixelRatio);document.querySelector('i').onclick=()=>t('corner');")
+    html.push("document.onselectionchange=()=>{const x=''+getSelection();if(x)t(x)};")
+    html.push("w.onscroll=()=>t('wide')</script>")
+    let page = shell.panes(s.view, s.snap)[0]
+    let (w, h) = (page.width, page.height)
+    if !load_page(mut rig, mut s, html) { return .Some("load") }
+    if !until_title(mut rig, mut s, "${w.to_u64()}x${h.to_u64()}@2") { return .Some("size") }
+    for (kind, x, y) in [(ui.engine.EV_MOVE, w-2.0, h-2.0), (ui.engine.EV_DOWN, w-2.0, h-2.0),
+        (ui.engine.EV_UP, w-2.0, h-2.0)] {
+        if !at_page(mut rig, s, kind, x, y) { return .Some("post") }
+    }
+    if !until_title(mut rig, mut s, "corner") { return .Some("corner") }
+    for (kind, x, y) in [(ui.engine.EV_MOVE, 21.0f64, 30.0f64), (ui.engine.EV_DOWN, 21.0, 30.0),
+        (ui.engine.EV_MOVE, 90.0, 30.0), (ui.engine.EV_MOVE, 400.0, 32.0),
+        (ui.engine.EV_UP, 400.0, 32.0)] {
+        if !at_page(mut rig, s, kind, x, y) { return .Some("post") }
+    }
+    if !until_title(mut rig, mut s, "pick this") { return .Some("selection") }
+    if !at_page(mut rig, s, ui.engine.EV_MOVE, 50.0, 100.0) { return .Some("post") }
+    for phase in [ui.ScrollPhase.Began, .Changed, .Ended] {
+        let mods = ui.engine.pack_wheel_mods(ui.Mods {}, phase, .None, true)
+        if !post_input(mut rig, ui.engine.EV_SCROLL, mods, -320, 0) { return .Some("post") }
+    }
+    if !until_title(mut rig, mut s, "wide") { return .Some("sideways") }
+    if s.scroll.sideways { return .Some("swipe") }
+    .None
+}
+
+/// Keep one frame on screen while the page paints thirty more.
+priv fn frame_case(mut rig: Rig, mut s: State) -> Option<str> needs {
+    hub_macos.Mach, views.Engine, std.sys.Clock, std.sys.Fs, std.sys.Net, ui.WindowHost,
+    std.os.KqueueSys, ui.MacUnsafeHost
+} {
+    if !load_page(mut rig, mut s, speed_page(.Animation)) { return .Some("load") }
+    if !until_title(mut rig, mut s, "speed") { return .Some("title") }
+    let tag = tag_of(.Animation)
+    let first = 0u64
+    for _ in 0..200 {
+        if !step_rig(mut rig, mut s, 50) { return .Some("hub") }
+        first = progress(s, rig, tag) ?? 0
+        bind_pending(mut s, rig.tabs, mut rig.runner)
+        if first > 0 { break }
+    }
+    if first == 0 || !step_rig(mut rig, mut s, 0) { return .Some("first frame") }
+    let kept = shown_pixel(mut rig, s)
+    let frames = 0u64
+    for _ in 0..400 {
+        if frames == 30 { break }
+        rig.runner.invalidate(ui.app.MAIN)
+        if !step_rig(mut rig, mut s, 50) { return .Some("hub") }
+        if s.cards[0].dirty { frames += 1 }
+        s.cards[0].dirty = false
+        if shown_pixel(mut rig, s) != kept { return .Some("repainted a shown frame") }
+    }
+    if frames < 30 || (progress(s, rig, tag) ?? 0) < first+25 { return .Some("page stalled") }
+    .None
+}
+
+@target(os: "macos")
+test "a large window maps input exactly and a shown frame is never repainted" {
+    provide {
+        std.sys.Host, std.Unsafe, hub_macos.Mach, views.Installed, ui.WindowHost,
+        ui.MacUnsafeHost, std.os.KqueueSys
+    } {
+        if (std.os.env("SANGBIRD_TEST_HUB") ?? "") != "1" {
+            std.r#test.skip("set SANGBIRD_TEST_HUB=1 for the installed Hub")
+            return
+        }
+        let program = hub_macos.application() ?? fail views.Failure.Invalid
+        let s = rig_state()
+        s.frame = .Some(WindowFrame { x: 0.0, y: 0.0, width: 2000.0, height: 1200.0 })
+        let opened = open_rig(mut s, program)
+        let .Some(rig) = move opened else { fail views.Failure.Invalid }
+        let input = input_case(mut rig, mut s)
+        let frame = frame_case(mut rig, mut s)
+        assert close_rig(move rig)
+        for (name, problem) in [("input", input), ("frame", frame)] {
+            if problem is .Some(step) { std.sys.Stdio.eprintln("$name: $step") }
+            assert problem.is_none()
+        }
+    }
+}

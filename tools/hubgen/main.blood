@@ -23,7 +23,7 @@ priv fn codec(mut out: str, endpoint: str, method: str, line: str) -> bool {
             "view_present_backing_store", "view_accept_presented_backing_store",
             "view_clear_backing_stores", "view_load_finish", "view_web_content_crashed",
             "view_url_change", "view_loading_state_change", "view_title_change",
-            "view_cursor_change"
+            "view_cursor_change", "view_finish_handling_mouse_event"
         ]
         if !picked.contains(method) { return true }
         if !fields.starts_with("u64 view_id") { return false }

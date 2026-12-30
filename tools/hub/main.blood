@@ -99,7 +99,7 @@ priv fn capture(p: hub_macos.Ports, mut stores: hub_macos.Stores, id: u64, name:
         }
         if hub_macos.route_view_accept_presented_backing_store(msg.data) == .Some(id) {
             let t = std.sys.Clock.now()
-            image = hub_macos.pixels(stores, msg.data, 960, 640) ?? return false
+            image = hub_macos.pixels(stores, 960, 640) ?? return false
             std.sys.Stdio.eprintln("$name copy_us=${(std.sys.Clock.now()-t)/1000}")
         }
     }
@@ -113,11 +113,9 @@ pub fn main() -> u8 {
             std.sys.Stdio.eprintln("Missing pinned Ladybird.app; set SANGBIRD_LADYBIRD.")
             return 2
         }
-        let dir = hub_macos.profile() ?? return 3
-        defer dir.close_quiet()
-        let root = std.sys.Fs.resolve(dir.path()) ?? return 4
-        if !root.starts_with("/") { return 5 }
-        let session = hub_macos.launch(program, root) ?? return 6
+        let profile = hub_macos.profile() ?? return 3
+        defer profile.discard()
+        let session = hub_macos.launch(program, profile.path()) ?? return 6
         let ok = exchange(session.ports)
         if hub_macos.stop(move session) && ok { return 0 }
         1

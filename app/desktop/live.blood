@@ -5,7 +5,9 @@ namespace desktop
 priv fn enqueue(mut card: Card, move message: views.Command) {
     if card.endpoint.is_none() { return }
     if message is .Scroll { .. } || message is .Resize { .. } { card.moved = true }
-    if !card.queue.enqueue(move message) { failed(mut card) }
+    // A window that stalled for longer than the queue holds may lose motion, never the tab.
+    let motion = message is .Wheel(_) | .Mouse { kind: .Move, .. }
+    if !card.queue.enqueue(move message) && !motion { failed(mut card) }
 }
 
 /// A size change preserves the same document route.
@@ -28,7 +30,7 @@ priv fn wheel(mut s: State, pane: u64, dy: f64) {
     let rects = shell.panes(s.view, s.snap)
     if pane >= rects.len() || pane >= s.cards.len() || !std.f64.is_finite(dy) { return }
     let rect = rects[pane]
-    let .Some(key) = source(s.snap.space, rect, pane) else { return }
+    let .Some(key) = source(s.snap.space, rect, pane, s.installed_hub) else { return }
     if rect.height <= 0.0 || s.cards[pane].source != .Some(key.clone()) { return }
     let pixels = dy * key.height.to_f64() / rect.height + s.cards[pane].remainder
     let bounded = pixels.min(1e12).max(-1e12)

@@ -151,7 +151,7 @@ pub fn inspect_path(path: str) -> Vec<Finding> {
     let roots: Vec<str> = ["app", "browser", "engine", "protocol", "services", "platform", "tools"]
     if roots.contains(std.text.ascii_lower_str(parts[0])) && !path.ends_with(".blood")
         && !path.ends_with(".md") && path != "tools/check/exceptions.txt"
-        && path != "platform/transport_macos/blocks.m" && path != "platform/hub_macos/window.m" {
+        && path != "platform/transport_macos/blocks.m" {
         report(mut found, .ForeignSource, path, 0)
     }
     if lower_path == "references/src" || lower_path.starts_with("references/src/") {

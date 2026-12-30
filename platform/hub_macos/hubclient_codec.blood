@@ -26,6 +26,10 @@ pub fn route_view_clear_backing_stores(data: [u8]) -> Option<u64> {
     client_view(data, HubClient_view_clear_backing_stores)
 }
 /// Read the common view routing prefix before decoding the event body.
+pub fn route_view_finish_handling_mouse_event(data: [u8]) -> Option<u64> {
+    client_view(data, HubClient_view_finish_handling_mouse_event)
+}
+/// Read the common view routing prefix before decoding the event body.
 pub fn route_view_load_finish(data: [u8]) -> Option<u64> {
     client_view(data, HubClient_view_load_finish)
 }

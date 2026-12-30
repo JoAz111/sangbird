@@ -49,7 +49,7 @@ pub fn install(mut s: Stores, move msg: Packet) -> bool needs { Mach } {
 /// Drop the bounded publication and any extra stores together.
 pub fn clear(mut s: Stores) needs { Mach } {
     if std.os.target() is .MacOs {
-        for surface in s.surfaces { Mach.drop_surface(surface.ref) }
+        for surface in s.surfaces { Mach.drop_ref(surface.ref) }
     }
     s.surfaces = []
     s.presented = false
@@ -91,7 +91,7 @@ pub fn retire(mut s: Stores, data: [u8]) -> bool needs { Mach } {
         for j in 0..s.surfaces.len() {
             if s.surfaces[j].id != id { continue }
             let old = s.surfaces.swap_remove(j) ?? return false
-            if std.os.target() is .MacOs { Mach.drop_surface(old.ref) }
+            if std.os.target() is .MacOs { Mach.drop_ref(old.ref) }
             break
         }
     }
@@ -118,41 +118,36 @@ pub fn present(p: Ports, mut s: Stores, data: [u8], w: u32, h: u32, ratio: f64)
     send(p, reply)
 }
 
-/// A stale size must still return credit, but can never become a texture.
-pub fn current(s: Stores) -> bool { s.presented }
+/// A borrowed surface. While resizing, its pixel size can exceed the painted viewport.
+@derive(Copy)
+pub struct Image { pub handle: u64, pub width: u64, pub height: u64 }
 
-/// Snapshot an accepted front while the producer is still forbidden to write to it.
-pub fn snapshot(s: Stores, data: [u8], w: u64, h: u64, pane: u64) -> bool needs { Mach } {
-    if data.len != 36 || !s.presented || std.bytes.load_u32_le(data, 16) != s.front {
-        return false
-    }
+/// The compositor never paints a surface that a texture still uses, so the window can
+/// bind this one directly (Compositor/Rust/src/backing_stores.rs:236). Valid until `s` changes.
+pub fn front(s: Stores, w: u64, h: u64) -> Option<Image> needs { Mach } {
+    if !s.presented || w == 0 || h == 0 { return .None }
     if std.os.target() is .MacOs {
-        let surface = imported(s, s.front) ?? return false
-        return Mach.format(surface) == 0x42475241 && Mach.snapshot(pane, surface, w, h) == 1
+        let handle = imported(s, s.front) ?? return .None
+        let image = Image { handle, width: Mach.width(handle), height: Mach.height(handle) }
+        if image.width < w || image.height < h || image.width > 16384 || image.height > 16384 {
+            return .None
+        }
+        return .Some(image)
     }
-    false
+    .None
 }
 
-/// A snapshot can be borrowed only during the main-thread bind operation.
-pub fn texture(pane: u64, clear: bool) -> u64 needs { Mach } {
-    if std.os.target() is .MacOs { return Mach.texture(pane, if clear { 1u64 } else { 0u64 }) }
-    0
-}
-
-/// Copy only the visible BGRA rows of an accepted front under a read lock.
-pub fn pixels(s: Stores, data: [u8], w: u64, h: u64) -> Option<Vec<u8>> needs { Mach } {
-    if data.len != 36 || !s.presented || std.bytes.load_u32_le(data, 16) != s.front {
-        return .None
-    }
-    if w == 0 || h == 0 || w > 4096 || h > 4096 { return .None }
+/// Copy the top left `w` by `h` pixels of the front as BGRA, for evidence only.
+pub fn pixels(s: Stores, w: u64, h: u64) -> Option<Vec<u8>> needs { Mach } {
+    let image = front(s, w, h) ?? return .None
     if std.os.target() is .MacOs {
-        let surface = imported(s, s.front) ?? return .None
-        if Mach.width(surface) < w || Mach.height(surface) < h { return .None }
-        let stride = Mach.stride(surface)
-        if stride < w*4 || stride > 65536 || Mach.size(surface) < stride*h { return .None }
-        if Mach.format(surface) != 0x42475241 || Mach.lock(surface, 1, 0) != 0 { return .None }
-        defer { let _ = Mach.unlock(surface, 1, 0) }
-        let base = Mach.base(surface)
+        let stride = Mach.stride(image.handle)
+        if stride < w*4 || Mach.size(image.handle) < stride*h { return .None }
+        if Mach.format(image.handle) != 0x42475241 || Mach.lock(image.handle, 1, 0) != 0 {
+            return .None
+        }
+        defer { let _ = Mach.unlock(image.handle, 1, 0) }
+        let base = Mach.base(image.handle)
         if base == 0 { return .None }
         let bytes = Vec.filled<u8>(w*h*4, 0)
         for y in 0..h {

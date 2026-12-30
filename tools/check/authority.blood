@@ -97,9 +97,6 @@ priv fn package_manifest(m: Member, members: Vec<Member>) -> str {
             if m.block_bridge {
                 text.push("c_sources:[\"blocks.m\"]c_flags:[\"-fobjc-arc\"]")
             }
-            if m.path == "platform/hub_macos" {
-                text.push("c_sources:[\"window.m\"]c_flags:[\"-fobjc-arc\"]")
-            }
             text.push("frameworks:[${std.text.join(names, ",")}]}")
         }
         text.push("}")

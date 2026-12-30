@@ -1,216 +1,293 @@
-/// Closed-loop local workloads. The reference ends at Hub acceptance, before card upload.
+/// `desktop.main -- --speed` measures the real window code on local pages without showing a
+/// window. Every page paints its progress into its top left pixel, so each frame names the
+/// newest input it contains and no unrelated frame can be mistaken for an answer.
 namespace desktop
 
-/// Build content inside the renderer to stay below the inline message limit.
-priv fn workload(index: u64) -> str {
-    let kind = (index-1)%4
-    let page = "<!doctype html><title>local</title><body style='font:24px serif'>"
-    if kind == 3 {
-        page.push("<input autofocus style='width:90%;font-size:28px'>")
-        page.push("<script>oninput=()=>document.body.style.background=")
-        page.push("document.querySelector('input').value.length%2?'pink':'white'</script>")
-    } else if kind == 2 {
-        page.push("<div style='width:500px;height:500px;background:blue'></div>")
-        page.push("<script>let i=0;function frame(){document.body.firstChild.style.marginLeft=")
-        page.push("(i++%400)+'px';requestAnimationFrame(frame)}frame()</script>")
-    } else {
-        if kind == 1 {
-            page.push("<style>main{display:grid;grid-template-columns:repeat(5,1fr)}")
-            page.push("p{box-shadow:0 0 12px #987;border-radius:10px;padding:20px}</style>")
-        }
-        page.push("<main></main><script>document.querySelector('main').innerHTML=")
-        page.push("'<p>The quick brown fox jumps over the lazy dog. A long local article.</p>'")
-        page.push(".repeat(1200);let n=0;onwheel=()=>{document.title='wheel'+(++n);")
-        page.push("document.body.style.background=n%2?'#fffefe':'white'}</script>")
+priv const PERIOD_NS: u64 = 8333333
+/// Every case runs once per round, so drift and noise show up as spread.
+priv const ROUNDS: u64 = 3
+@derive(Copy)
+priv enum Load { Article, Heavy, Animation, Typing }
+
+/// A drawn frame: the page's own count, when the Hub delivered it and when the card had it.
+@derive(Copy)
+priv struct Shot { value: u64, accepted: u64, drawn: u64 }
+priv struct Run { sent: Vec<u64> = [], shots: Vec<Shot> = [], cpu_ms: u64 = 0, wall_ms: u64 = 1 }
+
+/// Blue identifies the page, red and green carry sixteen bits of progress.
+priv fn tag_of(load: Load) -> u8 {
+    match load { .Article => 171, .Heavy => 172, .Animation => 173, .Typing => 174 }
+}
+
+/// Small enough for one message. Scripts build the long content.
+priv fn speed_page(load: Load) -> str {
+    let page = "<!doctype html><title>speed</title><style>body{margin:0;font:18px serif}"
+    page.push("main{padding:0 40px}#m,.b{position:absolute;left:0;width:8px;height:10px}")
+    page.push("#m{top:0;height:8px}textarea{margin:40px;width:80%;height:300px;font:24px serif}")
+    if load is .Heavy {
+        page.push("main{display:grid;grid-template-columns:repeat(5,1fr)}main.x{padding:0 44px}")
+        page.push("p{box-shadow:0 0 12px #987;border-radius:10px;padding:20px}")
     }
+    page.push("</style><body><script>const c=n=>'rgb('+(n>>8)+','+(n&255)+',")
+    page.push("${tag_of(load)})',b=document.body;")
+    match load {
+        .Animation => {
+            page.push("b.innerHTML='<div id=m></div><div id=x></div>';")
+            page.push("x.style='position:absolute;top:200px;width:500px;height:500px;")
+            page.push("background:blue';let n=0;(function f(){m.style.background=c(++n);")
+            page.push("x.style.left=n*4%500+'px';requestAnimationFrame(f)})()")
+        }
+        .Typing => {
+            page.push("b.innerHTML='<div id=m></div><textarea id=t></textarea>';")
+            page.push("m.style.background=c(0);t.oninput=()=>m.style.background=c(t.value.length)")
+        }
+        _ => {
+            page.push("b.innerHTML='<main id=a>'+'<p>The quick brown fox jumps over the lazy ")
+            page.push("dog. A long local article with ordinary words in it.</p>'.repeat(1200)+")
+            page.push("'</main>'+[...Array(1200).keys()].map(i=>'<div class=b style=\"top:'+")
+            page.push("i*10+'px;background:'+c(i)+'\"></div>').join('');")
+            if load is .Heavy { page.push("onscroll=()=>a.classList.toggle('x')") }
+        }
+    }
+    page.push("</script>")
     page
 }
 
-/// Nearest-rank quantiles; sort only after the timed interval.
-priv fn distribution(mut times: Vec<u64>) -> str {
-    times.sort()
-    let n = times.len()
-    if n == 0 { return "empty" }
-    "${times[(n-1)/2]}/${times[(95*n-1)/100]}/${times[(99*n-1)/100]}"
+/// Decode the newest accepted frame, if it shows this page.
+priv fn progress(s: State, rig: Rig, tag: u8) -> Option<u64> needs { hub_macos.Mach } {
+    let i = shown_tab(rig, s) ?? return .None
+    let p = hub_macos.pixels(rig.tabs[i].stores, 1, 1) ?? return .None
+    if p[0] != tag { return .None }
+    .Some(p[2].to_u64()*256+p[1].to_u64())
 }
 
-/// Accumulate nanoseconds at the boundaries, retaining microseconds in reports.
-priv struct Sample {
-    delay: Vec<u64> = []
-    gaps: Vec<u64> = []
-    misses: Vec<u64> = []
-    last: u64 = 0
-    sent: u64 = 0
-    first: u64 = 0
-    cpu: u64 = 0
-    start: u64 = 0
-    lost: u64 = 0
+/// Nearest-rank median, p95, p99 and worst, in milliseconds.
+priv fn ranks(mut us: Vec<u64>) -> str {
+    if us.is_empty() { return "none" }
+    us.sort()
+    let n = us.len()
+    let cells = ["${v/1000}.${v%1000/100}" for v in
+        [us[(n-1)/2], us[(95*n-1)/100], us[(99*n-1)/100], us[n-1]]]
+    std.text.join(cells, "/")
 }
 
-/// Count frame periods beyond one, rounded to the nearest 60 Hz interval.
-priv fn record(mut sample: Sample, now: u64) {
-    if sample.last != 0 {
-        let gap = now-sample.last
-        sample.gaps.push(gap/1000)
-        sample.misses.push(((gap+8333333)/16666667).saturating_sub(1))
+/// Refreshes of a 120 Hz display that passed without a new frame.
+priv fn missed(gaps_us: Vec<u64>) -> u64 {
+    let n = 0u64
+    for gap in gaps_us { n += ((gap*1000+PERIOD_NS/2)/PERIOD_NS).saturating_sub(1) }
+    n
+}
+
+/// Pair each input with the first frame that contains it, and count the unanswered ones.
+priv fn answers(run: Run, hub: bool) -> (Vec<u64>, u64) {
+    let out: Vec<u64> = []
+    let at = 0u64
+    for k in 0..run.sent.len() {
+        // Ends: each step passes one of the recorded frames.
+        while at < run.shots.len() && run.shots[at].value < k+1 { at += 1 }
+        if at == run.shots.len() { return (out, run.sent.len()-k) }
+        let end = if hub { run.shots[at].accepted } else { run.shots[at].drawn }
+        out.push(end.saturating_sub(run.sent[k])/1000)
     }
-    sample.delay.push((now-sample.sent)/1000)
-    sample.last = now
+    (out, 0)
 }
 
-/// Print CPU as percent of one core and end-of-phase resident memory.
-priv fn report(label: str, mut sample: Sample) needs {
-    std.sys.Stdio, hub_macos.Mach, std.sys.Clock
+test "each input is charged to the first frame that shows it" {
+    let run = Run { sent: [1000000, 2000000, 3000000], shots: [
+        Shot { value: 0, accepted: 1500000, drawn: 1600000 },
+        Shot { value: 2, accepted: 4000000, drawn: 5000000 }
+    ] }
+    let (drawn, lost) = answers(run, false)
+    assert drawn == [4000, 3000]
+    assert lost == 1
+    assert answers(run, true).0 == [3000, 2000]
+    assert missed([8333, 8900, 16700, 41666]) == 5
+    let us: Vec<u64> = [i*1000 for i in 1..101]
+    assert ranks(mut us) == "50.0/95.0/99.0/100.0"
+}
+
+/// User and system time of this process alone, to a hundredth of a second.
+priv fn cpu_ms() -> Option<u64> needs { std.sys.Process } {
+    let ps = std.sys.command("/bin/ps")
+    ps.args = ["-o", "cputime=", "-p", "${std.os.current_pid()}"]
+    let out: Option<std.sys.Output> = try std.sys.Process.run(ps)
+    let parts = (out ?? return .None).stdout.trim().split(":")
+    if parts.len() != 2 { return .None }
+    let minutes = std.num.parse_u64(parts[0]) ?? return .None
+    let seconds = std.num.parse_f64(parts[1]) ?? return .None
+    .Some(minutes*60000+(seconds*1000.0).round().to_u64())
+}
+
+/// One line per case. `hub` ends when the frame reaches this process, before any drawing.
+priv fn tell(name: str, run: Run) needs { std.sys.Stdio } {
+    let gaps: Vec<u64> = []
+    for i in 1..run.shots.len() {
+        gaps.push((run.shots[i].drawn-run.shots[i-1].drawn)/1000)
+    }
+    let line = "$name:"
+    if !run.sent.is_empty() {
+        let (drawn, lost) = answers(run, false)
+        let (hub, _) = answers(run, true)
+        line.push(" inputs=${run.sent.len()} lost=$lost")
+        line.push(" input-to-frame=${ranks(mut drawn)} input-to-hub=${ranks(mut hub)}")
+    }
+    let skipped = missed(gaps)
+    line.push(" frames=${run.shots.len()} interval=${ranks(mut gaps)} missed=$skipped")
+    let cpu = run.cpu_ms*1000/run.wall_ms
+    let rss = (std.perf.rss_bytes() ?? 0)/1048576
+    std.sys.Stdio.eprintln("$line cpu=${cpu/10}.${cpu%10}% rss=${rss}MiB")
+}
+
+/// The next input of a workload, through the window's native event queue. A letter,
+/// or ten points of a finger scroll, which is one band of the page's progress strip.
+priv fn stimulus(mut rig: Rig, load: Load, k: u64) -> bool needs { ui.WindowHost } {
+    if load is .Typing { return post_input(mut rig, ui.engine.EV_TEXT, 0, 0, 97) }
+    let phase: ui.ScrollPhase = if k == 0 { .Began } else { .Changed }
+    let mods = ui.engine.pack_wheel_mods(ui.Mods {}, phase, .None, true)
+    post_input(mut rig, ui.engine.EV_SCROLL, mods, 0, -160)
+}
+
+/// Send `count` inputs at a fixed pace whatever the frames do, or just watch for `watch_ns`.
+priv fn drive_load(mut rig: Rig, mut s: State, load: Load, count: u64, pace_ns: u64, watch_ns: u64)
+    -> Option<Run> needs {
+    hub_macos.Mach, views.Engine, std.sys.Clock, std.sys.Fs, std.sys.Net, ui.WindowHost,
+    std.os.KqueueSys, ui.MacUnsafeHost, std.sys.Process
 } {
-    let now = std.sys.Clock.now()
-    let usage = hub_macos.usage()
-    let cpu = (usage.0-sample.cpu)*1000/(now-sample.start)
-    let delay = distribution(mut sample.delay)
-    let gap = distribution(mut sample.gaps)
-    let missed = distribution(mut sample.misses)
-    std.sys.Stdio.eprintln("$label first_us=${sample.first} delay=$delay gap=$gap missed=$missed")
-    std.sys.Stdio.eprintln("cpu=${cpu/10}.${cpu%10}% rss=${usage.1}MiB lost=${sample.lost}")
+    let run = Run {}
+    let waiting: Option<Shot> = .None
+    let cpu = cpu_ms() ?? return .None
+    let begin = std.sys.Clock.now()
+    let last = begin
+    // Ends: every input is answered, or a second passes after the last one. Inputs keep their
+    // planned times when a turn is late, so a stall is charged to every input it delayed.
+    for _ in 0..200000 {
+        let now = std.sys.Clock.now()
+        let due = begin+run.sent.len()*pace_ns
+        // Ends: each step sends one of at most `count` inputs.
+        while run.sent.len() < count && now >= due {
+            if !stimulus(mut rig, load, run.sent.len()) { return .None }
+            run.sent.push(due)
+            due += pace_ns
+            if run.sent.len() == count { last = now }
+        }
+        let answered = !run.shots.is_empty() && run.shots[run.shots.len()-1].value >= count
+        let over = if count == 0 { now >= begin+watch_ns }
+            else { run.sent.len() == count && (answered || now >= last+1000000000) }
+        if over {
+            run.wall_ms = (now-begin)/1000000
+            run.cpu_ms = (cpu_ms() ?? return .None)-cpu
+            return .Some(move run)
+        }
+        let wait = if waiting.is_some() { 0 } else if run.sent.len() < count {
+            (due.saturating_sub(now)+999999)/1000000
+        } else { 100 }
+        if !step_rig(mut rig, mut s, wait) { return .None }
+        if waiting.take() is .Some(shot) {
+            run.shots.push(Shot { value: shot.value, accepted: shot.accepted, drawn: rig.drawn_ns })
+        }
+        if s.cards[0].dirty {
+            let accepted = std.sys.Clock.now()
+            if progress(s, rig, tag_of(load)) is .Some(value) {
+                waiting = .Some(Shot { value, accepted, drawn: 0 })
+            }
+        }
+        bind_pending(mut s, rig.tabs, mut rig.runner)
+    }
+    .None
 }
 
-/// Warm up each view; allow exactly one outstanding stimulus, including the tab switch.
-priv fn series(mut s: State, p: hub_macos.Ports, mut tabs: Vec<WebTab>, mut ready: bool,
-    mut runner: ui.app.Runner<ui.app.Main, Msg>, mut ids: navigation.Routes, kind: u64,
-    wake: ui.FdWake)
+/// Microseconds from now until the shown card has drawn a frame of the page with this tag.
+priv fn first_frame(mut rig: Rig, mut s: State, tag: u8) -> Option<u64> needs {
+    hub_macos.Mach, views.Engine, std.sys.Clock, std.sys.Fs, std.sys.Net, ui.WindowHost,
+    std.os.KqueueSys, ui.MacUnsafeHost
+} {
+    let begin = std.sys.Clock.now()
+    let bound = false
+    rig.runner.invalidate(ui.app.MAIN)
+    rig.runner.wake_now()
+    // Ends: the page is drawn, the window or Hub fails, or five seconds pass.
+    while std.sys.Clock.now()-begin < 5000000000 {
+        if !step_rig(mut rig, mut s, if bound { 0 } else { 50 }) { return .None }
+        if bound { return .Some((rig.drawn_ns-begin)/1000) }
+        bound = !s.cards.is_empty() && s.cards[0].dirty && progress(s, rig, tag).is_some()
+        bind_pending(mut s, rig.tabs, mut rig.runner)
+    }
+    .None
+}
+
+/// The one entry point, behind `--speed`.
+priv fn speed(program: str) -> u8 needs {
+    std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Net,
+    hub_macos.Mach, views.Engine, ui.WindowHost, ui.MacUnsafeHost, std.os.KqueueSys
+} {
+    let s = rig_state()
+    let opened = open_rig(mut s, program)
+    let .Some(rig) = move opened else { return 2 }
+    let begin = std.sys.Clock.now()
+    let done = true
+    for round in 0..ROUNDS { done = done && speed_round(mut rig, mut s, round) }
+    std.sys.Stdio.eprintln("complete=$done seconds=${(std.sys.Clock.now()-begin)/1000000000}")
+    if !close_rig(move rig) || !done { return 1 }
+    0
+}
+
+/// The article and heavy tabs stay loaded for the switch. The others close after their case.
+priv fn speed_round(mut rig: Rig, mut s: State, round: u64) -> bool needs {
+    hub_macos.Mach, views.Engine, std.sys.Clock, std.sys.Fs, std.sys.Net, ui.WindowHost,
+    std.os.KqueueSys, ui.MacUnsafeHost, std.sys.Stdio, std.sys.Process
+} {
+    let pages: Vec<(session.ItemId, u8)> = []
+    let (x, y) = (800i64*16, 300i64*16)
+    for (name, load, count, pace) in [
+        ("article", Load.Article, 360u64, PERIOD_NS), ("heavy", Load.Heavy, 360, PERIOD_NS),
+        ("animation", Load.Animation, 0, PERIOD_NS), ("typing", Load.Typing, 100, 40000000)
+    ] {
+        if !load_page(mut rig, mut s, speed_page(load)) { return false }
+        // The first layout settles, then the pointer and focus go to the page.
+        let _ = drive_load(mut rig, mut s, load, 0, 1, 1000000000) ?? return false
+        if !post_input(mut rig, ui.engine.EV_MOVE, 0, x, y) { return false }
+        if load is .Typing {
+            if !post_input(mut rig, ui.engine.EV_DOWN, 0, x, y) { return false }
+            if !post_input(mut rig, ui.engine.EV_UP, 0, x, y) { return false }
+        }
+        let _ = drive_load(mut rig, mut s, load, 0, 1, 300000000) ?? return false
+        tell("$round $name", drive_load(mut rig, mut s, load, count, pace, 3000000000)
+            ?? return false)
+        if load is .Article {
+            tell("$round idle", drive_load(mut rig, mut s, load, 0, 1, 3000000000) ?? return false)
+        }
+        let item = s.snap.space.selected ?? return false
+        if load is .Animation | .Typing { act(mut s, .RowClose { item }) }
+        else { pages.push((item, tag_of(load))) }
+    }
+    speed_tabs(mut rig, mut s, round, pages)
+}
+
+/// Switch between two loaded tabs, then open new ones.
+priv fn speed_tabs(mut rig: Rig, mut s: State, round: u64, pages: Vec<(session.ItemId, u8)>)
     -> bool needs {
     hub_macos.Mach, views.Engine, std.sys.Clock, std.sys.Fs, std.sys.Net, ui.WindowHost,
-    std.sys.Stdio, ui.MacUnsafeHost
+    std.os.KqueueSys, ui.MacUnsafeHost, std.sys.Stdio
 } {
-    let began = std.sys.Clock.now()
-    let sample = Sample {}
-    let pending = false
-    let old = s.snap.space.selected ?? return false
-    s.speed = kind
-    open(mut s, .Today, WELCOME, "")
-    let current = s.snap.space.selected ?? return false
-    runner.invalidate(ui.app.MAIN)
-    runner.wake_now()
-    runner.set_idle_wait_ms(100)
-    for _ in 0..50000 {
-        if pending { runner.wake_now() }
-        if !turn(mut s, mut runner, mut ids) { return false }
-        let now = std.sys.Clock.now()
-        if expired(sample, now-began, tabs) { return false }
-        if pending {
-            pending = false
-            if sample.first == 0 { sample.first = (now-began)/1000 }
-            if sample.sent != 0 { record(mut sample, now) }
-            sample.sent = 0
-        }
-        if sample.sent > 0 && now-sample.sent > 3000000000 {
-            sample.lost += 1
-            sample.sent = 0
-        }
-        if sample.delay.len() == 6 {
-            report("case=$kind", mut sample)
-            return true
-        }
-        let warm = if kind == 3 || kind == 7 { 0u64 } else { 600000000u64 }
-        if sample.first > 0 && now-began > warm && sample.sent == 0 {
-            if sample.start == 0 {
-                sample.start = now
-                sample.cpu = hub_macos.usage().0
-            }
-            sample.sent = now
-            if kind == 9 {
-                let item = if sample.delay.len()%2 == 0 { old } else { current }
-                act(mut s, .Select { item })
-                runner.invalidate(ui.app.MAIN)
-                runner.wake_now()
-                continue
-            }
-            stimulus(mut s, kind)
-        }
-        if !web_pump(mut s, p, mut tabs, mut ready, wake) { return false }
-        if !s.cards.is_empty() && s.cards[0].dirty {
-            if kind > 4 && kind < 9 {
-                reference(mut sample, began)
-                s.cards[0].dirty = false
-                runner.wake_now()
-            } else {
-                bind_pending(mut s, mut runner)
-                if s.cards[0].image.is_none() { return false }
-                pending = true
-            }
-            runner.invalidate(ui.app.MAIN)
-        }
-        if s.web_changed { runner.invalidate(ui.app.MAIN) }
-        s.web_changed = false
+    let switches: Vec<u64> = []
+    for k in 0..42 {
+        let (item, tag) = pages[k%2]
+        act(mut s, .Select { item })
+        let us = first_frame(mut rig, mut s, tag) ?? return false
+        // Each tab's first return is a warmup.
+        if k >= 2 { switches.push(us) }
     }
-    false
-}
-
-/// Distinguish a stopped producer from a missing card at the watchdog deadline.
-priv fn expired(sample: Sample, age: u64, tabs: Vec<WebTab>) -> bool needs { std.sys.Stdio } {
-    if age <= 90000000000 && sample.lost < 8 { return false }
-    std.sys.Stdio.eprintln("timeout n=${sample.delay.len()} first=${sample.first}")
-    for i in 0..tabs.len() {
-        std.sys.Stdio.eprintln("${tabs[i].title} input=${tabs[i].input}")
-        std.sys.Stdio.eprintln("present=${tabs[i].presents} accept=${tabs[i].accepts}")
+    let fresh: Vec<u64> = []
+    for _ in 0..5 {
+        let start = std.sys.Clock.now()
+        if !load_page(mut rig, mut s, speed_page(.Typing)) { return false }
+        let load_us = (std.sys.Clock.now()-start)/1000
+        fresh.push(load_us+(first_frame(mut rig, mut s, 174) ?? return false))
+        let item = s.snap.space.selected ?? return false
+        act(mut s, .RowClose { item })
     }
+    std.sys.Stdio.eprintln("$round switch: n=40 to-frame=${ranks(mut switches)}")
+    std.sys.Stdio.eprintln("$round new-tab: n=5 to-first-pixels=${ranks(mut fresh)}")
+    for (item, _) in pages { act(mut s, .RowClose { item }) }
     true
-}
-
-/// Stop the receive-only timer before the next UI turn.
-priv fn reference(mut sample: Sample, began: u64) needs { std.sys.Clock } {
-    let accepted = std.sys.Clock.now()
-    if sample.first == 0 { sample.first = (accepted-began)/1000 }
-    if sample.sent != 0 { record(mut sample, accepted) }
-    sample.sent = 0
-}
-
-test "nearest ranks count one missed refresh for a 33ms gap" {
-    let sample = Sample { last: 1000000, sent: 32000000 }
-    record(mut sample, 34000000)
-    assert sample.misses == [1u64]
-    assert sample.delay == [2000u64]
-    let ranks = [i for i in 1..101]
-    assert distribution(mut ranks) == "50/95/99"
-}
-
-/// Animation is autonomous; other workloads enter through the normal validated queue.
-priv fn stimulus(mut s: State, kind: u64) {
-    match (kind-1)%4 {
-        3 => enqueue(mut s.cards[0], .Text {
-            text: "a", marked: false, start_utf16: 0, length_utf16: 0
-        })
-        2 => {}
-        _ => web_input(mut s, 0, .Wheel(views.Wheel {
-            x: 551, y: 440, dy: 60.0, precise: true
-        }))
-    }
-}
-
-/// Interleave each card run and its receive-only control in the same private Hub.
-priv fn measure(mut s: State, p: hub_macos.Ports, mut runner: ui.app.Runner<ui.app.Main, Msg>,
-    mut ids: navigation.Routes, wake: ui.FdWake) -> u8 needs {
-    hub_macos.Mach, views.Engine, std.sys.Clock, std.sys.Fs, std.sys.Net, ui.WindowHost,
-    std.sys.Stdio, ui.MacUnsafeHost
-} {
-    let tabs = Vec.new_linear<WebTab>()
-    defer { Vec.drain_with<WebTab>(move tabs) { move tab => close_tab(p, move tab) } }
-    if !hub_macos.send(p, hub_macos.encode_initialize()) { return 1 }
-    let ready = false
-    for kind in [1u64, 5, 6, 2, 3, 7, 8, 4, 9] {
-        std.sys.Stdio.eprintln("begin $kind")
-        if !series(mut s, p, mut tabs, mut ready, mut runner, mut ids, kind, wake) { return 1 }
-        if kind == 1 {
-            let size = tabs[0].size
-            std.sys.Stdio.eprintln("${size.width}x${size.height} scale=${size.scale_milli}")
-            let idle = Sample { start: std.sys.Clock.now(), cpu: hub_macos.usage().0 }
-            runner.set_idle_wait_ms(2000)
-            for _ in 0..50000 {
-                if !turn(mut s, mut runner, mut ids) { return 1 }
-                if !web_pump(mut s, p, mut tabs, mut ready, wake) { return 1 }
-                bind_pending(mut s, mut runner)
-                if std.sys.Clock.now()-idle.start >= 2000000000 { break }
-            }
-            report("idle", mut idle)
-        }
-    }
-    0
 }

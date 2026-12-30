@@ -51,7 +51,8 @@ priv fn mouse(mut data: Vec<u8>, event: Pointer, id: u64) {
     data.push(if event.kind <= 1 { event.button } else { 0u8 })
     data.push(if event.kind == 0 { event.held | event.button } else { event.held })
     data.push_u32_le(event.modifiers)
-    let factor = if event.precise { 3.0 } else { 1.0 }
+    // A 40 pixel line is one tick of 120 (WheelInput.cpp:20). Precise deltas use the same ratio.
+    let factor = 3.0
     data.push_u64_le(std.f64.to_bits(event.dx))
     data.push_u64_le(std.f64.to_bits(event.dy))
     data.push_u64_le(std.f64.to_bits(event.dx*factor))
@@ -76,6 +77,21 @@ priv fn keyboard(mut data: Vec<u8>, event: Key, id: u64) {
     data.push_u64_le(id)
     data.push_u32_le(0)
     data.push_bytes([0u8, event.code, event.code])
+}
+
+priv const NOTHING_TO_SCROLL: u32 = 4
+
+/// The horizontal distance of a gesture's first step, if no scroller on the page can use it.
+/// Ladybird's own window starts a swipe then (WebContentView.cpp:434, EventResult.h:30).
+pub fn unused_swipe(data: [u8]) -> Option<f32> {
+    if route_view_finish_handling_mouse_event(data).is_none() || data.len < 67 { return .None }
+    if data[24] != 5 || std.bytes.load_u32_le(data, data.len-4) != NOTHING_TO_SCROLL {
+        return .None
+    }
+    let dx = std.f64.from_bits(std.bytes.load_u64_le(data, 47))
+    let dy = std.f64.from_bits(std.bytes.load_u64_le(data, 55))
+    if !dx.is_finite() || !dy.is_finite() || dx.abs() <= dy.abs() { return .None }
+    .Some(dx.to_f32())
 }
 
 /// Titles carry Latin-1 or UTF-16 code units. Reject malformed surrogate pairs.

@@ -8,18 +8,16 @@ priv fn hub_members() -> Vec<Member> {
         Member {
             path: "platform/hub_macos", name: "hub_macos",
             symbols: .Some([
-                "sb_profiles", "sb_lease", "sb_unlease",
-                "sb_watch", "sb_rearm", "sb_display",
-                "sb_snapshot", "sb_texture", "sb_usage", "getpid", "mach_task_self",
-                "task_get_special_port",
-                "bootstrap_register",
+                "mach_task_self", "task_get_special_port", "bootstrap_register",
                 "mach_port_allocate", "mach_port_insert_right", "mach_port_deallocate",
                 "mach_port_mod_refs", "mach_msg", "mach_msg_destroy", "memcpy",
+                "CGGetDisplaysWithPoint", "CGMainDisplayID", "CGDisplayPixelsHigh",
+                "CGDisplayCopyDisplayMode", "CGDisplayModeGetRefreshRate",
                 "IOSurfaceLookupFromMachPort", "IOSurfaceGetWidth", "IOSurfaceGetHeight",
                 "IOSurfaceGetBytesPerRow", "IOSurfaceGetAllocSize", "IOSurfaceGetPixelFormat",
                 "IOSurfaceGetBaseAddress", "IOSurfaceLock", "IOSurfaceUnlock", "CFRelease"
             ]),
-            frameworks: ["IOSurface", "CoreFoundation", "Metal", "AppKit", "QuartzCore"]
+            frameworks: ["CoreGraphics", "IOSurface", "CoreFoundation"]
         },
         Member {
             path: "tools/hub", name: "hub", deps: ["hub_macos"],

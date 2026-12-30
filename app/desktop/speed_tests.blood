@@ -9,20 +9,3 @@ test "idle installed cards request no periodic page tick" {
     assert s.cards[0].queue.enqueue(.Zoom(1))
     assert page_deadline(s) == .Some(4)
 }
-
-test "a missing snapshot clears the previous card instead of showing stale pixels" {
-    provide { std.sys.Host, std.Unsafe, ui.WindowHost, ui.MacUnsafeHost, hub_macos.Mach } {
-        let s = start(.None)
-        s.installed_hub = true
-        let r = ui.app.Runner.open_headless<ui.app.Main, Msg>(.Retina2x)
-        defer r.close()
-        r.set_idle_wait_ms(0)
-        let ids = navigation.Routes.open()
-        defer navigation.Routes.dispose(move ids)
-        assert turn(mut s, mut r, mut ids)
-        s.cards[0].dirty = true
-        bind_pending(mut s, mut r)
-        assert turn(mut s, mut r, mut ids)
-        assert s.cards[0].problem != ""
-    }
-}

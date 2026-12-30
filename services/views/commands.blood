@@ -1,7 +1,8 @@
 /// Input staged by pure UI callbacks until the next host turn.
 namespace views
 
-pub const COMMANDS_MAX: u64 = 32
+/// A second of 120 Hz pointer motion between scroll steps, which cannot merge across it.
+pub const COMMANDS_MAX: u64 = 256
 pub struct Commands { priv items: Vec<Command> = [] }
 
 /// Each mounted card receives independent input credit.

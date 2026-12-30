@@ -170,7 +170,7 @@ priv fn ready(mut writer: browser_navigation.State, mut ids: navigation.Routes,
 @derive(cli.Command)
 @cli.Command(name: "desktop")
 priv struct Options {
-    @cli.Command(help: "Run the local 1440x900 Retina Hub benchmark")
+    @cli.Command(help: "Benchmark local pages in a hidden 1440x900 Retina window")
     speed: bool = false,
     @cli.Command(help: "Vertical web scroll distance in percent (50 to 300)")
     scroll_percent: u64 = 100,
@@ -194,7 +194,6 @@ priv fn window(s: State, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
     let width = if side.visible { shell.sidebar_edge(side.width, side.swiping) } else { 0.0 }
     let theme: ui.tokens.Theme = if s.snap.space.theme.dark { .Dark } else { .Light }
     let size = ui.app.Size.new(INITIAL.width.to_f32(), INITIAL.height.to_f32())
-    if s.speed > 0 { size = ui.app.Size.new(1440.0, 900.0) }
     let origin: Option<ui.app.Point> = .None
     if s.frame is .Some(f) {
         size = ui.app.Size.new(f.width, f.height)
@@ -375,7 +374,9 @@ pub fn main() -> u8 {
                 options.screenshot.is_some() || options.session_file.is_some())) {
                 return run(options)
             }
-            provide { hub_macos.Mach, views.Installed, Bitmap, ui.MacUnsafeHost } {
+            provide {
+                hub_macos.Mach, views.Installed, Bitmap, ui.MacUnsafeHost, std.os.KqueueSys
+            } {
                 web_window(options)
             }
         } catch { usage => cli.report(usage) }
