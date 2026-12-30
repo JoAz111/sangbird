@@ -1,18 +1,6 @@
 /// Isolated installed-engine smoke test. Never use the user's default browser profile.
 namespace hub
 
-/// Compare the app's short version with the reviewed release before starting any helper.
-priv fn application() -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
-    let app = std.os.env("SANGBIRD_LADYBIRD") ?? "/Applications/Ladybird.app"
-    if !app.starts_with("/") { return .None }
-    let pin = std.sys.Fs.read_text("bridge/ladybird.pin") ?? return .None
-    let cmd = std.sys.command("/usr/bin/plutil")
-    cmd.args = ["-extract", "CFBundleShortVersionString", "raw", "$app/Contents/Info.plist"]
-    let result = std.sys.Process.run(cmd) ?? return .None
-    if result.stdout.trim() != pin.split(" ")[0] { return .None }
-    .Some("$app/Contents/MacOS/ladybird-hub")
-}
-
 /// The generated response ID follows the request. Asynchronous packets can precede it.
 priv fn wait_reply(p: hub_macos.Ports, id: u32) -> Option<u64> needs {
     hub_macos.Mach, std.sys.Stdio, std.sys.Clock
@@ -35,12 +23,9 @@ priv fn wait_reply(p: hub_macos.Ports, id: u32) -> Option<u64> needs {
 }
 
 /// Wait for a real paint notification after loading the local test document.
-priv fn exchange(mut p: hub_macos.Ports, child: u32) -> bool needs {
+priv fn exchange(p: hub_macos.Ports) -> bool needs {
     hub_macos.Mach, std.sys.Stdio, std.sys.Clock, std.sys.Fs
 } {
-    let status = hub_macos.connect(mut p, child)
-    std.sys.Stdio.eprintln("bootstrap child=$child status=$status")
-    if status != 0 { return false }
     if !hub_macos.send(p, hub_macos.encode_initialize()) { return false }
     let _ = wait_reply(p, hub_macos.HubServer_initialize_reply) ?? return false
     if !hub_macos.send(p, hub_macos.encode_create_view()) { return false }
@@ -101,7 +86,7 @@ priv fn capture(p: hub_macos.Ports, mut stores: hub_macos.Stores, id: u64, name:
         }
         if hub_macos.route_view_web_content_crashed(msg.data) == .Some(id) { return false }
         if hub_macos.route_view_present_backing_store(msg.data) == .Some(id) {
-            if !hub_macos.present(p, mut stores, msg.data, 960, 640) { return false }
+            if !hub_macos.present(p, mut stores, msg.data, 960, 640, 1.0) { return false }
         }
         if hub_macos.route_view_accept_presented_backing_store(msg.data) == .Some(id) {
             let t = std.sys.Clock.now()
@@ -112,42 +97,10 @@ priv fn capture(p: hub_macos.Ports, mut stores: hub_macos.Stores, id: u64, name:
     false
 }
 
-/// Match Q/Application.cpp's startup fields; explicitly request a new temporary profile.
-priv fn launch(program: str, root: str) -> bool needs {
-    std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Fs, hub_macos.Mach
-} {
-    let pid = hub_macos.pid()
-    let name = "org.sangbird.probe.$pid.${std.sys.Clock.now()}"
-    let .Ok(p) = try hub_macos.listen(name) else { return false }
-    let cmd = std.sys.command(program)
-    let info = std.enc.hex_str(Vec.filled<u8>(40, 0))
-    cmd.args = [
-        "--profile-path=$root", "--ui-info=$info", "--ui-pid=$pid", "--ui-mach-server=$name"
-    ]
-    cmd.timeout_ns = 0
-    let options = std.sys.SpawnOptions.piped()
-    options.stderr = .Inherit
-    options.stdout = .Inherit
-    let .Ok(child) = try std.sys.spawn_io(cmd, options) else {
-        hub_macos.close(move p)
-        return false
-    }
-    let ok = exchange(mut p, child.pid())
-    hub_macos.disconnect(mut p)
-    defer hub_macos.close(move p)
-    if (try child.wait_within(2000000000)) is .Ok(.Some(_)) {
-        let result = child.wait() ?? return false
-        std.sys.Stdio.eprintln("Hub exit=$result")
-        return ok && result == (.Code { code: 0 })
-    }
-    child.abort()
-    false
-}
-
 /// No fallback to an arbitrary build or the user's session.
 pub fn main() -> u8 {
     provide { std.sys.Host, std.Unsafe, hub_macos.Mach } {
-        let .Some(program) = application() else {
+        let .Some(program) = hub_macos.application() else {
             std.sys.Stdio.eprintln("Missing pinned Ladybird.app; set SANGBIRD_LADYBIRD.")
             return 2
         }
@@ -155,7 +108,9 @@ pub fn main() -> u8 {
         defer dir.close_quiet()
         let root = std.sys.Fs.resolve(dir.path()) ?? return 4
         if !root.starts_with("/") { return 5 }
-        if launch(program, root) { return 0 }
+        let session = hub_macos.launch(program, root) ?? return 6
+        let ok = exchange(session.ports)
+        if hub_macos.stop(move session) && ok { return 0 }
         1
     }
 }

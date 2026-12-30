@@ -100,7 +100,11 @@ priv fn toolbar(mut v: ui.View<Msg>, s: State, i: u64, width: f32, active: bool)
             tool(mut v, i, .Back, "arrow.left", "Back", ink, back)
             tool(mut v, i, .Forward, "arrow.right", "Forward", ink, forward)
             if wide && (active || hovered) {
-                tool(mut v, i, .Reload, "arrow.clockwise", "Reload", ink, p.selected.is_some())
+                if s.installed_hub && i < s.cards.len() && s.cards[i].loading {
+                    tool(mut v, i, .Reload, "xmark", "Stop", ink, true)
+                } else {
+                    tool(mut v, i, .Reload, "arrow.clockwise", "Reload", ink, p.selected.is_some())
+                }
             }
         }
         let url = address(p)

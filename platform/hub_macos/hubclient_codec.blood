@@ -1,0 +1,51 @@
+/// Selected codecs from HubClient.ipc.
+namespace hub_macos
+
+/// Read the common view routing prefix before decoding the event body.
+pub fn route_view_install_backing_stores(data: [u8]) -> Option<u64> {
+    client_view(data, HubClient_view_install_backing_stores)
+}
+/// Read the common view routing prefix before decoding the event body.
+pub fn route_view_add_backing_stores(data: [u8]) -> Option<u64> {
+    client_view(data, HubClient_view_add_backing_stores)
+}
+/// Read the common view routing prefix before decoding the event body.
+pub fn route_view_retire_backing_stores(data: [u8]) -> Option<u64> {
+    client_view(data, HubClient_view_retire_backing_stores)
+}
+/// Read the common view routing prefix before decoding the event body.
+pub fn route_view_present_backing_store(data: [u8]) -> Option<u64> {
+    client_view(data, HubClient_view_present_backing_store)
+}
+/// Read the common view routing prefix before decoding the event body.
+pub fn route_view_accept_presented_backing_store(data: [u8]) -> Option<u64> {
+    client_view(data, HubClient_view_accept_presented_backing_store)
+}
+/// Read the common view routing prefix before decoding the event body.
+pub fn route_view_clear_backing_stores(data: [u8]) -> Option<u64> {
+    client_view(data, HubClient_view_clear_backing_stores)
+}
+/// Read the common view routing prefix before decoding the event body.
+pub fn route_view_load_finish(data: [u8]) -> Option<u64> {
+    client_view(data, HubClient_view_load_finish)
+}
+/// Read the common view routing prefix before decoding the event body.
+pub fn route_view_title_change(data: [u8]) -> Option<u64> {
+    client_view(data, HubClient_view_title_change)
+}
+/// Read the common view routing prefix before decoding the event body.
+pub fn route_view_url_change(data: [u8]) -> Option<u64> {
+    client_view(data, HubClient_view_url_change)
+}
+/// Read the common view routing prefix before decoding the event body.
+pub fn route_view_loading_state_change(data: [u8]) -> Option<u64> {
+    client_view(data, HubClient_view_loading_state_change)
+}
+/// Read the common view routing prefix before decoding the event body.
+pub fn route_view_cursor_change(data: [u8]) -> Option<u64> {
+    client_view(data, HubClient_view_cursor_change)
+}
+/// Read the common view routing prefix before decoding the event body.
+pub fn route_view_web_content_crashed(data: [u8]) -> Option<u64> {
+    client_view(data, HubClient_view_web_content_crashed)
+}

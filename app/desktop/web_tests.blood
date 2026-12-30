@@ -1,0 +1,24 @@
+/// Native service boundary tests use no installed browser or Mach connection.
+namespace desktop
+
+test "scripted Hub actions are queued only on the current card" {
+    let s = start(.None)
+    assert window_url(s, "https://example.com/").is_none()
+    s.installed_hub = true
+    assert window_url(s, "file:///etc/passwd").is_none()
+    assert window_url(s, "https://user@example.com/").is_none()
+    open(mut s, .Today, "https://example.com/", "")
+    let key = source(s.snap.space, INITIAL, 0) ?? fail views.Failure.Invalid
+    let route = channel.Route { renderer: key.tab.value, document: key.tab.value }
+    s.cards.push(Card { source: .Some(key.clone()), endpoint: .Some(route) })
+    act(mut s, .Navigate { url: "https://example.org/" })
+    assert address(s.snap.space) == "https://example.com/"
+    assert s.cards[0].queue.take_first() is .Some(.Navigate("https://example.org/"))
+    s.cards[0].loading = true
+    act(mut s, .Reload)
+    assert s.cards[0].queue.take_first() is .Some(.Stop)
+    act(mut s, .Back)
+    act(mut s, .Forward)
+    assert s.cards[0].queue.take_first() is .Some(.Back)
+    assert s.cards[0].queue.take_first() is .Some(.Forward)
+}

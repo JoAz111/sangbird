@@ -77,6 +77,9 @@ priv const WINDOW: session.WindowId = session.WindowId { value: 1 }
 priv const INITIAL: shell.Rect = shell.Rect { width: 1280.0, height: 800.0 }
 
 priv struct State {
+    installed_hub: bool = false
+    web_changed: bool = false
+    pointer_pane: Option<u64> = .None
     inbox: views.Inbox = views.inbox()
     mounted: Vec<channel.Route> = []
     installed: Option<font_store.Catalog> = .None
@@ -166,6 +169,8 @@ priv enum Msg {
     Motion { x: f64, y: f64 }
     PageClick { pane: u64, x: f64, y: f64 }
     PageWheel { pane: u64, dy: f64 }
+    WebInput { pane: u64, command: views.Command }
+    WebLeave
     Dwell
     Split
     Wake
@@ -186,7 +191,7 @@ priv fn apply(mut s: State, intent: session.Intent) {
     match intent.action {
         .Open { kind, url, title, source, little } => {
             if kind != .Folder {
-                let target = destination(url, s.cwd) ?? return
+                let target = window_url(s, url) ?? return
                 request.action = .Open { kind, url: target.href(), title: title.clone(),
                     source, little }
             }
@@ -195,6 +200,10 @@ priv fn apply(mut s: State, intent: session.Intent) {
             let id = s.snap.space.selected ?? return
             let i = session.find(s.snap.space, id) ?? return
             let tab = s.snap.space.items[i].tab
+            if s.installed_hub {
+                web_action(mut s, tab, intent.action)
+                return
+            }
             s.request = .Some(Visit { tab, action: intent.action.clone() })
             return
         }
@@ -341,14 +350,7 @@ priv fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         }
         .Pane { pane, key } => pane_command(mut s, pane, key, mut cmds)
         .Swipe(dx) => swipe(mut s, dx)
-        .Choose(i) => {
-            if s.view.bar is .Some(bar) {
-                let next = bar.clone()
-                next.selected = i
-                s.view.bar = .Some(next)
-                route(mut s, .KeyPress { key: .Return })
-            }
-        }
+        .Choose(i) => choose_result(mut s, i)
         .Edit(change) => edit(mut s, change)
         .Preedit { text, caret } => {
             if text.len() > 4096 { return }
@@ -368,6 +370,8 @@ priv fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .Motion { x, y } => dwell(mut s, x, y, mut cmds)
         .PageWheel { pane, dy } => wheel(mut s, pane, dy)
         .PageClick { pane, x, y } => page_press(mut s, pane, x, y)
+        .WebInput { pane, command } => web_input(mut s, pane, move command)
+        .WebLeave => s.pointer_pane = .None
         .Dwell => {
             if s.view.side.since_ms != .None {
                 route(mut s, .Pointer { phase: .Move, x: 0.0, y: 0.0 })

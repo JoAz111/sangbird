@@ -1,0 +1,67 @@
+/// A single privately launched Hub. The caller owns the temporary directory until stop.
+namespace hub_macos
+
+/// Reject mismatched releases before any Ladybird executable runs.
+pub fn application() -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let app = std.os.env("SANGBIRD_LADYBIRD") ?? "/Applications/Ladybird.app"
+    if !app.starts_with("/") { return .None }
+    let pin = std.sys.Fs.read_text("bridge/ladybird.pin") ?? return .None
+    let cmd = std.sys.command("/usr/bin/plutil")
+    cmd.args = ["-extract", "CFBundleShortVersionString", "raw", "$app/Contents/Info.plist"]
+    let result = std.sys.Process.run(cmd) ?? return .None
+    if result.stdout.trim() != pin.split(" ")[0] { return .None }
+    .Some("$app/Contents/MacOS/ladybird-hub")
+}
+
+/// Child identity and rights cannot be separated across shutdown paths.
+pub linear struct Session {
+    pub ports: Ports
+    priv child: std.sys.IoChild
+}
+
+/// Bind a fresh listener and authenticate the child before sending any IPC.
+pub fn launch(program: str, root: str) -> Option<Session> needs {
+    std.sys.Process, std.sys.Clock, Mach
+} {
+    if !root.starts_with("/") || root == "/" { return .None }
+    let owner = pid()
+    let name = "org.sangbird.probe.$owner.${std.sys.Clock.now()}"
+    let .Ok(p) = try listen(name) else { return .None }
+    let cmd = std.sys.command(program)
+    let info = std.enc.hex_str(Vec.filled<u8>(40, 0))
+    cmd.args = [
+        "--profile-path=$root", "--ui-info=$info", "--ui-pid=$owner", "--ui-mach-server=$name"
+    ]
+    cmd.timeout_ns = 0
+    let options = std.sys.SpawnOptions.piped()
+    options.stderr = .Inherit
+    options.stdout = .Inherit
+    let .Ok(child) = try std.sys.spawn_io(cmd, options) else {
+        close(move p)
+        return .None
+    }
+    if connect(mut p, child.pid()) != 0 {
+        close(move p)
+        child.abort()
+        return .None
+    }
+    .Some(Session { ports: move p, child: move child })
+}
+
+/// Keep incoming rights alive during the two second grace period.
+pub fn stop(move session: Session) -> bool needs { std.sys.Process, Mach } {
+    let Session { ports, child } = move session
+    disconnect(mut ports)
+    defer close(move ports)
+    if (try child.wait_within(2000000000)) is .Ok(.Some(_)) {
+        let result = child.wait() ?? return false
+        return result == (.Code { code: 0 })
+    }
+    child.abort()
+    false
+}
+
+/// Check for early exit without ever looking up another process.
+pub fn running(mut session: Session) -> bool {
+    (try session.child.try_wait()) is .Ok(.None)
+}

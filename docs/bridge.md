@@ -29,6 +29,24 @@ finished. Hub exited 0; an invalid destination warning during teardown remains.
 The article capture showed a blank thumbnail. A process-table check found only
 the pre-existing Ladybird tree. No Qt UI, C++ wrapper or local engine build.
 
+## Step 2: installed desktop
+
+`blood --frozen run desktop.main -- --private-window --input https://example.com/`
+uses one Hub per window. Bare interactive launches also select it. `--offline`,
+local files, loopback fixtures, and screenshots without a web input keep the
+experimental renderer. No Ladybird state is restored. The native runner and
+headless screenshots use the same card reconciliation and image upload.
+Verified example.com at 1× and Wikipedia at 2× (`out/web-card.png` and
+`out/web-retina.png`), with title and address in the existing sidebar.
+
+One outstanding create, eight resident views, four displayed panes. A ninth
+evicts a hidden view and loses its in-memory page state. The UI polls at 16 ms,
+handles at most 32 packets per turn and returns stale-sized fronts without
+displaying them. Keyboard and wheel records follow LibWebCommon/Page/InputEvent.ipc.
+Wheel targeting currently uses the center of the page. The navigation arrows
+send history deltas; their enabled state still needs the complete ViewState decoder.
+Real multi-tab gestures and crash recovery need interactive verification.
+
 ## Earlier 4C proposal (superseded for the installed-app path)
 
 Evidence below uses [the pin](../bridge/ladybird.pin),

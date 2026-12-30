@@ -98,19 +98,21 @@ priv fn port(s: Stores, id: u32) -> Option<u32> {
 }
 
 /// Return the previous front after the last read, as in RemoteView.cpp:284–290.
-pub fn present(p: Ports, mut s: Stores, data: [u8], w: u32, h: u32) -> bool needs { Mach } {
+pub fn present(p: Ports, mut s: Stores, data: [u8], w: u32, h: u32, ratio: f64)
+    -> bool needs { Mach } {
     if data.len != 44 || std.bytes.load_u64_le(data, 16) != s.page { return false }
-    if std.bytes.load_u32_le(data, 28) != w || std.bytes.load_u32_le(data, 32) != h {
-        return false
-    }
-    if std.bytes.load_u64_le(data, 36) != std.f64.to_bits(1.0) { return false }
+    let fits = std.bytes.load_u32_le(data, 28) == w && std.bytes.load_u32_le(data, 32) == h &&
+        std.bytes.load_u64_le(data, 36) == std.f64.to_bits(ratio)
     let id = std.bytes.load_u32_le(data, 24)
     if port(s, id).is_none() || id == s.front { return false }
     let reply = encode_release_backing_store(s.page, s.front)
     s.front = id
-    s.presented = true
+    s.presented = fits
     send(p, reply)
 }
+
+/// A stale size must still return credit, but can never become a texture.
+pub fn current(s: Stores) -> bool { s.presented }
 
 /// Copy only the visible BGRA rows of an accepted front under a read lock.
 pub fn pixels(s: Stores, data: [u8], w: u64, h: u64) -> Option<Vec<u8>> needs { Mach } {

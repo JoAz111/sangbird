@@ -1,0 +1,262 @@
+/// Translate service commands and asynchronous Hub events on the window thread.
+namespace desktop
+
+/// Keep the offline destination policy unchanged even when the app is installed.
+priv fn window_url(s: State, text: str) -> Option<address.Address> {
+    if !s.installed_hub { return destination(text, s.cwd) }
+    if text.is_empty() || text.len() > 4000 { return .None }
+    let url = address.parse(text) ?? return .None
+    if !url.username().is_empty() || !url.password().is_empty() { return .None }
+    if url.href().len() > 4000 { return .None }
+    if policy.network(url) || (url.scheme() == "blood" && policy.offline(url)) {
+        return .Some(move url)
+    }
+    .None
+}
+
+/// Route toolbar actions to the active view, leaving the address unchanged until commit.
+priv fn web_action(mut s: State, tab: session.TabId, action: session.Action) {
+    for j in 0..s.cards.len() {
+        let key = s.cards[j].source ?? continue
+        if key.tab != tab { continue }
+        let cmd: views.Command = match action {
+            .Navigate { url } => .Navigate((window_url(s, url) ?? return).href())
+            .Reload => if s.cards[j].loading { .Stop } else { .Reload }
+            .Back => .Back
+            .Forward => .Forward
+            _ => return
+        }
+        enqueue(mut s.cards[j], move cmd)
+        return
+    }
+}
+
+/// Restrict the in-memory HTML path to packaged pages. The Hub owns all HTTP loads.
+priv fn web_load(p: hub_macos.Ports, id: u64, text: str) -> bool
+    needs { hub_macos.Mach, std.sys.Fs } {
+    let url = address.parse(text) ?? return false
+    if policy.network(url) {
+        if !url.password().is_empty() || !url.username().is_empty() { return false }
+        return hub_macos.send(p, hub_macos.encode_view_load(id, text))
+    }
+    if url.scheme() != "blood" { return false }
+    let bytes = local_bytes(url) ?? return false
+    return hub_macos.send(p, hub_macos.encode_view_load_html(id, bytes))
+}
+
+/// Never wrap input identities. A click has two independently acknowledged events.
+priv fn pointer(p: hub_macos.Ports, mut tab: WebTab, e: hub_macos.Pointer)
+    -> bool needs { hub_macos.Mach } {
+    if tab.input == std.u64.MAX { return false }
+    tab.input += 1
+    hub_macos.send(p, hub_macos.encode_view_enqueue_mouse_event(tab.id, tab.input, e))
+}
+
+/// Validate at the shared boundary before encoding the provider-specific payload.
+priv fn web_command(p: hub_macos.Ports, mut tab: WebTab, move cmd: views.Command) -> bool
+    needs { hub_macos.Mach, views.Engine, std.sys.Fs } {
+    let .Ok(.Native(command)) = try views.send(tab.route, move cmd) else { return false }
+    let id = tab.id
+    let ratio = tab.size.scale_milli.to_f64()/1000.0
+    let bytes = match command {
+        .Navigate(url) => return web_load(p, id, url)
+        .Back => hub_macos.encode_view_traverse_the_history_by_delta(id, 0xffffffff)
+        .Forward => hub_macos.encode_view_traverse_the_history_by_delta(id, 1)
+        .Reload => hub_macos.encode_view_reload(id)
+        .Stop => hub_macos.encode_view_stop_loading(id)
+        .Visible(show) => hub_macos.encode_view_set_system_visibility_state(id, !show)
+        .Focus(focus) => hub_macos.encode_view_set_has_system_focus(id, focus)
+        .Resize { size, .. } => {
+            tab.size = size
+            hub_macos.encode_view_set_viewport(id, size.width.to_u32(), size.height.to_u32(),
+                size.scale_milli.to_f64()/1000.0)
+        }
+        .Scroll { dy, .. } => {
+            let x = (tab.size.width/2).to_u32()
+            let y = (tab.size.height/2).to_u32()
+            let event = hub_macos.Pointer { kind: 5, x, y, dy: dy.to_f64() }
+            return pointer(p, mut tab, event)
+        }
+        .Mouse { kind, x, y, .. } => {
+            let event = hub_macos.Pointer {
+                kind: 0, x: (x.to_f64()*ratio).to_u32(), y: (y.to_f64()*ratio).to_u32()
+            }
+            if kind == .Click {
+                if !pointer(p, mut tab, event) { return false }
+                event.kind = 1
+            } else { event.kind = 2 }
+            return pointer(p, mut tab, event)
+        }
+        .Key { code, down, modifiers, repeat } => {
+            if code > 255 || tab.input == std.u64.MAX { return false }
+            tab.input += 1
+            let key = hub_macos.Key {
+                code: code.to_u8(), down, modifiers: modifiers.to_u32(), repeat,
+                scalar: if code == 32 { 32u32 } else { 0u32 }
+            }
+            hub_macos.encode_view_enqueue_key_event(id, tab.input, key)
+        }
+        _ => return false
+    }
+    hub_macos.send(p, bytes)
+}
+
+/// Reconcile visibility, focus and device scale even when the CSS bounds are unchanged.
+priv fn update_web(mut s: State, p: hub_macos.Ports, mut tab: WebTab)
+    -> bool needs { hub_macos.Mach, views.Engine, std.sys.Fs } {
+    let .Some(i) = mounted_pane(s, tab.route) else {
+        if tab.visible && !web_command(p, mut tab, .Visible(false)) { return false }
+        tab.visible = false
+        tab.focused = false
+        return true
+    }
+    let key = s.cards[i].source.clone() ?? return false
+    let scale = (s.view.scale*1000.0).round().to_u64()
+    let size = views.Size {
+        width: (key.width*scale+500)/1000, height: (key.height*scale+500)/1000, scale_milli: scale
+    }
+    if tab.size != size || !tab.visible {
+        let resize = views.Command.Resize { size, viewport: s.cards[i].viewport }
+        if !web_command(p, mut tab, move resize) { return false }
+    }
+    if !tab.visible {
+        if !web_command(p, mut tab, .Visible(true)) { return false }
+        tab.visible = true
+        if tab.started {
+            let loading = tab.loading
+            publish_web(mut s, mut tab, .Loading(loading))
+            if !tab.accepted.is_empty() { accept_web(mut s, tab, tab.accepted) }
+        }
+        if !tab.started {
+            let url = tab.url.clone()
+            if !web_command(p, mut tab, .Navigate(move url)) { return false }
+            tab.started = true
+        }
+    }
+    let selected = s.snap.space.selected ?? return false
+    let index = session.find(s.snap.space, selected) ?? return false
+    let focus = s.view.bar.is_none() && s.renaming.is_none() &&
+        s.snap.space.items[index].tab == key.tab
+    if focus != tab.focused {
+        if !web_command(p, mut tab, .Focus(focus)) { return false }
+        tab.focused = focus
+    }
+    for _ in 0..views.COMMANDS_MAX {
+        let command = s.cards[i].queue.take_first() ?? break
+        if command is .Resize { .. } { continue }
+        if !web_command(p, mut tab, move command) { return false }
+    }
+    true
+}
+
+/// Route a checked event by tab identity. A hidden view has no active upload destination.
+priv fn publish_web(mut s: State, mut tab: WebTab, move update: views.Update)
+    needs { views.Engine } {
+    let event = views.Event { route: tab.route, update: move update }
+    if (try views.offer(mut s.inbox, move event)) is .Err(_) { return }
+    let checked = views.next(mut s.inbox) ?? return
+    if checked.route != tab.route { return }
+    match checked.update {
+        .Address(url) => {
+            let target = window_url(s, url) ?? return
+            if !policy.network(target) { return }
+            tab.url = target.href()
+        }
+        .Title(title) => tab.title = title.clone()
+        .Loading(active) => tab.loading = active
+        .Crash => tab.crashed = true
+        _ => return
+    }
+    let pane = mounted_pane(s, tab.route) ?? return
+    let key = s.cards[pane].source ?? return
+    if tab.crashed {
+        failed(mut s.cards[pane])
+        s.cards[pane].problem = "Ladybird tab crashed"
+    } else {
+        s.cards[pane].loading = tab.loading
+        if session.publish(mut s.model, key.tab, tab.url, tab.title) {
+            let next = key.clone()
+            next.url = tab.url.clone()
+            s.cards[pane].source = .Some(move next)
+            project(mut s)
+        }
+    }
+    s.web_changed = true
+}
+
+/// A single pending surface per visible pane. The next window turn uploads it.
+priv fn accept_web(mut s: State, tab: WebTab, data: [u8]) needs { hub_macos.Mach } {
+    let pane = mounted_pane(s, tab.route) ?? return
+    let width = tab.size.width
+    let height = tab.size.height
+    let bgra = hub_macos.pixels(tab.stores, data, width, height) ?? return
+    let pixels = Vec.filled<u32>(width*height, 0)
+    for i in 0..pixels.len() {
+        pixels[i] = (std.bytes.load_u32_le(bgra, i*4) << 8) | 255
+    }
+    s.cards[pane].surface = .Some(compositor.Surface { width, height, pixels: move pixels })
+    s.cards[pane].dirty = true
+    s.web_changed = true
+}
+
+/// Descriptors move only on install/add. Destroy every other message including unknown IDs.
+priv fn deliver_web(mut s: State, p: hub_macos.Ports, mut tabs: Vec<WebTab>,
+    move msg: hub_macos.Packet) -> bool needs { hub_macos.Mach, views.Engine } {
+    let found: Option<u64> = .None
+    if msg.data.len() >= 16 {
+        let id = std.bytes.load_u64_le(msg.data, 8)
+        for i in 0..tabs.len() {
+            if id != 0 && tabs[i].id == id { found = .Some(i) }
+        }
+    }
+    let .Some(i) = found else {
+        hub_macos.release(move msg)
+        return true
+    }
+    let id = tabs[i].id
+    if hub_macos.route_view_install_backing_stores(msg.data) == .Some(id) {
+        tabs[i].accepted = []
+        return hub_macos.install(mut tabs[i].stores, move msg)
+    }
+    if hub_macos.route_view_add_backing_stores(msg.data) == .Some(id) {
+        return hub_macos.extend_stores(mut tabs[i].stores, move msg)
+    }
+    defer hub_macos.release(move msg)
+    let data = msg.data.view_of()
+    if hub_macos.route_view_present_backing_store(data) == .Some(id) {
+        let size = tabs[i].size
+        return hub_macos.present(p, mut tabs[i].stores, data, size.width.to_u32(),
+            size.height.to_u32(), size.scale_milli.to_f64()/1000.0)
+    }
+    if hub_macos.route_view_accept_presented_backing_store(data) == .Some(id) {
+        if data.len == 36 { tabs[i].accepted = std.slice.to_vec(data) }
+        accept_web(mut s, tabs[i], data)
+    }
+    if hub_macos.route_view_clear_backing_stores(data) == .Some(id) {
+        tabs[i].accepted = []
+        hub_macos.clear(mut tabs[i].stores)
+    }
+    if hub_macos.route_view_retire_backing_stores(data) == .Some(id) {
+        return hub_macos.retire(mut tabs[i].stores, data)
+    }
+    if hub_macos.route_view_web_content_crashed(data) == .Some(id) {
+        publish_web(mut s, mut tabs[i], .Crash)
+    }
+    if hub_macos.route_view_cursor_change(data) == .Some(id) {
+        if mounted_pane(s, tabs[i].route) is .Some(pane) {
+            s.cards[pane].cursor = web_cursor(data)
+            s.web_changed = true
+        }
+    }
+    if hub_macos.route_view_loading_state_change(data) == .Some(id) && data.len == 17 &&
+        data[16] <= 1 { publish_web(mut s, mut tabs[i], .Loading(data[16] == 1)) }
+    if hub_macos.route_view_title_change(data) == .Some(id) {
+        let title = hub_macos.title(data) ?? return true
+        publish_web(mut s, mut tabs[i], .Title(move title))
+    }
+    if hub_macos.route_view_url_change(data) == .Some(id) {
+        let url = hub_macos.location(data) ?? return true
+        publish_web(mut s, mut tabs[i], .Address(move url))
+    }
+    true
+}

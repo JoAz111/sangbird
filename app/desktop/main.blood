@@ -170,6 +170,8 @@ priv fn ready(mut writer: browser_navigation.State, mut ids: navigation.Routes,
 @derive(cli.Command)
 @cli.Command(name: "desktop")
 priv struct Options {
+    @cli.Command(help: "Use the experimental offline Blood renderer")
+    offline: bool,
     @cli.Command(help: "Open a local .html document or HTTP test server on 127.0.0.1:1024–65535")
     input: Option<str>,
     @cli.Command(help: "Read and save a window in this trusted session file")
@@ -222,7 +224,9 @@ priv fn turn(mut s: State, mut runner: ui.app.Runner<ui.app.Main, Msg>,
     run_timers(mut s, runner.now_ns() / 1000000)
     let changed = false
     let _ = runner.with_window(ui.app.MAIN) { mut w =>
-        changed = reconcile(mut s, mut w, mut ids)
+        changed = if s.installed_hub { reconcile_web(mut s, mut w) }
+            else { reconcile(mut s, mut w, mut ids) }
+        if s.installed_hub { let _ = w.set_cursor(pointer_cursor(s)) }
         if !s.fullscreen && w.panel_origin() is .Some(pos) {
             let bounds = s.view.bounds
             s.frame = checked_frame(.Some(WindowFrame {
@@ -350,6 +354,16 @@ pub fn main() -> u8 {
         std.sys.Host, std.sys.Threads.Live, ui.WindowHost, std.Unsafe, sandbox_macos.Host,
         fonts_macos.System
     } {
-        try { run(cli.parse<Options>(std.os.args())?) } catch { usage => cli.report(usage) }
+        try {
+            let options = cli.parse<Options>(std.os.args())?
+            let input = options.input ?? ""
+            let web = input.starts_with("https://") || input.starts_with("http://")
+            let local = input.starts_with("http://127.0.0.1:")
+            if options.offline || local || (!web && (!input.is_empty() ||
+                options.screenshot.is_some() || options.session_file.is_some())) {
+                return run(options)
+            }
+            provide { hub_macos.Mach, views.Installed, Bitmap } { web_window(options) }
+        } catch { usage => cli.report(usage) }
     }
 }

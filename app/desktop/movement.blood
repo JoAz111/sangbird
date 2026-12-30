@@ -116,6 +116,7 @@ priv fn schedule(s: State, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
         if c.dirty || c.pending.is_some() || views.queued(c.queue) { busy = true }
     }
     let due = next_wake(s) ?? std.u64.MAX
+    if s.installed_hub { due = std.num.min(due, s.page_ms+16) }
     if busy { due = std.num.min(due, s.page_ms+4) }
     if due != std.u64.MAX { sh.at("page timers", due*1000000, .Wake) }
     if s.slide is .Some(t) { sh.at("slide", t.at+8333333, .Wake) }

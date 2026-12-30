@@ -116,37 +116,13 @@ pub const HubClient_view_update_zoom: u32 = 111
 pub const HubClient_view_navigation_load_start: u32 = 112
 pub const HubClient_view_navigation_load_finish: u32 = 113
 pub const HubClient_view_install_backing_stores: u32 = 114
-/// Read the common view routing prefix before decoding the event body.
-pub fn route_view_install_backing_stores(data: [u8]) -> Option<u64> {
-    client_view(data, HubClient_view_install_backing_stores)
-}
 pub const HubClient_view_add_backing_stores: u32 = 115
-/// Read the common view routing prefix before decoding the event body.
-pub fn route_view_add_backing_stores(data: [u8]) -> Option<u64> {
-    client_view(data, HubClient_view_add_backing_stores)
-}
 pub const HubClient_view_retire_backing_stores: u32 = 116
-/// Read the common view routing prefix before decoding the event body.
-pub fn route_view_retire_backing_stores(data: [u8]) -> Option<u64> {
-    client_view(data, HubClient_view_retire_backing_stores)
-}
 pub const HubClient_view_present_backing_store: u32 = 117
-/// Read the common view routing prefix before decoding the event body.
-pub fn route_view_present_backing_store(data: [u8]) -> Option<u64> {
-    client_view(data, HubClient_view_present_backing_store)
-}
 pub const HubClient_view_accept_presented_backing_store: u32 = 118
-/// Read the common view routing prefix before decoding the event body.
-pub fn route_view_accept_presented_backing_store(data: [u8]) -> Option<u64> {
-    client_view(data, HubClient_view_accept_presented_backing_store)
-}
 pub const HubClient_view_keep_front_backing_store_as_backup: u32 = 119
 pub const HubClient_view_clear_backup_backing_store: u32 = 120
 pub const HubClient_view_clear_backing_stores: u32 = 121
-/// Read the common view routing prefix before decoding the event body.
-pub fn route_view_clear_backing_stores(data: [u8]) -> Option<u64> {
-    client_view(data, HubClient_view_clear_backing_stores)
-}
 pub const HubClient_page_host_set_remote_layer: u32 = 122
 pub const HubClient_page_host_did_hold_synchronized_resize_frame: u32 = 123
 pub const HubClient_page_host_did_commit_synchronized_resize: u32 = 124
@@ -160,10 +136,6 @@ pub const HubClient_view_state_changed: u32 = 131
 pub const HubClient_view_single_word_host_resolved: u32 = 132
 pub const HubClient_view_load_start: u32 = 133
 pub const HubClient_view_load_finish: u32 = 134
-/// Read the common view routing prefix before decoding the event body.
-pub fn route_view_load_finish(data: [u8]) -> Option<u64> {
-    client_view(data, HubClient_view_load_finish)
-}
 pub const HubClient_view_activate_tab: u32 = 135
 pub const HubClient_view_activate_tab_and_window: u32 = 136
 pub const HubClient_view_close: u32 = 137
@@ -220,10 +192,6 @@ pub const HubClient_view_find_in_page: u32 = 187
 pub const HubClient_view_page_background_color_change: u32 = 188
 pub const HubClient_view_screen_wake_lock_state_changed: u32 = 189
 pub const HubClient_view_web_content_crashed: u32 = 190
-/// Read the common view routing prefix before decoding the event body.
-pub fn route_view_web_content_crashed(data: [u8]) -> Option<u64> {
-    client_view(data, HubClient_view_web_content_crashed)
-}
 pub const HubClient_view_crash_overlay_state_change: u32 = 191
 pub const HubClient_view_crash_report_saved: u32 = 192
 pub const HubClient_view_performance_stats: u32 = 193

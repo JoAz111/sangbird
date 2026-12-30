@@ -1,0 +1,81 @@
+/// Convert focused Blood control events to portable view commands.
+namespace desktop
+
+/// KeyCode.h uses the virtual key values for navigation and editing.
+priv fn web_key(key: ui.KeyIn) -> Option<u16> {
+    let code: u16 = match key {
+        .Backspace => 8
+        .Tab => 9
+        .Enter => 13
+        .Escape => 27
+        .Space => 32
+        .PageUp => 33
+        .PageDown => 34
+        .End => 35
+        .Home => 36
+        .Left => 37
+        .Up => 38
+        .Right => 39
+        .Down => 40
+        .Delete => 46
+        _ => return .None
+    }
+    .Some(code)
+}
+
+/// Leave shell accelerators and native editing fields to their existing handlers.
+priv fn web_event(pane: u64, event: ui.InputEvent, h: f32) -> Option<Msg> {
+    let modifiers = 0u8
+    if event.mods.opt { modifiers += 1 }
+    if event.mods.ctrl { modifiers += 2 }
+    if event.mods.shift { modifiers += 4 }
+    if event.mods.cmd { return .None }
+    let command: views.Command = match event.kind {
+        .Move => {
+            if event.y < h || event.x < 0.0 || event.x >= 8192.0 || event.y >= 8192.0 {
+                return .Some(.WebLeave)
+            }
+            .Mouse { kind: .Move, x: event.x.to_u64(), y: (event.y-h).to_u64(),
+                buttons: 0, modifiers }
+        }
+        .Leave => return .Some(.WebLeave)
+        .Key { key, repeat } => {
+            let code = web_key(key) ?? return .None
+            .Key { code, modifiers, repeat, down: true }
+        }
+        .KeyUp { key } => {
+            let code = web_key(key) ?? return .None
+            .Key { code, modifiers, repeat: false, down: false }
+        }
+        _ => return .None
+    }
+    .Some(.WebInput { pane, command: move command })
+}
+
+/// Bound the source before it can address a pane that was removed this turn.
+priv fn web_input(mut s: State, pane: u64, move command: views.Command) {
+    if !s.installed_hub || pane >= s.cards.len() { return }
+    if command is .Mouse { .. } { s.pointer_pane = .Some(pane) }
+    enqueue(mut s.cards[pane], move command)
+}
+
+/// AK::Variant's small index is a byte. Ignore custom image cursors.
+priv fn web_cursor(data: [u8]) -> views.Cursor {
+    if data.len != 21 || data[16] != 0 { return .Arrow }
+    match std.bytes.load_u32_le(data, 17) {
+        11 => .Hand
+        4 => .Text
+        _ => .Arrow
+    }
+}
+
+/// Restore native chrome's default cursor as soon as the pointer leaves the card.
+priv fn pointer_cursor(s: State) -> ui.PointerCursor {
+    let pane = s.pointer_pane ?? return .Default
+    if pane >= s.cards.len() || s.view.bar.is_some() { return .Default }
+    match s.cards[pane].cursor {
+        .Text => .Text
+        .Hand => .Pointer
+        _ => .Default
+    }
+}

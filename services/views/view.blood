@@ -62,7 +62,7 @@ pub enum Command {
 }
 
 /// Effects returned to the trusted driver. A scripted operation needs no process.
-pub enum Dispatch { Launch, Retire, Write(channel.Message), Handled }
+pub enum Dispatch { Launch, Retire, Write(channel.Message), Native(Command), Handled }
 @derive(Copy, Eq, Show)
 pub enum Failure { Unsupported, Invalid, Full }
 
@@ -129,6 +129,16 @@ pub layer Isolated: Engine {
 /// The experiment rasterizes a CSS-pixel list. Retina text scaling stays in the host.
 priv fn offline_size(size: Size) -> bool {
     valid_size(size) && size.scale_milli == 1000 && size.width * size.height <= display.PIXELS_MAX
+}
+
+/// The window owns Mach rights. Carry only validated values across the service boundary.
+pub layer Installed: Engine {
+    fn send(_route: channel.Route, move command: Command) -> Dispatch fails { Failure } {
+        if command is .Tick(_) { fail .Unsupported }
+        if command is .Close { return .Retire }
+        .Native(move command)
+    }
+    fn next(mut inbox: Inbox) -> Option<Checked> { take(mut inbox) }
 }
 
 /// The fixture supplies completions explicitly, including late ones. No synthetic auto-ack.

@@ -1,0 +1,221 @@
+/// Installed Hub driver. Only the runner thread owns the view table and its Mach rights.
+namespace desktop
+
+/// Tab identity outlives a pane. Hidden tabs keep their Hub view but no UI texture.
+priv linear struct WebTab {
+    route: channel.Route
+    id: u64 = 0
+    stores: hub_macos.Stores
+    size: views.Size = views.Size { width: 1, height: 1 }
+    visible: bool = false
+    started: bool = false
+    accepted: Vec<u8> = []
+    focused: bool = false
+    input: u64 = 0
+    url: str
+    title: str = ""
+    loading: bool = true
+    crashed: bool = false
+}
+
+/// New routes are never derived from pane positions.
+priv fn reconcile_web(mut s: State, mut w: ui.Window) -> bool needs { ui.WindowHost } {
+    let rects = shell.panes(s.view, s.snap)
+    let changed = rects.len() != s.cards.len()
+    // Ends: each iteration removes one of at most four cards.
+    while s.cards.len() > rects.len() {
+        let card = s.cards.pop() ?? break
+        if card.image is .Some(id) { w.release_image(id) }
+    }
+    for i in 0..rects.len() {
+        if s.cards.len() == i { s.cards.push(Card {}) }
+        let key = source(s.snap.space, rects[i], i)
+        if key != s.cards[i].source {
+            if !resized(mut s.cards[i], key) {
+                if s.cards[i].image is .Some(id) { w.release_image(id) }
+                s.cards[i] = Card { source: key.clone(), loading: true }
+                if key is .Some(k) {
+                    let route = channel.Route { renderer: k.tab.value, document: k.tab.value }
+                    s.cards[i].endpoint = .Some(route)
+                }
+            }
+            changed = true
+        }
+        if s.cards[i].dirty {
+            repaint(mut s.cards[i], mut w)
+            s.cards[i].surface = .None
+            changed = true
+        }
+    }
+    changed
+}
+
+/// End a view's lifetime before releasing the publication it may still reference.
+priv fn close_tab(p: hub_macos.Ports, move tab: WebTab) needs { hub_macos.Mach } {
+    let WebTab { id, stores, .. } = move tab
+    if id != 0 { let _ = hub_macos.send(p, hub_macos.encode_destroy_view(id)) }
+    hub_macos.dispose(move stores)
+}
+
+/// Allow one synchronous create in flight; keep processing events for existing views.
+priv fn sync_tabs(s: State, p: hub_macos.Ports, mut tabs: Vec<WebTab>) -> bool
+    needs { hub_macos.Mach } {
+    let waiting = false
+    let n = tabs.len()
+    for back in 0..n {
+        let i = n-back-1
+        if tabs[i].id == 0 {
+            waiting = true
+            continue
+        }
+        let tab = session.TabId { value: tabs[i].route.renderer }
+        if !session.loaded(s.model, tab) {
+            let old = tabs.swap_remove(i) ?? return false
+            close_tab(p, move old)
+        }
+    }
+    if waiting { return true }
+    for card in s.cards {
+        let route = card.endpoint ?? continue
+        let key = card.source ?? continue
+        let exists = false
+        for i in 0..tabs.len() { if tabs[i].route == route { exists = true } }
+        if exists { continue }
+        if tabs.len() >= 8 {
+            for i in 0..tabs.len() {
+                if mounted_pane(s, tabs[i].route).is_some() { continue }
+                let old = tabs.swap_remove(i) ?? return false
+                close_tab(p, move old)
+                break
+            }
+        }
+        if tabs.len() >= 8 || !hub_macos.send(p, hub_macos.encode_create_view()) { return false }
+        tabs.push(WebTab { route, stores: hub_macos.stores(), url: key.url.clone() })
+        break
+    }
+    true
+}
+
+/// The first reply initializes the session. Further synchronous replies bind a single view.
+priv fn reply(mut tabs: Vec<WebTab>, data: [u8], mut ready: bool, p: hub_macos.Ports)
+    -> bool needs { hub_macos.Mach } {
+    if data.len < 16 { return false }
+    let kind = std.bytes.load_u32_le(data, 4)
+    if !ready {
+        if kind != hub_macos.HubServer_initialize_reply { return false }
+        ready = true
+        return hub_macos.send(p, hub_macos.encode_ui_did_start())
+    }
+    if kind != hub_macos.HubServer_create_view_reply || tabs.is_empty() { return false }
+    let id = std.bytes.load_u64_le(data, 8)
+    if id == 0 { return false }
+    for i in 0..tabs.len() { if tabs[i].id == id { return false } }
+    let i = tabs.len()-1
+    if tabs[i].id != 0 { return false }
+    tabs[i].id = id
+    true
+}
+
+/// Cap packet handling separately from user input to give AppKit a turn under load.
+priv fn web_pump(mut s: State, p: hub_macos.Ports, mut tabs: Vec<WebTab>, mut ready: bool)
+    -> bool needs { hub_macos.Mach, views.Engine, std.sys.Fs } {
+    for _ in 0..views.EVENTS_PER_TURN {
+        let packet = hub_macos.receive(p, 0) ?? return false
+        let .Some(msg) = move packet else { break }
+        let endpoint = std.bytes.load_u32_le(msg.data, 0)
+        if endpoint == hub_macos.HubServer_MAGIC {
+            defer hub_macos.release(move msg)
+            if !reply(mut tabs, msg.data, mut ready, p) { return false }
+            continue
+        }
+        if endpoint != hub_macos.HubClient_MAGIC {
+            hub_macos.release(move msg)
+            return false
+        }
+        if !deliver_web(mut s, p, mut tabs, move msg) { return false }
+    }
+    if !ready { return true }
+    if !sync_tabs(s, p, mut tabs) { return false }
+    for i in 0..tabs.len() {
+        if tabs[i].id == 0 { continue }
+        if tabs[i].crashed {
+            if mounted_pane(s, tabs[i].route).is_some() {
+                publish_web(mut s, mut tabs[i], .Crash)
+            }
+            continue
+        }
+        if !update_web(mut s, p, mut tabs[i]) { publish_web(mut s, mut tabs[i], .Crash) }
+    }
+    true
+}
+
+/// Share the native and headless runner. Capture only after upload and one more draw.
+priv fn web_loop(mut s: State, mut session: hub_macos.Session, options: Options,
+    mut runner: ui.app.Runner<ui.app.Main, Msg>, mut ids: navigation.Routes) -> u8 needs {
+    hub_macos.Mach, views.Engine, std.sys.Clock, std.sys.Fs, std.sys.Net, ui.WindowHost
+} {
+    let tabs = Vec.new_linear<WebTab>()
+    defer {
+        Vec.drain_with<WebTab>(move tabs) { move tab => close_tab(session.ports, move tab) }
+    }
+    if !hub_macos.send(session.ports, hub_macos.encode_initialize()) { return 1 }
+    let ready = false
+    let start = std.sys.Clock.now()
+    let uploaded = false
+    // Ends: window close; startup and test screenshots have independent deadlines.
+    while turn(mut s, mut runner, mut ids) {
+        let elapsed = std.sys.Clock.now()-start
+        if !ready && elapsed > 10000000000 { return 1 }
+        if options.screenshot is .Some(path) {
+            if elapsed > 30000000000 { return 1 }
+            if uploaded {
+                let saved = false
+                let _ = runner.with_window(ui.app.MAIN) { mut w => saved = w.screenshot(path) }
+                if saved { return 0 }
+                return 1
+            }
+            uploaded = !s.cards.is_empty() && s.cards[0].image.is_some() &&
+                !s.cards[0].loading && elapsed > 2500000000
+        }
+        if !hub_macos.running(mut session) { return 1 }
+        if !web_pump(mut s, session.ports, mut tabs, mut ready) { return 1 }
+        if uploaded || s.web_changed {
+            runner.invalidate(ui.app.MAIN)
+            s.web_changed = false
+        }
+    }
+    if runner.has_open_error(ui.app.MAIN) { return 2 }
+    0
+}
+
+/// Every window gets a new profile, even if the user's Ladybird UI is already open.
+priv fn web_window(options: Options) -> u8 needs {
+    std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Net,
+    hub_macos.Mach, views.Engine, ui.WindowHost
+} {
+    let .Some(program) = hub_macos.application() else {
+        std.sys.Stdio.eprintln("Need pinned Ladybird. Set SANGBIRD_LADYBIRD or use --offline.")
+        return 2
+    }
+    let dir = std.r#test.TempDir.new() ?? return 2
+    defer dir.close_quiet()
+    let root = std.sys.Fs.resolve(dir.path()) ?? return 2
+    let s = start(.None)
+    s.installed_hub = true
+    if options.input is .Some(url) {
+        if window_url(s, url).is_none() { return 2 }
+        open(mut s, .Today, url, "")
+    }
+    let ids = navigation.Routes.open()
+    defer navigation.Routes.dispose(move ids)
+    let session = hub_macos.launch(program, root) ?? return 2
+    let backing: ui.BackingScale = if options.scale == 2 { .Retina2x } else { .Scale1x }
+    let runner = if options.screenshot.is_some() {
+        ui.app.Runner.open_headless<ui.app.Main, Msg>(backing)
+    } else { ui.app.Runner.open<ui.app.Main, Msg>() }
+    defer runner.close()
+    runner.set_idle_wait_ms(16)
+    let status = web_loop(mut s, mut session, options, mut runner, mut ids)
+    if !hub_macos.stop(move session) { return 1 }
+    status
+}

@@ -1,6 +1,14 @@
 /// Cra d0fc6914 SuggestionEngine and CommandBarController (MIT, see NOTICE.md).
 namespace desktop
 
+/// Click and Return dispatch the same selected result.
+priv fn choose_result(mut s: State, i: u64) {
+    let bar = s.view.bar.clone() ?? return
+    bar.selected = i
+    s.view.bar = .Some(move bar)
+    route(mut s, .KeyPress { key: .Return })
+}
+
 /// Dismiss an offline explanation without sending Escape into the document.
 priv fn command_key(mut s: State, key: shell.Key, mut cmds: ui.Cmds<Msg>) {
     if s.notice.is_some() && key == .Escape && s.view.bar.is_none() {
@@ -91,7 +99,11 @@ priv fn palette_key(mut s: State, key: shell.Key) -> bool {
                 return true
             }
             // No network request, writer, new tab or session mutation precedes policy.
-            let .Some(target) = destination(url, s.cwd) else {
+            let .Some(target) = window_url(s, url) else {
+                if s.installed_hub {
+                    s.notice = .Some("Enter an HTTP or HTTPS address without credentials.")
+                    return true
+                }
                 s.notice = .Some("The public web is not enabled yet. Open a local HTML file.")
                 return true
             }

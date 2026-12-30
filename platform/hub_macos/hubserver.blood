@@ -3,28 +3,12 @@ namespace hub_macos
 
 pub const HubServer_MAGIC: u32 = 622382276
 pub const HubServer_initialize: u32 = 1
-/// Encode initialize in declaration order.
-pub fn encode_initialize() -> Vec<u8> {
-    let data = header(HubServer_initialize)
-    data
-}
 pub const HubServer_initialize_reply: u32 = 2
 pub const HubServer_create_view: u32 = 3
-/// Encode create_view in declaration order.
-pub fn encode_create_view() -> Vec<u8> {
-    let data = header(HubServer_create_view)
-    private_view(mut data)
-    data
-}
 pub const HubServer_create_view_reply: u32 = 4
 pub const HubServer_view_description: u32 = 5
 pub const HubServer_view_description_reply: u32 = 6
 pub const HubServer_ui_did_start: u32 = 7
-/// Encode ui_did_start in declaration order.
-pub fn encode_ui_did_start() -> Vec<u8> {
-    let data = header(HubServer_ui_did_start)
-    data
-}
 pub const HubServer_add_web_ui_page: u32 = 8
 pub const HubServer_send_web_ui_message: u32 = 9
 pub const HubServer_web_ui_consume_user_activation: u32 = 10
@@ -180,80 +164,23 @@ pub const HubServer_view_answer_permission_request: u32 = 159
 pub const HubServer_view_answer_passkey_choice: u32 = 160
 pub const HubServer_view_answer_pin: u32 = 161
 pub const HubServer_destroy_view: u32 = 162
-/// Encode destroy_view in declaration order.
-pub fn encode_destroy_view(
-    view_id: u64
-) -> Vec<u8> {
-    let data = header(HubServer_destroy_view)
-    data.push_u64_le(view_id)
-    data
-}
 pub const HubServer_view_set_viewport: u32 = 163
-/// Encode view_set_viewport in declaration order.
-pub fn encode_view_set_viewport(
-    view_id: u64, width: u32, height: u32, device_pixel_ratio: f64
-) -> Vec<u8> {
-    let data = header(HubServer_view_set_viewport)
-    data.push_u64_le(view_id)
-    data.push_u32_le(width)
-    data.push_u32_le(height)
-    data.push_u64_le(std.f64.to_bits(device_pixel_ratio))
-    data
-}
 pub const HubServer_view_set_system_theme: u32 = 164
 pub const HubServer_view_set_screen_rects: u32 = 165
 pub const HubServer_view_set_page_background_color_to_system_canvas: u32 = 166
 pub const HubServer_release_backing_store: u32 = 167
-/// Encode release_backing_store in declaration order.
-pub fn encode_release_backing_store(
-    page_id: u64, bitmap_id: u32
-) -> Vec<u8> {
-    let data = header(HubServer_release_backing_store)
-    data.push_u64_le(page_id)
-    data.push_u32_le(bitmap_id)
-    data
-}
 pub const HubServer_did_refresh_display: u32 = 168
 pub const HubServer_view_enqueue_key_event: u32 = 169
 pub const HubServer_view_enqueue_mouse_event: u32 = 170
 pub const HubServer_view_enqueue_drag_event: u32 = 171
 pub const HubServer_view_enqueue_pinch_event: u32 = 172
 pub const HubServer_view_load: u32 = 173
-/// Encode view_load in declaration order.
-pub fn encode_view_load(
-    view_id: u64, url: str
-) -> Vec<u8> {
-    let data = header(HubServer_view_load)
-    data.push_u64_le(view_id)
-    optional_url(mut data, url)
-    data.push(0)
-    data
-}
 pub const HubServer_view_check_single_word_search: u32 = 174
 pub const HubServer_view_load_html: u32 = 175
-/// Encode view_load_html in declaration order.
-pub fn encode_view_load_html(
-    view_id: u64, html: [u8]
-) -> Vec<u8> {
-    let data = header(HubServer_view_load_html)
-    data.push_u64_le(view_id)
-    data.push_u32_le(html.len.to_u32())
-    data.push_bytes(html)
-    data
-}
 pub const HubServer_view_find_in_page: u32 = 176
 pub const HubServer_view_set_window_position: u32 = 177
 pub const HubServer_view_set_window_size: u32 = 178
 pub const HubServer_view_set_system_visibility_state: u32 = 179
-/// Encode view_set_system_visibility_state in declaration order.
-pub fn encode_view_set_system_visibility_state(
-    view_id: u64, hidden: bool
-) -> Vec<u8> {
-    let data = header(HubServer_view_set_system_visibility_state)
-    data.push_u64_le(view_id)
-    data.push(if hidden { 1u8 } else { 0u8 })
-    data
-}
 pub const HubServer_view_set_pinned: u32 = 180
 pub const HubServer_view_set_current_tab_of_window: u32 = 181
 pub const HubServer_view_set_presents_from_cpu_memory: u32 = 182

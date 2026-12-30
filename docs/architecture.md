@@ -136,7 +136,7 @@ app/headless         → browser/session, engine/page, services/compositor, serv
                        platform/fonts, platform/fonts_macos,
                        protocol/navigation, protocol/resources, protocol/display
 app/desktop          → browser/session, browser/shell, services/views, services/renderers,
-                       services/compositor,
+                       services/compositor, platform/hub_macos,
                        platform/fonts, platform/fonts_macos,
                        platform/sandbox, platform/sandbox_macos, protocol/channel, protocol/identity,
                        browser/navigation, browser/policy, services/files, services/storage,

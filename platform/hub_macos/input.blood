@@ -1,0 +1,82 @@
+/// Wire records for LibWebCommon/Page/InputEvent.ipc:47–61,91–112.
+namespace hub_macos
+
+/// Coordinates are measured in device pixels. Wheel steps are precise pixel deltas.
+@derive(Copy)
+pub struct Pointer {
+    pub kind: u8
+    pub x: u32
+    pub y: u32
+    pub dy: f64 = 0.0
+    pub modifiers: u32 = 0
+}
+
+/// KeyCode is a byte; KeyModifier is a C++ integer enum.
+@derive(Copy)
+pub struct Key {
+    pub code: u8
+    pub modifiers: u32 = 0
+    pub scalar: u32 = 0
+    pub down: bool
+    pub repeat: bool = false
+}
+
+/// The basic pointer has no stylus, pointer lock, or compositor gesture state.
+priv fn mouse(mut data: Vec<u8>, event: Pointer, id: u64) {
+    data.push(event.kind)
+    for _ in 0..2 {
+        data.push_u32_le(event.x)
+        data.push_u32_le(event.y)
+    }
+    data.push(if event.kind <= 1 { 1u8 } else { 0u8 })
+    data.push(if event.kind == 0 { 1u8 } else { 0u8 })
+    data.push_u32_le(event.modifiers)
+    data.push_u64_le(0)
+    data.push_u64_le(std.f64.to_bits(event.dy))
+    data.push_u64_le(0)
+    data.push_u64_le(std.f64.to_bits(event.dy*3.0))
+    data.push_bytes([1u8, 0])
+    data.push_u32_le(if event.kind <= 1 { 1u32 } else { 0u32 })
+    data.push(0)
+    data.push_u64_le(id)
+    data.push_bytes([0u8, 0, 0, 0, 0])
+}
+
+/// Text insertion is independent of platform editing bindings.
+priv fn keyboard(mut data: Vec<u8>, event: Key, id: u64) {
+    data.push(if event.down { 0u8 } else { 1u8 })
+    data.push(event.code)
+    data.push_u32_le(event.modifiers)
+    data.push_u32_le(event.scalar)
+    data.push(if event.repeat { 1u8 } else { 0u8 })
+    data.push(if event.down && event.scalar != 0 { 1u8 } else { 0u8 })
+    data.push_bytes([0u8, 0])
+    data.push_u64_le(id)
+    data.push_u32_le(0)
+    data.push_bytes([0u8, event.code, event.code])
+}
+
+/// Titles carry Latin-1 or UTF-16 code units. Reject malformed surrogate pairs.
+pub fn title(data: [u8]) -> Option<str> {
+    if data.len < 21 || data[16] > 1 { return .None }
+    let count = std.bytes.load_u32_le(data, 17).to_u64()
+    let width = if data[16] == 1 { 1u64 } else { 2u64 }
+    if count > 1024 || data.len != 21+count*width { return .None }
+    let units: Vec<u16> = []
+    for i in 0..count {
+        if width == 1 { units.push(data[21+i].to_u16()) }
+        else { units.push(std.bytes.load_u16_le(data, 21+2*i)) }
+    }
+    let text = std.sys.utf16_to_utf8(units) ?? return .None
+    if text.len() > 1024 { return .None }
+    .Some(move text)
+}
+
+/// URL::URL includes an optional blob reference. Only plain URLs are displayed.
+pub fn location(data: [u8]) -> Option<str> {
+    if data.len < 21 { return .None }
+    let n = std.bytes.load_u32_le(data, 16).to_u64()
+    if n > 4096 || data.len != 21+n || data[20+n] != 0 { return .None }
+    let url = std.text.from_utf8_slice(data[20..20+n]) ?? return .None
+    .Some(move url)
+}

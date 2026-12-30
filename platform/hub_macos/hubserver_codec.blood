@@ -1,0 +1,263 @@
+/// Selected codecs from HubServer.ipc.
+namespace hub_macos
+
+/// Encode initialize in declaration order.
+pub fn encode_initialize() -> Vec<u8> {
+    let data = header(HubServer_initialize)
+    data
+}
+/// Encode create_view in declaration order.
+pub fn encode_create_view() -> Vec<u8> {
+    let data = header(HubServer_create_view)
+    private_view(mut data)
+    data
+}
+/// Encode ui_did_start in declaration order.
+pub fn encode_ui_did_start() -> Vec<u8> {
+    let data = header(HubServer_ui_did_start)
+    data
+}
+/// Encode view_traverse_the_history_by_delta in declaration order.
+pub fn encode_view_traverse_the_history_by_delta(
+    view_id: u64, delta: u32
+) -> Vec<u8> {
+    let data = header(HubServer_view_traverse_the_history_by_delta)
+    data.push_u64_le(view_id)
+    data.push_u32_le(delta)
+    data
+}
+/// Encode view_file_picker_closed in declaration order.
+pub fn encode_view_file_picker_closed(
+    view_id: u64, picker_id: u64
+) -> Vec<u8> {
+    let data = header(HubServer_view_file_picker_closed)
+    data.push_u64_le(view_id)
+    data.push_u64_le(picker_id)
+    data.push_u32_le(0)
+    data
+}
+/// Encode view_answer in declaration order.
+pub fn encode_view_answer(
+    view_id: u64, answer_id: u64, answer: bool
+) -> Vec<u8> {
+    let data = header(HubServer_view_answer)
+    data.push_u64_le(view_id)
+    data.push_u64_le(answer_id)
+    data.push(if answer { 1u8 } else { 0u8 })
+    data
+}
+/// Encode view_answer_permission_request in declaration order.
+pub fn encode_view_answer_permission_request(
+    view_id: u64, answer_id: u64
+) -> Vec<u8> {
+    let data = header(HubServer_view_answer_permission_request)
+    data.push_u64_le(view_id)
+    data.push_u64_le(answer_id)
+    data.push(2)
+    data
+}
+/// Encode view_answer_passkey_choice in declaration order.
+pub fn encode_view_answer_passkey_choice(
+    view_id: u64, answer_id: u64
+) -> Vec<u8> {
+    let data = header(HubServer_view_answer_passkey_choice)
+    data.push_u64_le(view_id)
+    data.push_u64_le(answer_id)
+    data.push(0)
+    data
+}
+/// Encode view_answer_pin in declaration order.
+pub fn encode_view_answer_pin(
+    view_id: u64, answer_id: u64
+) -> Vec<u8> {
+    let data = header(HubServer_view_answer_pin)
+    data.push_u64_le(view_id)
+    data.push_u64_le(answer_id)
+    data.push(0)
+    data
+}
+/// Encode destroy_view in declaration order.
+pub fn encode_destroy_view(
+    view_id: u64
+) -> Vec<u8> {
+    let data = header(HubServer_destroy_view)
+    data.push_u64_le(view_id)
+    data
+}
+/// Encode view_set_viewport in declaration order.
+pub fn encode_view_set_viewport(
+    view_id: u64, width: u32, height: u32, device_pixel_ratio: f64
+) -> Vec<u8> {
+    let data = header(HubServer_view_set_viewport)
+    data.push_u64_le(view_id)
+    data.push_u32_le(width)
+    data.push_u32_le(height)
+    data.push_u64_le(std.f64.to_bits(device_pixel_ratio))
+    data
+}
+/// Encode release_backing_store in declaration order.
+pub fn encode_release_backing_store(
+    page_id: u64, bitmap_id: u32
+) -> Vec<u8> {
+    let data = header(HubServer_release_backing_store)
+    data.push_u64_le(page_id)
+    data.push_u32_le(bitmap_id)
+    data
+}
+/// Encode view_enqueue_key_event in declaration order.
+pub fn encode_view_enqueue_key_event(
+    view_id: u64, input_id: u64, event: Key
+) -> Vec<u8> {
+    let data = header(HubServer_view_enqueue_key_event)
+    data.push_u64_le(view_id)
+    data.push_u64_le(input_id)
+    keyboard(mut data, event, input_id)
+    data
+}
+/// Encode view_enqueue_mouse_event in declaration order.
+pub fn encode_view_enqueue_mouse_event(
+    view_id: u64, input_id: u64, event: Pointer
+) -> Vec<u8> {
+    let data = header(HubServer_view_enqueue_mouse_event)
+    data.push_u64_le(view_id)
+    data.push_u64_le(input_id)
+    mouse(mut data, event, input_id)
+    data
+}
+/// Encode view_load in declaration order.
+pub fn encode_view_load(
+    view_id: u64, url: str
+) -> Vec<u8> {
+    let data = header(HubServer_view_load)
+    data.push_u64_le(view_id)
+    optional_url(mut data, url)
+    data.push(0)
+    data
+}
+/// Encode view_load_html in declaration order.
+pub fn encode_view_load_html(
+    view_id: u64, html: [u8]
+) -> Vec<u8> {
+    let data = header(HubServer_view_load_html)
+    data.push_u64_le(view_id)
+    data.push_u32_le(html.len.to_u32())
+    data.push_bytes(html)
+    data
+}
+/// Encode view_set_system_visibility_state in declaration order.
+pub fn encode_view_set_system_visibility_state(
+    view_id: u64, hidden: bool
+) -> Vec<u8> {
+    let data = header(HubServer_view_set_system_visibility_state)
+    data.push_u64_le(view_id)
+    data.push(if hidden { 1u8 } else { 0u8 })
+    data
+}
+/// Encode view_set_has_system_focus in declaration order.
+pub fn encode_view_set_has_system_focus(
+    view_id: u64, has_system_focus: bool
+) -> Vec<u8> {
+    let data = header(HubServer_view_set_has_system_focus)
+    data.push_u64_le(view_id)
+    data.push(if has_system_focus { 1u8 } else { 0u8 })
+    data
+}
+/// Encode view_reload in declaration order.
+pub fn encode_view_reload(
+    view_id: u64
+) -> Vec<u8> {
+    let data = header(HubServer_view_reload)
+    data.push_u64_le(view_id)
+    data.push(0)
+    data
+}
+/// Encode view_stop_loading in declaration order.
+pub fn encode_view_stop_loading(
+    view_id: u64
+) -> Vec<u8> {
+    let data = header(HubServer_view_stop_loading)
+    data.push_u64_le(view_id)
+    data
+}
+/// Encode view_zoom_in in declaration order.
+pub fn encode_view_zoom_in(
+    view_id: u64
+) -> Vec<u8> {
+    let data = header(HubServer_view_zoom_in)
+    data.push_u64_le(view_id)
+    data
+}
+/// Encode view_zoom_out in declaration order.
+pub fn encode_view_zoom_out(
+    view_id: u64
+) -> Vec<u8> {
+    let data = header(HubServer_view_zoom_out)
+    data.push_u64_le(view_id)
+    data
+}
+/// Encode view_reset_zoom in declaration order.
+pub fn encode_view_reset_zoom(
+    view_id: u64
+) -> Vec<u8> {
+    let data = header(HubServer_view_reset_zoom)
+    data.push_u64_le(view_id)
+    data
+}
+/// Encode view_alert_closed in declaration order.
+pub fn encode_view_alert_closed(
+    view_id: u64
+) -> Vec<u8> {
+    let data = header(HubServer_view_alert_closed)
+    data.push_u64_le(view_id)
+    data
+}
+/// Encode view_confirm_closed in declaration order.
+pub fn encode_view_confirm_closed(
+    view_id: u64, accepted: bool
+) -> Vec<u8> {
+    let data = header(HubServer_view_confirm_closed)
+    data.push_u64_le(view_id)
+    data.push(if accepted { 1u8 } else { 0u8 })
+    data
+}
+/// Encode view_prompt_closed in declaration order.
+pub fn encode_view_prompt_closed(
+    view_id: u64
+) -> Vec<u8> {
+    let data = header(HubServer_view_prompt_closed)
+    data.push_u64_le(view_id)
+    data.push(0)
+    data
+}
+/// Encode view_authentication_closed in declaration order.
+pub fn encode_view_authentication_closed(
+    view_id: u64, request_id: u64
+) -> Vec<u8> {
+    let data = header(HubServer_view_authentication_closed)
+    data.push_u64_le(view_id)
+    data.push_u64_le(request_id)
+    data.push(0)
+    data.push(1)
+    data.push_u32_le(0)
+    data
+}
+/// Encode view_date_picker_closed in declaration order.
+pub fn encode_view_date_picker_closed(
+    view_id: u64, picker_id: u64
+) -> Vec<u8> {
+    let data = header(HubServer_view_date_picker_closed)
+    data.push_u64_le(view_id)
+    data.push_u64_le(picker_id)
+    data.push(0)
+    data
+}
+/// Encode view_select_dropdown_closed in declaration order.
+pub fn encode_view_select_dropdown_closed(
+    view_id: u64, request_id: u64
+) -> Vec<u8> {
+    let data = header(HubServer_view_select_dropdown_closed)
+    data.push_u64_le(view_id)
+    data.push_u64_le(request_id)
+    data.push(0)
+    data
+}

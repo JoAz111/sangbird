@@ -1,6 +1,38 @@
 /// Independent little-endian bytes for the installed 2026.52.1 exchange.
 namespace hub_macos
 
+test "navigation focus and input wire bytes" {
+    let v = "0100000000000000"
+    assert std.enc.hex_str(encode_view_set_has_system_focus(1, true)) == "c4cc1825c0000000${v}01"
+    assert std.enc.hex_str(encode_view_reload(1)) == "c4cc1825c4000000${v}00"
+    assert std.enc.hex_str(encode_view_stop_loading(1)) == "c4cc1825c5000000$v"
+    assert std.enc.hex_str(encode_view_traverse_the_history_by_delta(1, 0xffffffff)) ==
+        "c4cc182542000000${v}ffffffff"
+    let key = Key { code: 13, down: true }
+    assert std.enc.hex_str(encode_view_enqueue_key_event(1, 1, key)) ==
+        "c4cc1825a9000000${v}${v}000d000000000000000000000000${v}00000000000d0d"
+    let mouse = Pointer { kind: 0, x: 2, y: 3 }
+    let pos = "0200000003000000"
+    let zero = "0000000000000000"
+    let prefix = "c4cc1825aa000000${v}${v}00${pos}${pos}010100000000"
+    assert std.enc.hex_str(encode_view_enqueue_mouse_event(1, 1, mouse)) ==
+        "${prefix}${zero}${zero}${zero}${zero}01000100000000${v}0000000000"
+}
+
+test "client prefix and UTF16 reject truncation and isolated surrogate" {
+    let bytes = Vec.filled<u8>(23, 0)
+    std.bytes.store_u32_le_slice(mut bytes, 0, 1702371772)
+    bytes[4] = 141
+    bytes[8] = 1
+    bytes[17] = 1
+    bytes[21] = 65
+    assert route_view_title_change(bytes) == .Some(1)
+    assert title(bytes) == .Some("A")
+    for i in 0..23 { assert title(bytes[..i]).is_none() }
+    bytes[22] = 216
+    assert title(bytes).is_none()
+}
+
 test "startup and navigation match HubServer fields" {
     assert std.enc.hex_str(encode_initialize()) == "c4cc182501000000"
     assert std.enc.hex_str(encode_ui_did_start()) == "c4cc182507000000"
