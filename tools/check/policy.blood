@@ -20,11 +20,13 @@ priv const TOOLCHAIN: str = "0.0.25"
 /// Development programs. Only the model runner uses Blood's verify.
 priv fn tool_members() -> Vec<Member> {
     [
-        Member { path: "tools/check", name: "check", caps: TOOL_CAPS, program: true },
+        Member {
+            path: "tools/check", name: "check", caps: "Clock Env Fs Process Stdio", program: true
+        },
         Member {
             path: "tools/goldens", name: "goldens",
             deps: ["check", "compositor", "display", "page"],
-            caps: TOOL_CAPS, program: true
+            caps: "Clock Env Fs Process Stdio", program: true
         },
         Member {
             path: "tools/models", name: "models",
@@ -32,7 +34,7 @@ priv fn tool_members() -> Vec<Member> {
                 "address", "browser_navigation", "check", "identity", "navigation", "policy",
                 "verify",
             ],
-            caps: TOOL_CAPS, program: true
+            caps: "Clock Env Fs Process Stdio", program: true
         },
         Member { path: "tools/scenarios", name: "scenarios", caps: TOOL_CAPS, program: true },
         Member { path: "tools/refs", name: "refs", caps: TOOL_CAPS, program: true },

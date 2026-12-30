@@ -7,6 +7,16 @@ namespace check
 priv struct Options {
     @cli.Command(help: "Stop after policy and compiler graph checks")
     quick: bool,
+    @cli.Command(help: "Run the quick checks and require zero lint findings")
+    fast: bool,
+    @cli.Command(help: "Repeat tests in changed files, alone and under load")
+    flaky: bool,
+    @cli.Command(help: "Compare the working tree with this revision (default HEAD)")
+    base: Option<str>,
+    @cli.Command(help: "Repeat one source file instead of discovering changes")
+    file: Option<str>,
+    @cli.Command(help: "Limit repeats to one fully qualified test name")
+    only: Option<str>,
     @cli.Command(help: "Show approved workspace members, dependencies and capabilities")
     graph: bool,
     @cli.Command(help: "Read a commit message instead of the repository")
@@ -121,8 +131,12 @@ priv fn blood_passes(args: Vec<str>) -> bool needs {
 
 /// The hooks stop after the local rules. The full run requires each independent verdict.
 priv fn run(o: Options) -> bool needs {
-    std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio
+    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio
 } fails { std.sys.IoError, std.sys.Nonzero, std.Malformed, std.json.Bad } {
+    if o.flaky { return repeat_changed(o)? }
+    if o.base.is_some() || o.file.is_some() || o.only.is_some() {
+        fail std.sys.io(.Invalid, "expected --flaky")
+    }
     let members = policy()
     if o.graph {
         std.sys.Stdio.write_out(diagram(members))?
@@ -150,6 +164,7 @@ priv fn run(o: Options) -> bool needs {
     std.sys.Stdio.write_out("our rules: ok\n")?
     if o.quick { return true }
     if !blood_passes(["lint"])? { return false }
+    if o.fast { return true }
     // Desktop tests launch the page process that a user would run and a hostile stand-in.
     for name in ["renderer", "isolation"] {
         if !blood_passes(["build", "$name.main", "-o", "out/$name"])? { return false }

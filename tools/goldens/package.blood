@@ -3,9 +3,9 @@ Package {
     name: "goldens"
     version: "0.0.1"
     entry: "goldens.main"
-    caps: [.Env, .Fs, .Process, .Stdio]
+    caps: [.Clock, .Env, .Fs, .Process, .Stdio]
     deps: [
-        Dep { name: "check", caps: [.Env, .Fs, .Process, .Stdio] }
+        Dep { name: "check", caps: [.Clock, .Env, .Fs, .Process, .Stdio] }
         Dep { name: "compositor", caps: [] }
         Dep { name: "display", caps: [] }
         Dep { name: "page", caps: [] }

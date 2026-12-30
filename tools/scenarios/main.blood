@@ -51,11 +51,38 @@ priv fn expect(root: str, args: Vec<str>, success: bool, needle: str) -> bool ne
     false
 }
 
+/// Exercise real seeded failures and pure successes outside the tracked test suite.
+priv fn repeat_fixture(root: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { std.sys.IoError } {
+    let file = "tools/check/sample_tests.blood"
+    let source = "namespace check\n"
+    source.push("test \"alternates\" (seed: u64) { assert seed % 2 == 0 }\n")
+    source.push("test \"steady\" { assert \"fixture\".starts_with(\"fix\") }\n")
+    std.sys.write_text("$root/$file", source)?
+    let cmd = std.sys.command("env")
+    cmd.cwd = root.clone()
+    cmd.args = [
+        "-u", "BLOOD_TOOLCHAIN_ACTIVE", "BLOOD_OFFLINE=1", "blood", "--frozen",
+        "run", "check.main", "--", "--flaky", "--file", file.clone(),
+    ]
+    cmd.timeout_ns = 300_000_000_000
+    let result = std.sys.Process.run_status(cmd)?
+    std.sys.Fs.remove("$root/$file")?
+    let log = result.stdout
+    if result.status == (.Code { code: 1 })
+        && log.contains("flaky: check.alternates: 10 passed, 10 failed, 0 timed out")
+        && log.contains("reliable: check.steady: 20 passed, 0 failed, 0 timed out")
+        && log.contains("'check.alternates' --seed 19") { return true }
+    std.sys.Stdio.eprintln("unexpected repeat results: $log${result.stderr}")
+    false
+}
+
 /// Check real policy, compiler-resolved calls, staged content and commit messages in isolation.
 priv fn run(root: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails {
     std.sys.IoError
 } {
     if !prepare(root)? { return false }
+    if !repeat_fixture(root)? { return false }
     let pre: Vec<str> = ["hook", "run", "pre-commit"]
     let message: Vec<str> = ["hook", "run", "commit-msg", "--", ".git/message"]
     if !expect(root, pre, true, "our rules: ok")? { return false }

@@ -3,5 +3,5 @@ Package {
     name: "check"
     version: "0.0.1"
     entry: "check.main"
-    caps: [.Env, .Fs, .Process, .Stdio]
+    caps: [.Clock, .Env, .Fs, .Process, .Stdio]
 }
