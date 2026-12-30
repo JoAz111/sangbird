@@ -1,5 +1,8 @@
 <p align="center">
-  <img src="assets/icon-256.png" width="128" alt="Sangbird's icon: an ampersand in blue and coral, woven into the shape of a bird">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/icon-dark.png">
+    <img src="assets/icon-light.png" width="128" alt="Sangbird's icon: an ampersand in blue and coral, woven into the shape of a bird">
+  </picture>
 </p>
 
 <h1 align="center">Sangbird</h1>

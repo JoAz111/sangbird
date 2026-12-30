@@ -49,7 +49,7 @@ priv fn holds(bytes: Vec<u8>, at: u64, wanted: Vec<u64>) -> bool {
 }
 
 test "a picture is let in by its place and its name" {
-    assert may_be_picture("assets/icon-256.png")
+    assert may_be_picture("assets/icon-light.png")
     assert may_be_picture("docs/images/window-dark.jpg")
     for path in ["docs/window.png", "app/desktop/icon.png", "assets/tool.bin", "assets.png"] {
         assert !may_be_picture(path)
