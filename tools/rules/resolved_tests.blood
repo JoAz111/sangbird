@@ -110,3 +110,16 @@ test "native sources and prebuilt libraries stay out of workspace packages" {
     assert inspect_path("platform/window/os.blood").is_empty()
     assert inspect_path("engine/js/README.md").is_empty()
 }
+
+/// The file decides, so a folder cannot publish a name through the package namespace.
+test "another package uses only what the root folder declares" {
+    let from = Member { path: "app/shop", name: "shop", deps: ["js"] }
+    let to = Member { path: "engine/js", name: "js" }
+    for (file, rule) in [("engine/js/lib.blood", Option<Rule>.None),
+        ("engine/js/lexer/input.blood", Option<Rule>.Some(.PrivateNamespace))] {
+        let target = Symbol {
+            name: "js.scan", kind: "fn", file: file.clone(), sig: "pub fn scan()"
+        }
+        assert boundary(from, to, target) == rule
+    }
+}

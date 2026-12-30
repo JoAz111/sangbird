@@ -76,6 +76,19 @@ test "the source tree agrees with the reviewed workspace" {
     assert wrong == expected
 }
 
+/// A folder may group a package's files without making a namespace of its own.
+test "a file in a folder keeps the package namespace or extends it by every folder" {
+    let m = Member { path: "engine/js", name: "js" }
+    let path = "engine/js/lexer/numbers/digits.blood"
+    for name in ["js", "js.lexer.numbers"] {
+        assert belongs(source(path, "namespace $name\n"), m)
+    }
+    for name in ["js.lexer", "js.numbers", "js.digits", "lexer", "jsx", "js.lexer.numbers.digits"] {
+        assert !belongs(source(path, "namespace $name\n"), m)
+    }
+    assert !belongs(source("engine/js/digits.blood", "namespace js.lexer\n"), m)
+}
+
 /// Neither the absence of a cap list nor a local FFI declaration is equivalent to caps: [].
 test "a pure package must explicitly deny host access" {
     let expected: Vec<Finding> = [Finding { rule: .Authority, path: "engine/js/package.blood" }]

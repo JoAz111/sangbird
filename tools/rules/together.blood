@@ -37,21 +37,22 @@ priv fn owner(path: str, members: Vec<Member>) -> Option<u64> {
     index
 }
 
-/// Require one namespace, rooted at the package and extended by each directory below it.
+/// Require one namespace: the package's own, or that extended by every folder down to the file.
 priv fn belongs(s: Source, m: Member) -> bool {
     let relative: str = s.path[m.path.len() + 1..].clone()
     let parts = relative.split("/")
-    let expected = "namespace ${m.name}"
+    let own = "namespace ${m.name}"
+    let extended = own.clone()
     for i in 0..parts.len() - 1 {
         if !identifier(parts[i]) { return false }
-        expected.push(".${parts[i]}")
+        extended.push(".${parts[i]}")
     }
     let file = parts[parts.len() - 1]
     if !identifier(file[..file.len() - 6]) { return false }
     let seen = false
     for line in s.code.lines() {
         if line.trim().is_empty() { continue }
-        if !seen && line.trim() != expected { return false }
+        if !seen && line.trim() != own && line.trim() != extended { return false }
         if seen && line.trim_start().starts_with("namespace ") { return false }
         seen = true
     }

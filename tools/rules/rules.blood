@@ -104,7 +104,7 @@ pub fn Rule.advice(rule: Rule) -> str {
         .UnknownPackage => "every Blood file must have exactly one registered package"
         .BadWorkspace => "match workspace.blood, package names and paths to policy.blood"
         .BadPlan => "check the proposed packages and include each active product dependency"
-        .WrongNamespace => "use the package namespace followed by the subdirectory names"
+        .WrongNamespace => "use the package namespace, alone or followed by every folder name"
         .Dependency => "unapproved dependency. Check the direct edges in policy.blood"
         .Cycle => "package dependency cycle. Move shared data to a leaf package"
         .PrivateNamespace => "call the package root API. Subnamespaces are internal"

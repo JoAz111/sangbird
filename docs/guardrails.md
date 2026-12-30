@@ -21,7 +21,8 @@ run covers the development tools. The product graph is still a proposal.
 To add a package, settle its inputs, outputs, resource limits and test cases first. Review the
 proposed edges. Add the first implementation and test, workspace member, manifest and policy
 row together. Keep helpers under a named subject; callers outside a package can use only its
-root API. Use the folder names as child namespaces. Keep `caps: []` explicit on pure packages
+root API. A file in a folder keeps the package namespace or extends it by every folder name;
+either way other packages cannot use it. Keep `caps: []` explicit on pure packages
 and grants. Review each new external dependency separately.
 
 ## What runs
