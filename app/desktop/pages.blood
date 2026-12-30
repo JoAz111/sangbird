@@ -93,6 +93,8 @@ priv struct Source {
 }
 
 priv struct Card {
+    held: u8 = 0
+    clicks: u32 = 0
     viewport: u64 = 1
     reported_url: str = ""
     loading: bool = false

@@ -50,11 +50,26 @@ pub enum Cursor { Arrow, Hand, Text, Crosshair }
 @derive(Copy, Eq)
 pub enum Phase { None, Begin, Change, End, Cancel, Momentum }
 
+/// Keep subpixel distances and the gesture identity until Hub serialization.
+@derive(Copy)
+pub struct Wheel {
+    pub x: u64
+    pub y: u64
+    pub dx: f64 = 0.0
+    pub dy: f64 = 0.0
+    pub phase: Phase = .None
+    pub precise: bool
+    pub modifiers: u8 = 0
+    pub time_ns: u64 = 0
+}
+
 /// Navigation references an already authorized target. Tick advances offline page time.
 pub enum Command {
     Open(Size), Close, Navigate(str), Back, Forward, Reload, Stop,
     Resize { size: Size, viewport: u64 }, Visible(bool), Focus(bool),
-    Mouse { kind: Button, x: u64, y: u64, buttons: u8, modifiers: u8 },
+    Mouse { kind: Button, x: u64, y: u64, buttons: u8, modifiers: u8,
+        button: u8 = 0, clicks: u32 = 1 },
+    Wheel(Wheel),
     Scroll { dx: i64, dy: i64, phase: Phase },
     Key { code: u16, down: bool, modifiers: u8, repeat: bool },
     Text { marked: bool, text: str, start_utf16: i32, length_utf16: i32 },
@@ -111,7 +126,7 @@ pub layer Isolated: Engine {
                 if !offline_size(size) { fail .Unsupported }
                 .Write(.Resize { width: size.width, height: size.height })
             }
-            .Mouse { kind, x, y, buttons, modifiers } => {
+            .Mouse { kind, x, y, buttons, modifiers, .. } => {
                 if kind != .Click || buttons != 1 || modifiers != 0 { fail .Unsupported }
                 .Write(.Input { x, y })
             }
@@ -163,8 +178,11 @@ priv fn valid_command(command: Command) -> bool {
         .Navigate(url) => valid_url(url)
         .Find(text) => text.len() <= 1024 && printable(text)
         .Zoom(step) => step >= -1 && step <= 1
-        .Mouse { x, y, buttons, modifiers, .. } =>
-            x < 8192 && y < 8192 && buttons < 8 && modifiers < 16
+        .Mouse { x, y, buttons, modifiers, button, clicks, .. } =>
+            x < 8192 && y < 8192 && buttons < 8 && modifiers < 16 &&
+            (button == 0 || button == 1 || button == 2 || button == 4) && clicks <= 2147483647
+        .Wheel(w) => w.x < 8192 && w.y < 8192 && w.modifiers < 16 &&
+            w.dx.abs() <= 1e10 && w.dy.abs() <= 1e10
         .Key { modifiers, .. } => modifiers < 16
         .Text { text, length_utf16, .. } =>
             text.len() <= TEXT_BYTES_MAX && length_utf16 >= 0 && !text.contains("\0")

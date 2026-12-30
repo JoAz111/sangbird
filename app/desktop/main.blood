@@ -172,6 +172,8 @@ priv fn ready(mut writer: browser_navigation.State, mut ids: navigation.Routes,
 priv struct Options {
     @cli.Command(help: "Run the local 1440x900 Retina Hub benchmark")
     speed: bool = false,
+    @cli.Command(help: "Vertical web scroll distance in percent (50 to 300)")
+    scroll_percent: u64 = 100,
     @cli.Command(help: "Use the experimental offline Blood renderer")
     offline: bool,
     @cli.Command(help: "Open a local .html document or HTTP test server on 127.0.0.1:1024–65535")
@@ -215,13 +217,13 @@ priv fn turn(mut s: State, mut runner: ui.app.Runner<ui.app.Main, Msg>,
     mut ids: navigation.Routes) -> bool needs {
     ui.WindowHost, std.sys.Fs, std.sys.Clock, std.sys.Net
 } {
-    let running = runner.next(
+    let running = if s.installed_hub { web_turn(mut s, mut runner) } else { runner.next(
         mut s, window, { _, state, mut v => draw(state, mut v) },
         { mut state, move msg, mut cmds =>
             state.now_ms = std.sys.Clock.now() / 1000000
             on(mut state, move msg, mut cmds)
         },
-    )
+    ) }
     if !running { return false }
     if s.view.bar.is_none() { s.return_focus = window_focus(mut runner) }
     run_timers(mut s, runner.now_ns() / 1000000)
@@ -362,6 +364,10 @@ pub fn main() -> u8 {
     } {
         try {
             let options = cli.parse<Options>(std.os.args())?
+            if !valid_scroll(options.scroll_percent) {
+                std.sys.Stdio.eprintln("--scroll-percent must be between 50 and 300")
+                return 2
+            }
             let input = options.input ?? ""
             let web = input.starts_with("https://") || input.starts_with("http://")
             let local = input.starts_with("http://127.0.0.1:")

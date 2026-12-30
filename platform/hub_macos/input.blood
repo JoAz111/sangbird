@@ -22,6 +22,12 @@ pub struct Pointer {
     pub x: u32
     pub y: u32
     pub dy: f64 = 0.0
+    pub dx: f64 = 0.0
+    pub phase: u8 = 0
+    pub precise: bool = true
+    pub button: u8 = 1
+    pub held: u8 = 0
+    pub clicks: u32 = 1
     pub modifiers: u32 = 0
 }
 
@@ -42,15 +48,17 @@ priv fn mouse(mut data: Vec<u8>, event: Pointer, id: u64) {
         data.push_u32_le(event.x)
         data.push_u32_le(event.y)
     }
-    data.push(if event.kind <= 1 { 1u8 } else { 0u8 })
-    data.push(if event.kind == 0 { 1u8 } else { 0u8 })
+    data.push(if event.kind <= 1 { event.button } else { 0u8 })
+    data.push(if event.kind == 0 { event.held | event.button } else { event.held })
     data.push_u32_le(event.modifiers)
-    data.push_u64_le(0)
+    let factor = if event.precise { 3.0 } else { 1.0 }
+    data.push_u64_le(std.f64.to_bits(event.dx))
     data.push_u64_le(std.f64.to_bits(event.dy))
-    data.push_u64_le(0)
-    data.push_u64_le(std.f64.to_bits(event.dy*3.0))
-    data.push_bytes([1u8, 0])
-    data.push_u32_le(if event.kind <= 1 { 1u32 } else { 0u32 })
+    data.push_u64_le(std.f64.to_bits(event.dx*factor))
+    data.push_u64_le(std.f64.to_bits(event.dy*factor))
+    data.push(if event.precise { 1u8 } else { 0u8 })
+    data.push(event.phase)
+    data.push_u32_le(if event.kind <= 1 { event.clicks } else { 0u32 })
     data.push(0)
     data.push_u64_le(id)
     data.push_bytes([0u8, 0, 0, 0, 0])

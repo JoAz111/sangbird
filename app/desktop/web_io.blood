@@ -96,14 +96,30 @@ priv fn web_command(p: hub_macos.Ports, mut tab: WebTab, move cmd: views.Command
             let event = hub_macos.Pointer { kind: 5, x, y, dy: dy.to_f64() }
             return pointer(p, mut tab, event)
         }
-        .Mouse { kind, x, y, .. } => {
+        .Wheel(w) => {
+            let phase: u8 = match w.phase {
+                .None => 0
+                .Begin | .Change => 1
+                .Momentum => 2
+                .End | .Cancel => 3
+            }
+            return pointer(p, mut tab, hub_macos.Pointer {
+                kind: 5, x: (w.x.to_f64()*ratio).to_u32(), y: (w.y.to_f64()*ratio).to_u32(),
+                dx: w.dx, dy: w.dy, precise: w.precise, phase, modifiers: w.modifiers.to_u32()
+            })
+        }
+        .Mouse { kind, x, y, buttons, modifiers, button, clicks } => {
             let event = hub_macos.Pointer {
-                kind: 0, x: (x.to_f64()*ratio).to_u32(), y: (y.to_f64()*ratio).to_u32()
+                kind: 0, x: (x.to_f64()*ratio).to_u32(), y: (y.to_f64()*ratio).to_u32(),
+                button, clicks, held: buttons, modifiers: modifiers.to_u32()
             }
             if kind == .Click {
+                event.button = 1
                 if !pointer(p, mut tab, event) { return false }
                 event.kind = 1
-            } else { event.kind = 2 }
+                event.held = 0
+            } else if kind == .Move { event.kind = 2 }
+            else if kind == .Up { event.kind = if clicks == 0 { 4u8 } else { 1u8 } }
             return pointer(p, mut tab, event)
         }
         .Key { code, down, modifiers, repeat } => {
@@ -118,6 +134,17 @@ priv fn web_command(p: hub_macos.Ports, mut tab: WebTab, move cmd: views.Command
         _ => editing_command(mut tab, command) ?? return false
     }
     hub_macos.send(p, bytes)
+}
+
+/// Submit input on established routes before draining any incoming GPU work.
+priv fn send_before_paint(mut s: State, p: hub_macos.Ports, mut tabs: Vec<WebTab>)
+    needs { hub_macos.Mach, views.Engine, std.sys.Fs } {
+    for i in 0..tabs.len() {
+        if tabs[i].crashed || !tabs[i].visible || !tabs[i].started { continue }
+        let pane = mounted_pane(s, tabs[i].route) ?? continue
+        if !views.queued(s.cards[pane].queue) { continue }
+        if !update_web(mut s, p, mut tabs[i]) { publish_web(mut s, mut tabs[i], .Crash) }
+    }
 }
 
 /// Reconcile visibility, focus and device scale even when the CSS bounds are unchanged.

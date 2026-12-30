@@ -1,0 +1,109 @@
+/// Exercise the same focused UI event adapter as the installed window.
+namespace desktop
+
+test "drag retains the primary button and count until release" {
+    let s = start(.None)
+    s.installed_hub = true
+    s.cards.push(Card { endpoint: .Some(channel.Route { renderer: 1, document: 1 }) })
+    web_input(mut s, 0, .Mouse {
+        kind: .Down, button: 1, buttons: 1, x: 5, y: 9, clicks: 2, modifiers: 0
+    })
+    web_input(mut s, 0, .Mouse { kind: .Move, buttons: 0, x: 20, y: 9, modifiers: 0 })
+    web_input(mut s, 0, .Mouse { kind: .Up, button: 1, buttons: 0, x: 20, y: 9, modifiers: 0 })
+    assert s.cards[0].queue.take_first() is .Some(.Mouse { kind: .Down, clicks: 2, .. })
+    assert s.cards[0].queue.take_first() is .Some(.Mouse { kind: .Move, buttons: 1, .. })
+    assert s.cards[0].queue.take_first() is .Some(.Mouse { kind: .Up, buttons: 0, clicks: 2, .. })
+}
+
+test "wheel end is never coalesced across finger and momentum" {
+    let q = views.commands()
+    for phase in [views.Phase.Change, .End, .Momentum, .End] {
+        assert q.enqueue(.Wheel(views.Wheel { x: 10, y: 30, phase, precise: true }))
+    }
+    for phase in [views.Phase.Change, .End, .Momentum, .End] {
+        let .Some(.Wheel(w)) = q.take_first() else { fail views.Failure.Invalid }
+        assert w.phase == phase
+    }
+}
+
+test "runner retains momentum from the host event through the input probe" {
+    provide { std.sys.Host, std.Unsafe, ui.WindowHost } {
+        let s = start(.None)
+        s.installed_hub = true
+        s.scroll_percent = 150
+        let r = ui.app.Runner.open_headless<ui.app.Main, Msg>(.Retina2x)
+        defer r.close()
+        r.set_idle_wait_ms(0)
+        let ids = navigation.Routes.open()
+        defer navigation.Routes.dispose(move ids)
+        assert turn(mut s, mut r, mut ids)
+        assert turn(mut s, mut r, mut ids)
+        let mods = ui.engine.pack_wheel_mods(ui.Mods {}, .None, .Changed, true)
+        let posted = false
+        let _ = r.with_window(ui.app.MAIN) { mut w =>
+            posted = w.post_event(3, 0, 800*16, 300*16) && w.post_event(6, mods, 0, -1)
+        }
+        assert posted
+        assert turn(mut s, mut r, mut ids)
+        let found = false
+        for _ in 0..views.COMMANDS_MAX {
+            let cmd = s.cards[0].queue.take_first() ?? break
+            if cmd is .Wheel(w) {
+                assert w.phase == .Momentum
+                assert w.dy == 0.09375
+                assert w.x > 400
+                assert w.y < 300
+                found = true
+            }
+        }
+        assert found
+    }
+}
+
+test "momentum retains its phase, timestamp and vertical fractional distance" {
+    let s = start(.None)
+    s.installed_hub = true
+    s.cards.push(Card { endpoint: .Some(channel.Route { renderer: 1, document: 1 }) })
+    s.scroll_percent = 150
+    s.gesture = .Momentum
+    web_input(mut s, 0, .Wheel(views.Wheel {
+        x: 9, y: 8, dx: 0.03125, dy: -0.125, time_ns: 73, precise: true
+    }))
+    let .Some(.Wheel(w)) = s.cards[0].queue.take_first() else { fail views.Failure.Invalid }
+    assert w.phase == .Momentum
+    assert w.dy == -0.1875
+    assert w.dx == 0.03125
+    assert w.time_ns == 73
+}
+
+test "slow finger deltas reach the wire without whole pixel truncation" {
+    let s = start(.None)
+    s.installed_hub = true
+    s.cards.push(Card { endpoint: .Some(channel.Route { renderer: 1, document: 1 }) })
+    s.scroll_percent = 50
+    s.gesture = .Change
+    for _ in 0..16 {
+        web_input(mut s, 0, .Wheel(views.Wheel { x: 5, y: 4, dy: 0.0625, precise: true }))
+    }
+    let .Some(.Wheel(w)) = s.cards[0].queue.take_first() else { fail views.Failure.Invalid }
+    assert w.dy == 0.5
+    assert s.cards[0].queue.take_first().is_none()
+    assert !valid_scroll(49)
+    assert valid_scroll(50)
+    assert valid_scroll(300)
+    assert !valid_scroll(301)
+}
+
+test "press and release preserve the document position below the toolbar" {
+    let e = ui.InputEvent {
+        kind: .Down { button: .Left, clicks: 2 }, x: 51.0, y: 93.0,
+        rect: ui.Rect { x: 0.0, y: 0.0, w: 500.0, h: 400.0 }, mods: ui.Mods {}, time_ns: 1
+    }
+    assert web_event(0, e, 30.0) is .Some(.WebInput {
+        command: .Mouse { kind: .Down, buttons: 1, x: 51, y: 63, .. }, ..
+    })
+    e.kind = .Up { button: .Left }
+    assert web_event(0, e, 30.0) is .Some(.WebInput {
+        command: .Mouse { kind: .Up, x: 51, y: 63, .. }, ..
+    })
+}

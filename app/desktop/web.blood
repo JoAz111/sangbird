@@ -148,6 +148,7 @@ priv fn reply(mut tabs: Vec<WebTab>, data: [u8], mut ready: bool, p: hub_macos.P
 /// Cap packet handling separately from user input to give AppKit a turn under load.
 priv fn web_pump(mut s: State, p: hub_macos.Ports, mut tabs: Vec<WebTab>, mut ready: bool,
     wake: ui.FdWake) -> bool needs { hub_macos.Mach, views.Engine, std.sys.Fs, ui.WindowHost } {
+    if ready { send_before_paint(mut s, p, mut tabs) }
     for _ in 0..views.EVENTS_PER_TURN {
         let packet = hub_macos.receive(p, 0) ?? return false
         let .Some(msg) = move packet else { break }
@@ -253,6 +254,7 @@ priv fn web_window(options: Options) -> u8 needs {
     defer dir.close_quiet()
     let root = std.sys.Fs.resolve(dir.path()) ?? return 2
     let s = start(.None)
+    s.scroll_percent = options.scroll_percent
     s.installed_hub = true
     if options.input is .Some(url) {
         if window_url(s, url).is_none() { return 2 }

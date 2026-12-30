@@ -1,6 +1,9 @@
 /// Convert focused Blood control events to portable view commands.
 namespace desktop
 
+/// Range is checked before any browser child is started.
+priv fn valid_scroll(percent: u64) -> bool { percent >= 50 && percent <= 300 }
+
 /// KeyCode.h uses the virtual key values for navigation and editing.
 priv fn web_key(key: ui.KeyIn) -> Option<u16> {
     let code: u16 = match key {
@@ -29,17 +32,14 @@ priv fn web_event(pane: u64, event: ui.InputEvent, h: f32) -> Option<Msg> {
     if event.mods.opt { modifiers += 1 }
     if event.mods.ctrl { modifiers += 2 }
     if event.mods.shift { modifiers += 4 }
+    if event.mods.cmd { modifiers += 8 }
+    if event.kind is .Down { .. } | .Up { .. } | .Move | .Wheel { .. } | .Cancel {
+        return pointing(pane, event, h, modifiers)
+    }
     if event.mods.cmd { return .None }
     let command: views.Command = match event.kind {
         .Text { text } => text_command(text, false) ?? return .None
         .Composing { text, .. } => text_command(text, true) ?? return .None
-        .Move => {
-            if event.y < h || event.x < 0.0 || event.x >= 8192.0 || event.y >= 8192.0 {
-                return .Some(.WebLeave)
-            }
-            .Mouse { kind: .Move, x: event.x.to_u64(), y: (event.y-h).to_u64(),
-                buttons: 0, modifiers }
-        }
         .Leave => return .Some(.WebLeave)
         .Key { key, repeat } => {
             let code = web_key(key) ?? return .None
@@ -54,10 +54,76 @@ priv fn web_event(pane: u64, event: ui.InputEvent, h: f32) -> Option<Msg> {
     .Some(.WebInput { pane, command: move command })
 }
 
+/// LibWebCommon/UIEvents/MouseButton.h uses bit masks, including for a changed button.
+priv fn mask(button: ui.Button) -> u8 {
+    match button { .Left => 1, .Right => 2, .Middle => 4 }
+}
+
+/// Keep captured releases outside the card. A fresh press must hit the document.
+priv fn pointing(pane: u64, e: ui.InputEvent, h: f32, modifiers: u8) -> Option<Msg> {
+    if !e.x.is_finite() || !e.y.is_finite() { return .None }
+    if e.y < h && (e.kind is .Wheel { .. } | .Down { .. }) { return .None }
+    let x = e.x.max(0.0).min(8191.0).to_u64()
+    let y = (e.y-h).max(0.0).min(8191.0).to_u64()
+    let command: views.Command = match e.kind {
+        .Wheel { dx, dy, precise } => {
+            if dx.abs() > dy.abs() { return .Some(.Swipe(dx)) }
+            .Wheel(views.Wheel {
+                x, y, dx: dx.to_f64(), dy: dy.to_f64(), precise, modifiers, time_ns: e.time_ns
+            })
+        }
+        .Down { button, clicks } => .Mouse {
+            kind: .Down, x, y, button: mask(button), buttons: mask(button), clicks, modifiers
+        }
+        .Up { button } => .Mouse {
+            kind: .Up, x, y, button: mask(button), buttons: 0, modifiers
+        }
+        .Cancel => .Mouse { kind: .Up, x, y, buttons: 0, modifiers, clicks: 0 }
+        .Move => .Mouse { kind: .Move, x, y, buttons: 0, modifiers, clicks: 0 }
+        _ => return .None
+    }
+    .Some(.WebInput { pane, command: move command })
+}
+
 /// Bound the source before it can address a pane that was removed this turn.
 priv fn web_input(mut s: State, pane: u64, move command: views.Command) {
     if !s.installed_hub || pane >= s.cards.len() { return }
-    if command is .Mouse { .. } { s.pointer_pane = .Some(pane) }
+    if command is .Wheel(raw) {
+        let w = raw
+        w.phase = s.gesture
+        w.dy *= s.scroll_percent.to_f64()/100.0
+        enqueue(mut s.cards[pane], .Wheel(w))
+        return
+    }
+    if command is .Mouse { kind, x, y, button, clicks, modifiers, .. } {
+        s.pointer_pane = .Some(pane)
+        let held = s.cards[pane].held
+        let changed = button
+        if kind == .Down {
+            let p = s.snap.space
+            if p.focused_pane != .None && pane < p.panes.len() {
+                act(mut s, .Select { item: p.panes[pane].item })
+            }
+            held = held | button
+            s.cards[pane].clicks = clicks
+        }
+        if kind == .Up {
+            if button == 0 {
+                if held == 0 { return }
+                changed = held
+                held = 0
+            } else {
+                held = held & (7-button)
+                s.tools.popup_until = s.now_ms+1000
+            }
+        }
+        s.cards[pane].held = held
+        let count = if clicks == 0 { 0u32 } else { s.cards[pane].clicks }
+        enqueue(mut s.cards[pane], .Mouse {
+            kind, x, y, buttons: held, button: changed, clicks: count, modifiers
+        })
+        return
+    }
     enqueue(mut s.cards[pane], move command)
 }
 

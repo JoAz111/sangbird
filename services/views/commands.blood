@@ -23,6 +23,18 @@ pub fn Commands.enqueue(mut q: Commands, move cmd: Command) -> bool {
     for back in 0..count {
         let i = count - back - 1
         match q.items[i] {
+            .Wheel(old) => {
+                let .Wheel(next) = cmd else { break }
+                if old.phase != next.phase || old.precise != next.precise ||
+                    old.modifiers != next.modifiers || old.x != next.x || old.y != next.y ||
+                    !(old.phase is .None | .Change | .Momentum) { break }
+                let merged = next
+                merged.dx += old.dx
+                merged.dy += old.dy
+                if merged.dx.abs() > 1e10 || merged.dy.abs() > 1e10 { break }
+                q.items[i] = .Wheel(merged)
+                return true
+            }
             .Mouse { kind: .Move, .. } => {
                 if !(cmd is .Mouse { kind: .Move, .. }) { break }
                 q.items[i] = move cmd
