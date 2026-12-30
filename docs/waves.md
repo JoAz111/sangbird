@@ -1,6 +1,6 @@
 # Browser build waves and checkpoint ledger
 
-Living tracker for parallel implementation waves on `browser-blood`. Update this ledger at
+Living tracker for parallel implementation waves on Sangbird (called `browser-blood` until wave 4). Update this ledger at
 every wave boundary and worker audit. Record only verified evidence from executed commands
 and source inspections.
 
@@ -205,6 +205,22 @@ tracks were rescoped on 2026-12-30. At most seven workers run, with one build jo
 | 3I.3 | Cra's command bar, ranking rules and default shortcuts | Merged |
 | 3I.4 | Closer match with Cra, page toolbar, favicons, motion, dragging | Merged. Favicons wait for page processes to send them |
 | 3I.5 | Smooth at 120 Hz with 200 tabs, nothing running at rest, exact motion, welcome page | Paused in step 1 |
+
+## Wave 4: Sangbird on Ladybird's engine
+
+Direction set on 2026-12-30, see [Building on Ladybird](ladybird.md). Our own engine becomes an experiment.
+Work on it is paused, and the checkpoint below stays as its record.
+
+| Task | What | State |
+|---|---|---|
+| 4A | Build the pinned Ladybird on GitHub's Macs, resumable, and keep the app | Workflow written, no successful run yet |
+| 4B | One engine service with three layers: Ladybird, our own engine, a scripted one for tests | Not started |
+| 4C | Bridge: one website in the Sangbird window, with input, scrolling, title and navigation | Waits for 4A |
+| 4D | Merge typing in pages (`wip/isolation`) and the faster sidebar (`wip/shell`) if the window still needs them | Not started |
+| 4E | Downloads, permissions, dialogs, find, zoom, sign-in, following Cra's checklist | Waits for 4C |
+| 4F | Extension buttons, popups and prompts | Waits for 4C |
+
+The `wip/*` branches named below exist only on the maintainer's Mac and are not published.
 
 **Checkpoint, 2026-12-30 14:35. All work is paused.**
 

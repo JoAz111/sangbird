@@ -111,14 +111,20 @@ priv fn measure_window(stress: bool) needs {
         let start = std.sys.Clock.now()
         assert start - begin < 10000000000
         if i == 5 {
+            if stress {
+                assert s.cards[1].pending.is_some()
+                assert s.cards[2].pending.is_some()
+            }
             assert inject(mut r, mut s, .Wheel { x: x.to_f32(), y: 250.0, dy: 800.0 })
         }
         r.invalidate(ui.app.MAIN)
         assert turn(mut s, mut r, mut ids)
         let _ = pump(mut s, mut ids, mut pool, "./out/renderer")
         samples.push(std.sys.Clock.now() - start)
-        if s.cards[1].pending.is_some() && s.cards[2].pending.is_some() {
-            overlap += 1
+        if s.cards[1].pending.is_some() {
+            if s.cards[2].pending.is_some() { overlap += 1 }
+            // The memory limit may end the allocator within a few frames. The endless script
+            // runs longer, so a scroll that waited for either page is still caught here.
             if i > 5 && !scrolled { scrolled = pixel(pixels(mut r), x, 250) == 0x0000ffff }
         }
     }

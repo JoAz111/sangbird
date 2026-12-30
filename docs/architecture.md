@@ -2,6 +2,10 @@
 
 Plan · 30 December 2026 · [Blood 0.0.25](../workspace.blood)
 
+> **Superseded in part.** Sangbird now uses Ladybird's engine for real websites. See
+> [Building on Ladybird](ladybird.md). This document still describes our own experimental engine
+> and the package rules.
+
 **Decision: implement the browser in Blood, including our own JavaScript engine.** This covers
 the shell, web algorithms, graphics, storage, networking, bindings, test drivers and generators.
 Use Blood libraries where they meet the same rule. No embedded browser, external script VM,

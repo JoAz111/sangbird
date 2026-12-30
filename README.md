@@ -1,58 +1,51 @@
-# browser-blood
+# Sangbird
 
-An independent browser planned in [Blood](https://github.com/anomalyco/blood), including
-its JavaScript engine. The macOS shell follows [Cra](docs/shell.md). The web engine,
-script VM and shell will share no executable code with the reference browsers.
+A Mac browser with an Arc-style sidebar, written in [Blood](https://github.com/anomalyco/blood)
+and built on the engine of [Ladybird](https://ladybird.org).
 
-**Current stage: architecture and development tools.** There is no browser executable yet.
-The first proposed integration is an [offline HTML document](docs/first-page.md) whose
-script changes the DOM, queues microtasks and changes the rendered output.
+> **Early development.** Sangbird cannot open websites yet. The window works with local pages.
+> Do not use it for anything private.
 
-| Start here | What to look for |
+| Part | State |
 |---|---|
-| [Architecture](docs/architecture.md) | Ownership, package graph, navigation, resource limits and implementation order |
-| [Blood inventory](docs/blood.md) and [measurements](docs/blood-probes.md) | Standard library, all 116 catalog packages, reuse decisions and conformance gaps |
-| [JavaScript](docs/javascript.md) | Standalone interpreter, garbage collection, bindings and Test262 |
-| [Desktop shell](docs/shell.md) | Cra layout, shortcuts, session semantics and regression cases |
-| [References](references/README.md) | Local specifications, WPT, Test262, Cra, Firefox, Chromium, V8, WebKit and Ladybird |
-| [Guardrails](docs/guardrails.md) | Development workflow, compiler comparison, negative controls and limits |
+| **Window**, in Blood | Sidebar, spaces, command bar and page toolbar, modelled on [Cra](docs/shell.md) |
+| **Ladybird engine** | [Planned connection](docs/ladybird.md). It will load and run real websites |
+| **Our own engine**, in Blood | An experiment that draws local pages in sandboxed processes. It stays as a testbed |
 
-## Check a change
+Sangbird is an independent project. It is not affiliated with Ladybird, Arc or Cra.
 
-Use Git and [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25).
-From the repository root, set up the hooks and fetch the one locked tool dependency once:
+## Run it
+
+You need a Mac with Apple silicon, Git and
+[Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25).
 
 ```sh
+git clone https://github.com/JoAz111/sangbird.git
+cd sangbird
 export PATH="$HOME/.blood/bin:$PATH"
-git config --local core.hooksPath .githooks
 blood pkg fetch --frozen
+blood --frozen build renderer.main -o out/renderer
+blood --frozen build desktop.main -o out/desktop
+./out/desktop
 ```
 
-Run the same gate locally and in CI. The research checkouts are optional.
+Open a local page with `./out/desktop --input page.html`. Try ⌘T for the command bar,
+⇧⌘D for the page toolbar and ⌘S for the sidebar.
 
-```sh
-BLOOD_OFFLINE=1 BLOOD_JOBS=2 BLOOD_THREADS=2 nice -n 15 blood --frozen run check.main
-```
+## Change it
 
-Use `blood --frozen run check.main -- --graph` for the active package list and
-`blood --frozen run check.main -- --quick` for the pre-commit policy and compiler checks.
-See [AGENTS.md](AGENTS.md) for working conventions and [NOTICE.md](NOTICE.md) for attribution.
+[CONTRIBUTING.md](CONTRIBUTING.md) explains the checks. Good places to start reading:
 
-## Look something up
+| Document | What it covers |
+|---|---|
+| [Building on Ladybird](docs/ladybird.md) | What we use, what we write in Blood and in which order |
+| [Shell](docs/shell.md) | Layout, shortcuts, motion and how we compare with Cra |
+| [Isolation](docs/isolation.md) | What a page process may do and how that is tested |
+| [Architecture](docs/architecture.md) | Packages and boundaries of our own engine |
+| [Work log](docs/waves.md) | What was built, measured, rejected and left open |
+| [References](references/README.md) | Specifications, tests and other browsers to look things up in |
 
-```sh
-blood --frozen run refs.main -- --fetch --only specs
-blood --frozen run refs.main -- --spec dom
-blood --frozen run refs.main -- --fetch --only cra
-git -C references/src/cra grep -n 'struct SidebarPresentation' -- Packages
-blood --frozen run refs.main -- --fetch --only wpt
-BLOOD_OFFLINE=1 nice -n 15 blood --frozen run refs.main -- --probe-url
-```
+## Licence
 
-`--fetch` without `--only` populates all 92 checkouts. `--verify` checks the installed
-revisions offline. See the [source map](references/README.md#implementation-map) for
-paths by subsystem and how to read additional files at the pinned commit.
-
-`--probe-url` compares Blood's URL parser with five pinned WPT datasets. Success means the
-[measured results](docs/blood-probes.md) are unchanged, including **207 hostnames accepted
-in error**. Live navigation stays disabled.
+[BSD 2-Clause](LICENSE), like Ladybird. [NOTICE.md](NOTICE.md) lists the work we adapted
+and the few files under other licences.

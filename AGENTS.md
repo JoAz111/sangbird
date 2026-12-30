@@ -1,4 +1,8 @@
-# Working on browser-blood
+# Working on Sangbird
+
+**Direction since 30 December 2026:** Sangbird is a Blood browser window on Ladybird's engine.
+Read [Building on Ladybird](docs/ladybird.md) first. Our own engine under `engine/` is an
+experiment. The rules below apply to all Blood code. Foreign code belongs only in the bridge.
 
 Read [the architecture](docs/architecture.md) before changing package boundaries, and check
 [the wave checkpoint ledger](docs/waves.md) for active tracks and completed milestones.
@@ -35,7 +39,7 @@ The [first offline document](docs/first-page.md) describes the baseline integrat
 ## Design and review
 
 - Write the browser, [JS engine](docs/javascript.md), shell, generators and test drivers
-  in Blood. No embedded engine or native fallback. Inspect manifest grants, transitive
+  in Blood. The approved exception is the Ladybird bridge. Inspect manifest grants, transitive
   dependencies and link inputs even for a package with `caps: []`.
 - The browser owns policy and session state, each renderer its documents and script state,
   services their external resources. Keep host access out of browser, engine and protocol
