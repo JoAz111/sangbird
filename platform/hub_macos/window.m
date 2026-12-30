@@ -7,6 +7,100 @@
 #import <QuartzCore/QuartzCore.h>
 #include <fcntl.h>
 #include <unistd.h>
+#include <dirent.h>
+#include <sys/file.h>
+#include <sys/stat.h>
+#include <removefile.h>
+#include <signal.h>
+
+// A marker binds both directories to their identities. Never infer ownership
+// from a basename alone, or collect unmarked legacy Blood temporary trees.
+struct SBLease {
+    uint64_t version, directory, data, device;
+    int32_t owner, hub;
+};
+static const uint64_t version = 0x53424855424c0001ULL;
+static const char marker[] = ".sangbird-lease";
+static const int directoryFlags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
+
+// Reject foreign owners and any directory writable by other users.
+static bool privateDirectory(int fd, struct stat *st) {
+    return fstat(fd,st)==0 && S_ISDIR(st->st_mode) && st->st_uid==geteuid() &&
+        !(st->st_mode & 0077);
+}
+
+// PID reuse or a permission error defers collection. Signal zero only tests existence.
+static bool gone(pid_t pid) {
+    return pid > 1 && kill(pid, 0) == -1 && errno == ESRCH;
+}
+
+// Never walk paths outside the locked directory. A missing, substituted or
+// linked marker, or a changed profile inode, leaves the candidate untouched.
+static void collect(int parent, const char *name) {
+    int dir = openat(parent, name, directoryFlags);
+    if (dir < 0) return;
+    int fd = openat(dir, marker, O_RDONLY|O_NONBLOCK|O_CLOEXEC|O_NOFOLLOW|O_EXLOCK);
+    struct stat st, key, data;
+    struct SBLease lease;
+    if (fd >= 0 && privateDirectory(dir,&st) && !fstat(fd,&key) && S_ISREG(key.st_mode) &&
+        key.st_uid == geteuid() && key.st_nlink == 1 && (key.st_mode & 0777) == 0600 &&
+        key.st_size == sizeof lease && read(fd,&lease,sizeof lease) == sizeof lease &&
+        lease.version == version && lease.directory == st.st_ino &&
+        lease.device == (uint64_t)st.st_dev && gone(lease.owner) && gone(lease.hub) &&
+        !fstatat(dir,"data",&data,AT_SYMLINK_NOFOLLOW) && S_ISDIR(data.st_mode) &&
+        data.st_uid == geteuid() && data.st_dev == st.st_dev && data.st_ino == lease.data &&
+        !removefileat(dir,"data",NULL,REMOVEFILE_RECURSIVE)) {
+        unlinkat(dir,marker,0);
+        struct stat check;
+        if (!fstatat(parent,name,&check,AT_SYMLINK_NOFOLLOW) &&
+            check.st_dev == st.st_dev && check.st_ino == st.st_ino)
+            unlinkat(parent,name,AT_REMOVEDIR);
+    }
+    if (fd >= 0) close(fd);
+    close(dir);
+}
+
+// Scope enumeration to the dedicated private root, with bounded startup work.
+int32_t sb_profiles(const char *path) {
+    if (mkdir(path,0700) && errno != EEXIST) return -1;
+    int root = open(path,directoryFlags);
+    struct stat st;
+    if (root < 0) return -1;
+    DIR *items = privateDirectory(root,&st) ? fdopendir(root) : NULL;
+    if (!items) { close(root); return -1; }
+    const char prefix[] = ".window.blood-tmp-";
+    for (unsigned i=0; i<512; i++) {
+        struct dirent *item = readdir(items);
+        if (!item) break;
+        if (!strncmp(item->d_name,prefix,sizeof prefix-1)) collect(root,item->d_name);
+    }
+    closedir(items);
+    return 0;
+}
+
+// Create data before spawn; publish the lease only after the Hub authenticates.
+int32_t sb_lease(const char *path, int32_t hub) {
+    int dir = open(path,directoryFlags);
+    if (dir < 0) return -1;
+    struct stat st, data;
+    int result = -1;
+    if (!hub) {
+        if (!fchmod(dir,0700) && !mkdirat(dir,"data",0700)) result = 0;
+    } else if (privateDirectory(dir,&st) &&
+               !fstatat(dir,"data",&data,AT_SYMLINK_NOFOLLOW) && S_ISDIR(data.st_mode)) {
+        int fd = openat(dir,marker,O_CREAT|O_EXCL|O_WRONLY|O_EXLOCK|O_CLOEXEC,0600);
+        if (fd >= 0) {
+            struct SBLease lease = {version,st.st_ino,data.st_ino,st.st_dev,getpid(),hub};
+            if (write(fd,&lease,sizeof lease) == sizeof lease) result = fd;
+            else close(fd);
+        }
+    }
+    close(dir);
+    return result;
+}
+
+// Release only after the child has been reaped.
+void sb_unlease(int32_t fd) { if (fd >= 0) close(fd); }
 
 // One window per executable. A suspended dispatch source leaves all Mach
 // messages and rights untouched for Blood. At most one byte awaits a reader.

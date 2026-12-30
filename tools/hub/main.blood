@@ -113,7 +113,7 @@ pub fn main() -> u8 {
             std.sys.Stdio.eprintln("Missing pinned Ladybird.app; set SANGBIRD_LADYBIRD.")
             return 2
         }
-        let dir = std.r#test.TempDir.new() ?? return 3
+        let dir = hub_macos.profile() ?? return 3
         defer dir.close_quiet()
         let root = std.sys.Fs.resolve(dir.path()) ?? return 4
         if !root.starts_with("/") { return 5 }

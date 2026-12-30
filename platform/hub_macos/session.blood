@@ -24,6 +24,40 @@ pub fn application() -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Pro
 pub linear struct Session {
     pub ports: Ports
     priv child: std.sys.IoChild
+    priv lease: i32
+}
+
+/// Use a dedicated directory below the canonical temporary root, never a user profile.
+pub fn profile() -> Option<std.r#test.TempDir> needs { std.sys.Env, std.sys.Fs, Mach } {
+    let base = std.r#test.tmp_root() ?? return .None
+    let root = "$base/.sangbird-hubs-v1"
+    if !sweep(root) { return .None }
+    let dir = std.r#test.TempDir.new_in(root, "window") ?? return .None
+    if lease(dir.path(), 0) != 0 {
+        dir.close_quiet()
+        return .None
+    }
+    .Some(move dir)
+}
+
+/// No cleanup on a non-private, symlinked or inaccessible parent.
+priv fn sweep(root: str) -> bool needs { Mach } {
+    if std.os.target() is .MacOs {
+        let bytes = std.bytes.of_str(root)
+        bytes.push(0)
+        return Mach.profiles(bytes) == 0
+    }
+    false
+}
+
+/// Pass only the canonical, freshly created directory to the platform.
+priv fn lease(path: str, child: u32) -> i32 needs { Mach } {
+    if std.os.target() is .MacOs {
+        let bytes = std.bytes.of_str(path)
+        bytes.push(0)
+        return Mach.lease(bytes, child.to_i32())
+    }
+    -1
 }
 
 /// Bind a fresh listener and authenticate the child before sending any IPC.
@@ -37,7 +71,7 @@ pub fn launch(program: str, root: str) -> Option<Session> needs {
     let cmd = std.sys.command(program)
     let info = std.enc.hex_str(Vec.filled<u8>(40, 0))
     cmd.args = [
-        "--profile-path=$root", "--ui-info=$info", "--ui-pid=$owner", "--ui-mach-server=$name"
+        "--profile-path=$root/data", "--ui-info=$info", "--ui-pid=$owner", "--ui-mach-server=$name"
     ]
     cmd.timeout_ns = 0
     let options = std.sys.SpawnOptions.piped()
@@ -52,12 +86,19 @@ pub fn launch(program: str, root: str) -> Option<Session> needs {
         child.abort()
         return .None
     }
-    .Some(Session { ports: move p, child: move child })
+    let fd = lease(root, child.pid())
+    if fd < 0 {
+        close(move p)
+        child.abort()
+        return .None
+    }
+    .Some(Session { ports: move p, child: move child, lease: fd })
 }
 
 /// Keep incoming rights alive during the two second grace period.
 pub fn stop(move session: Session) -> bool needs { std.sys.Process, Mach } {
-    let Session { ports, child } = move session
+    let Session { ports, child, lease } = move session
+    defer { if std.os.target() is .MacOs { Mach.unlease(lease) } }
     disconnect(mut ports)
     defer close(move ports)
     if (try child.wait_within(2000000000)) is .Ok(.Some(_)) {

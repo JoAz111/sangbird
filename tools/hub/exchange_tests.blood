@@ -118,7 +118,7 @@ test "installed private Hub accepts desktop input" {
             std.r#test.skip("matching Ladybird.app unavailable")
             return
         }
-        let dir = std.r#test.TempDir.new()?
+        let dir = hub_macos.profile() ?? fail std.Malformed { at: 0 }
         errdefer dir.close_quiet()
         let root = std.sys.Fs.resolve(dir.path())?
         let runtime = hub_macos.launch(program, root) ?? fail std.Malformed { at: 1 }

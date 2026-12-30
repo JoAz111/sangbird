@@ -3,6 +3,12 @@ namespace hub_macos
 
 pub extern service Mach {
     @target(os: "macos")
+    priv fn profiles(@ptr path: [u8]) -> i32 = "sb_profiles";
+    @target(os: "macos")
+    priv fn lease(@ptr path: [u8], hub: i32) -> i32 = "sb_lease";
+    @target(os: "macos")
+    priv fn unlease(fd: i32) = "sb_unlease";
+    @target(os: "macos")
     priv fn display(action: u64, @ptr mut out: [u64]) = "sb_display";
     @target(os: "macos")
     priv fn watch(port: u32) -> i32 = "sb_watch";

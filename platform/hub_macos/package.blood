@@ -5,6 +5,7 @@ Package {
     caps: []
     ffi: Ffi {
         symbols: [
+            "sb_profiles", "sb_lease", "sb_unlease",
             "sb_watch", "sb_rearm", "sb_display",
             "sb_snapshot", "sb_texture", "sb_usage", "getpid", "mach_task_self",
             "task_get_special_port", "bootstrap_register",

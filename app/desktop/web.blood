@@ -250,7 +250,7 @@ priv fn web_window(options: Options) -> u8 needs {
         std.sys.Stdio.eprintln("Need pinned Ladybird. Set SANGBIRD_LADYBIRD or use --offline.")
         return 2
     }
-    let dir = std.r#test.TempDir.new() ?? return 2
+    let dir = hub_macos.profile() ?? return 2
     defer dir.close_quiet()
     let root = std.sys.Fs.resolve(dir.path()) ?? return 2
     let s = start(.None)
