@@ -1,5 +1,10 @@
 # Desktop shell: match Cra for macOS
 
+The window lives in `app/desktop`: `window/` draws the frame and its controls, `sidebar/` the
+rows, `palette/` the command bar, and `web/` drives Ladybird. Decisions that need no window stay
+in `browser/shell` and `browser/session`. The measurements below were taken with our own engine
+in the cards, before the window moved to Ladybird alone.
+
 ## Page icon reply requested from 3G.4
 
 The page process chooses a supported `<link rel="icon">`, falling back to `/favicon.ico`
@@ -11,8 +16,8 @@ No URL, file name, image container, stride or browser-chosen identity comes from
 Omit the reply on failure. No new file or network grants are required.
 
 After validating the sender and route, the broker should queue the pixels for the next window
-lease and call `accept_icon` in `app/desktop/icons.blood`. It checks the current document,
-pane, navigation state and size again before upload. Invalidate the window on acceptance.
+lease and call `accept_icon` in `app/desktop/sidebar/icons.blood`. It checks the tab, its committed
+address and the size again before upload. Invalidate the window on acceptance.
 The window owns up to 64 textures; the oldest is released on eviction. Until the reply is
 available, only synthetic runner fixtures supply icons.
 

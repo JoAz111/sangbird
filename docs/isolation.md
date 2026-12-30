@@ -1,5 +1,10 @@
 # Renderer isolation on macOS
 
+> This describes the page processes of our own experimental engine. Sangbird's window used them
+> until 30 December 2026 and now shows pages with [Ladybird](ladybird.md) alone. `app/renderer`
+> is still the page process and `tools/isolation` still launches it, with a hostile stand-in.
+> Measurements and test names under `app/desktop` below are a record of that earlier window.
+
 The desktop host uses one restricted child per mounted document. Keep public navigation
 disabled. The host resolves `renderer` next to its own executable using `proc_pidpath`.
 The installation directory must be trusted. The desktop has no page engine fallback.
@@ -87,8 +92,8 @@ the viewport generation and both dimensions again after raster. Engine-reported 
 are descriptive only; the browser writer retains the committed address. Native frame
 tokens, cursor, loading and history reports are staged for 4C, without native binding.
 
-`app/desktop/view_tests.blood` selects `views.Scripted`, supplies explicit completions
-and uses the desktop pump without a helper or window server. Deliberate local mutations
+The former `app/desktop/view_tests.blood` selected `views.Scripted`, supplied explicit completions
+and used the desktop pump without a helper or window server. Deliberate local mutations
 failed the split, late delivery, flood, metadata and frame tests: crash both panes,
 route by renderer alone, send unmatched events to pane zero, drain 64, accept a 65th,
 omit the title limit, accept a relative URL, omit the size check, ignore viewport
@@ -104,8 +109,6 @@ export BLOOD_OFFLINE=1 BLOOD_JOBS=1 BLOOD_THREADS=1
 mkdir -p out
 nice -n 15 blood --frozen build renderer.main -o out/renderer
 nice -n 15 blood --frozen build isolation.main -o out/isolation
-nice -n 15 blood --frozen build desktop.main -o out/desktop
-nice -n 15 ./out/desktop --screenshot out/process.png
 nice -n 15 ./out/isolation --failures
 nice -n 15 ./out/isolation --latency
 nice -n 15 ./out/isolation --policy
@@ -114,8 +117,7 @@ nice -n 15 ./out/isolation --timing
 nice -n 15 blood --frozen test tools/isolation
 nice -n 15 blood --frozen test services/renderers
 nice -n 15 blood --frozen test platform/sandbox
-nice -n 15 blood --frozen test app/desktop --show-output -k 'Metal turns' -k 'rapid tab'
-nice -n 15 blood --frozen run check.main
+nice -n 15 blood --frozen run check.main -- --engine
 ```
 
 `../../probes` denotes the external test set in the worker checkout. On macOS 27.2.1 arm64

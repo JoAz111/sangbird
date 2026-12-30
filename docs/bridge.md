@@ -34,9 +34,10 @@ the pre-existing Ladybird tree. No Qt UI, C++ wrapper or local engine build.
 ## Step 2: installed desktop
 
 `blood --frozen run desktop.main -- --private-window --input https://example.com/`
-uses one Hub per window. Bare interactive launches also select it. `--offline`,
-local files, loopback fixtures, and screenshots without a web input keep the
-experimental renderer. No Ladybird state is restored. The native runner and
+uses one Hub per window. Every launch and screenshot does. Without the pinned
+Ladybird, the app names the release it needs and exits with 2. The window opens
+HTTP and HTTPS addresses and its built-in pages, never local files. `--session-file`
+restores tabs, not Ladybird's state. The native runner and
 headless screenshots use the same card reconciliation and image upload.
 Verified example.com at 1× and Wikipedia at 2× (`out/web-card.png` and
 `out/web-retina.png`), with title and address in the existing sidebar.
@@ -81,7 +82,8 @@ click, committing 日, Enter and wheel each produced their expected title change
 It created two simultaneous views, sent find and zoom commands to the second
 and observed the page report a 2× scale after resize.
 The byte tests include the negative replies. They do not exercise every facility
-in the installed browser. Use `--offline` for the original desktop test renderer.
+in the installed browser. Tests in `app/desktop` need no Ladybird: they answer the
+window's commands with scripted pages.
 
 ## Earlier 4C proposal (superseded for the installed-app path)
 

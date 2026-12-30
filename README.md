@@ -33,7 +33,7 @@ Arc and [Cra](https://github.com/crabrowser/cra). The window is written in
 Firefox.
 
 > [!IMPORTANT]
-> Sangbird is a few days old. The window can open websites with a matching installed Ladybird.
+> Sangbird is a few days old. It needs a matching installed Ladybird to open websites.
 > Use test pages only. Downloads and site permissions are blocked.
 
 ## What it does
@@ -44,13 +44,12 @@ Firefox.
 - **Split view:** two pages side by side
 - **Second thoughts:** bring back a closed tab, or undo clearing them all
 - **Web pages:** each window starts its own Ladybird Hub with a temporary profile
-- **Offline mode:** the experimental renderer runs local pages in sandboxed processes
 
 Not there yet: saving downloads, passwords, extensions and an installer.
 
 ## Get started
 
-You need a Mac with Apple silicon. For websites, install [the pinned Ladybird release](bridge/ladybird.pin)
+You need a Mac with Apple silicon. Install [the pinned Ladybird release](bridge/ladybird.pin)
 at `/Applications/Ladybird.app` or set `SANGBIRD_LADYBIRD` to the absolute path of the app bundle.
 
 1. [Install Blood](https://github.com/anomalyco/blood#get-started), version 0.0.28.
@@ -60,13 +59,11 @@ at `/Applications/Ladybird.app` or set `SANGBIRD_LADYBIRD` to the absolute path 
    git clone https://github.com/JoAz111/sangbird.git
    cd sangbird
    blood pkg fetch
-   blood --frozen build renderer.main -o out/renderer
    blood --frozen build desktop.main -o out/desktop
    ./out/desktop
    ```
 
-Run from the repository root. Try `./out/desktop --input https://example.com/`. Without Ladybird,
-use `./out/desktop --offline`. To open a local page, use `./out/desktop --input page.html`.
+Run from the repository root. To start on a page, use `./out/desktop --input https://example.com/`.
 
 ## Keys
 
@@ -92,9 +89,9 @@ use `./out/desktop --offline`. To open a local page, use `./out/desktop --input 
 
 | Part | Where it comes from | Today |
 | --- | --- | --- |
-| **The window:** tabs, spaces, command bar | Ours, in Blood | Displays web and local pages |
+| **The window:** tabs, spaces, command bar | Ours, in Blood | Shows web pages with Ladybird |
 | **The engine:** pages, scripts, video | [Ladybird](docs/ladybird.md) | [Installed Hub connection](docs/bridge.md) |
-| **An engine from scratch** | Ours, in Blood | An experiment, and what you see above |
+| **An engine from scratch** | Ours, in Blood | An experiment with [its own little app](app/headless) |
 
 Ladybird stays a separate part that we update, so its fixes keep reaching Sangbird. Blood takes over
 from the outside in: first the window, then one piece at a time, and only where it makes the browser
@@ -114,8 +111,9 @@ git config core.hooksPath .githooks
 blood --frozen run check.main
 ```
 
-The second command runs every rule and test. [CONTRIBUTING.md](CONTRIBUTING.md) explains them, and
-these are good places to start reading:
+The second command runs every rule and Sangbird's own tests. Add `-- --engine` when you change our
+experimental engine. [CONTRIBUTING.md](CONTRIBUTING.md) explains them, and these are good places to
+start reading:
 
 - [The window](docs/shell.md): layout, keys, motion, and how it compares with Cra
 - [Isolation](docs/isolation.md): what a page may do, and how we test that

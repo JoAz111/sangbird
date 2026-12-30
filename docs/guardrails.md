@@ -4,7 +4,11 @@
 
 The development gate is `blood --frozen run check.main`. It runs from a Git working tree
 with the selected compiler and the locked `verify` dependency already available. A successful
-run covers the development tools. The product graph is still a proposal.
+run covers Sangbird, the packages it shares with the engine, and the development tools.
+`-- --engine` covers the other half: `engine/`, whatever uses it and whatever only it uses,
+with the page goldens. The edges in the policy table decide
+([experiment.blood](../tools/rules/experiment.blood)), so every package is in exactly one half.
+Our rules and lint read the whole repository in both, and CI runs both.
 
 ## Two graphs
 
@@ -50,13 +54,10 @@ The independent Linux job uses `--fast` to add lint to the quick hook checks.
 the first parent (the base of a GitHub pull request merge). The default is HEAD. Untracked
 sources count too. A helper edit can affect every test in its file, so the compiler map
 selects the entire file, including inline tests. Changes in other files are not traced.
-Use `--file app/desktop/failure_tests.blood` instead of `--base` to check one file.
+Use `--file app/desktop/desktop_tests.blood` instead of `--base` to check one file.
 
 Each test runs ten times alone and ten with one busy CPU worker. Seeded tests use seeds
-0 through 19. Loaded runs also set `SANGBIRD_SLOW_INPUT=1`. The Metal stress test
-then waits 255 ms before delivering a wheel event, matching a slow frame in CI. This
-lets the renderers make progress while the window is busy. A stand-in withholds paint
-until teardown so a healthy neighbour must load and scroll while it is still pending.
+0 through 19. Tests in `tools/isolation` first build the page processes they launch.
 Every run requires one execution and zero cached verdicts in Blood's JSON.
 Mixed outcomes mean flaky; any failure, timeout or incomplete check fails the command.
 The limits are 120 seconds and 1 MiB per stream per attempt, and 20 minutes for repeats
