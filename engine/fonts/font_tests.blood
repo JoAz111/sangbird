@@ -1,0 +1,109 @@
+/// Tiny sfnt built without any installed fonts. Two glyphs share one advance.
+namespace fonts
+
+priv fn fixture() -> Vec<u8> {
+    let tags = ["head","maxp","hhea","hmtx","cmap","loca","glyf","OS/2"]
+    let data = Vec.filled<u8>(944,0)
+    std.bytes.store_u32_be_slice(mut data,0,65536)
+    std.bytes.store_u16_be_slice(mut data,4,8)
+    for i in 0..tags.len() {
+        let at = 12+16*i
+        for j in 0..4 { data[at+j] = tags[i].byte(j) }
+        std.bytes.store_u32_be_slice(mut data,at+8,(144+i*100).to_u32())
+        std.bytes.store_u32_be_slice(mut data,at+12,100)
+    }
+    std.bytes.store_u32_be_slice(mut data,156,0x5f0f3cf5)
+    std.bytes.store_u16_be_slice(mut data,162,1000)
+    std.bytes.store_u16_be_slice(mut data,248,2)
+    std.bytes.store_u16_be_slice(mut data,378,1)
+    std.bytes.store_u16_be_slice(mut data,444,600)
+    std.bytes.store_u16_be_slice(mut data,546,1)
+    std.bytes.store_u16_be_slice(mut data,550,4)
+    std.bytes.store_u32_be_slice(mut data,552,12)
+    std.bytes.store_u16_be_slice(mut data,556,12)
+    std.bytes.store_u32_be_slice(mut data,560,28)
+    std.bytes.store_u32_be_slice(mut data,568,1)
+    std.bytes.store_u32_be_slice(mut data,572,0x1f600)
+    std.bytes.store_u32_be_slice(mut data,576,0x1f600)
+    std.bytes.store_u32_be_slice(mut data,580,1)
+    data
+}
+
+test "non BMP cmap and repeated last advance" {
+    let face = parse(fixture())?
+    assert glyph(face,0x1f600) == 1
+    assert glyph(face,65) == 0
+    assert advance(face,1) == 600
+}
+
+/// Glyph zero is a triangle, glyph one translates it by (100, 50).
+priv fn composite() -> Vec<u8> {
+    let data = fixture()
+    std.bytes.store_u16_be_slice(mut data,646,10)
+    std.bytes.store_u16_be_slice(mut data,648,18)
+    let bytes: Vec<u8> = [
+        0,1, 0,0,0,0,0,100,0,100, 0,2, 0,0, 49,51,39,100,100,100,
+        255,255, 0,100,0,50,0,200,0,150, 0,2,0,0,100,50,
+    ]
+    for i in 0..bytes.len() { data[744+i] = bytes[i] }
+    data
+}
+
+test "composite translates a triangle and rejects self reference" {
+    let data = composite()
+    let face = parse(data)?
+    let shape = outline(face,1)?
+    assert shape.points.len() == 3
+    assert shape.points[1].p.x == 200.0
+    assert shape.points[2].p.y == 150.0
+    data[777] = 1
+    let bad = parse(data)?
+    assert (try outline(bad,1)) is .Err(Invalid {})
+}
+
+test "fractional baseline shifts triangle coverage without changing advance" {
+    let face = parse(composite())?
+    let a = mask(face,1,20.0,0)?
+    let b = mask(face,1,20.0,2)?
+    assert a.left == 2
+    assert a.top == -3
+    assert a.coverage.alpha[0] == 128
+    assert b.coverage.alpha[0] == 96
+    assert measure(face,"😀😀",20.0)? == 24.0
+    let dst = graphics.surface(40,20,[255,255,255,255])
+    let stats = draw(mut face,mut dst,"😀😀",20.0,0.0,10,[0,0,0,255])?
+    assert stats.hits == 1
+    assert stats.width == 24.0
+    assert dst.pixels[7*40+2][0] == 127
+}
+
+test "BMP range offsets are relative to the offset word and zero bypasses delta" {
+    let data = fixture()
+    let map: Vec<u8> = [
+        0,4,0,36,0,0,0,4,0,4,0,1,0,0,
+        0,66,255,255,0,0, 0,65,255,255, 255,255,0,1, 0,4,0,0, 0,2,0,0,
+    ]
+    for i in 0..map.len() { data[556+i] = map[i] }
+    let face = parse(data)?
+    assert glyph(face,65) == 1
+    assert glyph(face,66) == 0
+    assert glyph(face,67) == 0
+}
+
+test "mutated triangle either rejects or replays identically" (seed: u64, mut t: std.Tape) {
+    let bytes = composite()
+    let at = 744+t.pick(36)
+    bytes[at] = bytes[at] ^ t.uint_span(1,255).to_u8()
+    let face = parse(bytes)?
+    let a = graphics.surface(32,32,[255,255,255,255])
+    let b = graphics.surface(32,32,[255,255,255,255])
+    let origin = t.pick(4).to_f64()/4.0
+    let cold = draw(mut face,mut a,"😀",16.0,origin,20,[0,0,0,255])?
+    let warm = draw(mut face,mut b,"😀",16.0,origin,20,[0,0,0,255])?
+    assert cold.hits == 0
+    assert warm.hits+warm.skipped == 1
+    assert a.pixels == b.pixels
+    assert cache_bytes(face) <= 4194304
+    clear_cache(mut face)
+    assert cache_bytes(face) == 0
+}

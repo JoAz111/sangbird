@@ -1,0 +1,114 @@
+/// Normal-flow coordinates for CSS2 8–10 and HTML ordinal values.
+namespace layout
+
+test "overconstrained RTL blocks honor the right margin and keyword borders" {
+    let doc = dom.document()
+    let root = dom.insert(mut doc, .None, "div", "")?
+    let _ = dom.insert(mut doc, .Some(root), "section", "")?
+    let source = "div{direction:rtl}section{margin-right:7px;width:40px;border:medium solid}"
+    let boxes = flow(doc, style.from_sheet(doc, source)?, 100)?.boxes
+    assert boxes[1].width == 46
+    assert boxes[1].x == 47
+}
+
+test "indefinite percentage constraints and border box image ratios" {
+    let doc = dom.document()
+    let root = dom.insert(mut doc, .None, "main", "")?
+    let _ = dom.insert(mut doc, .Some(root), "div", "")?
+    let _ = dom.insert(mut doc, .Some(root), "img", "")?
+    let source = "div{height:90px;max-height:50%}"
+    source.push("img{display:block;box-sizing:border-box;max-height:30px;padding:5px}")
+    let sizes: Vec<Natural> = [Natural {}, Natural {}, Natural { width: 120, height: 60 }]
+    let scene = flow_resources(doc, style.from_sheet(doc, source)?, 300, 200, sizes)?
+    assert scene.boxes[1].height == 90
+    assert scene.boxes[2].height == 30
+    assert scene.boxes[2].width == 50
+}
+
+test "top and bottom inline alignment use the final line height" {
+    let doc = dom.document()
+    let root = dom.insert(mut doc, .None, "main", "")?
+    let _ = dom.insert(mut doc, .Some(root), "span", "")?
+    let _ = dom.insert(mut doc, .Some(root), "b", "")?
+    let _ = dom.insert(mut doc, .Some(root), "#text", "abc")?
+    let source = "main{line-height:2}span,b{display:inline-block;height:10px;width:10px}"
+    source.push("span{vertical-align:top}b{vertical-align:bottom}")
+    let boxes = flow(doc, style.from_sheet(doc, source)?, 120)?.boxes
+    assert boxes[1].y == 0
+    assert boxes[2].y == 22
+    assert boxes[0].height == 32
+}
+
+test "auto insets use the hypothetical flow location independently on each axis" {
+    let doc = dom.document()
+    let root = dom.insert(mut doc, .None, "main", "")?
+    let _ = dom.insert(mut doc, .Some(root), "div", "")?
+    let _ = dom.insert(mut doc, .Some(root), "aside", "")?
+    let source = "main{padding:5px}div{height:16px;margin-bottom:4px}"
+    source.push("aside{position:absolute;left:8px;right:8px;max-width:30px;margin:0 auto}")
+    let boxes = flow(doc, style.from_sheet(doc, source)?, 100)?.boxes
+    assert boxes[2].y == 25
+    assert boxes[2].x == 35
+}
+
+test "an inline block shares its last baseline unless it clips overflow" {
+    let doc = dom.document()
+    let root = dom.insert(mut doc, .None, "div", "")?
+    let _ = dom.insert(mut doc, .Some(root), "#text", "A")?
+    let span = dom.insert(mut doc, .Some(root), "span", "")?
+    let _ = dom.insert(mut doc, .Some(span), "#text", "B")?
+    let css = "span{display:inline-block;padding-bottom:12px}"
+    let visible = flow(doc, style.from_sheet(doc, css)?, 180)?
+    assert visible.text_runs[0].y == visible.text_runs[1].y
+    let clipped = flow(doc, style.from_sheet(doc, "$css span{overflow:auto}")?, 180)?
+    assert clipped.text_runs[0].y == 18
+}
+
+test "flow root encloses nested floats and later formatting contexts avoid their neighbors" {
+    let doc = dom.document()
+    let main = dom.insert(mut doc, .None, "main", "")?
+    let div = dom.insert(mut doc, .Some(main), "div", "")?
+    let _ = dom.insert(mut doc, .Some(div), "aside", "")?
+    let _ = dom.insert(mut doc, .Some(main), "footer", "")?
+    let source = "main,footer{display:flow-root}aside{float:left;width:35px;height:50px}"
+    source.push("footer{height:10px}")
+    let boxes = flow(doc, style.from_sheet(doc, source)?, 100)?.boxes
+    assert boxes[0].height == 50
+    assert boxes[1].height == 0
+    assert boxes[3].x == 35
+    assert boxes[3].width == 65
+}
+
+test "opposite floats share a band and clearance advances past the requested side" {
+    let doc = dom.document()
+    let root = dom.insert(mut doc, .None, "main", "")?
+    for tag in ["div", "aside", "section", "footer"] {
+        let _ = dom.insert(mut doc, .Some(root), tag, "")?
+    }
+    let source = "div{float:left;width:40px;height:25px}aside{float:right;width:45px;height:60px}"
+    source.push("section{clear:left;height:5px}footer{clear:both;height:3px}")
+    let boxes = flow(doc, style.from_sheet(doc, source)?, 100)?.boxes
+    assert boxes[2].x == 55
+    assert boxes[2].y == 0
+    assert boxes[3].y == 25
+    assert boxes[4].y == 60
+}
+
+test "first heading collapses with body and ordered lists honor start" {
+    let doc = dom.document()
+    let _ = dom.insert(mut doc, .None, "#doctype", "html")?
+    let html = dom.insert(mut doc, .None, "html", "")?
+    let body = dom.insert(mut doc, .Some(html), "body", "")?
+    let h = dom.insert(mut doc, .Some(body), "h1", "")?
+    let _ = dom.insert(mut doc, .Some(h), "#text", "Title")?
+    let ol = dom.insert(mut doc, .Some(body), "ol", "")?
+    dom.set_attribute(mut doc, ol, "start", std.utf16.utf8_to_utf16("9"))?
+    for _ in 0..2 {
+        let li = dom.insert(mut doc, .Some(ol), "li", "")?
+        let _ = dom.insert(mut doc, .Some(li), "#text", "item")?
+    }
+    let scene = flow(doc, style.from_sheet(doc, "")?, 420)?
+    assert scene.text_runs[0].y == 21
+    assert scene.text_runs[1].text == "9."
+    assert scene.text_runs[3].text == "10."
+}

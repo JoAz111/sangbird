@@ -1,0 +1,152 @@
+/// OrdinaryToPrimitive continuations retain both operands across arbitrary guest execution.
+namespace js
+
+@derive(Copy)
+priv struct Conversion { index: u64, string_hint: bool, tried: u64 }
+
+/// Property names preserve unpaired surrogate units using a reversible reserved encoding.
+priv fn property_key(value: Value) -> str fails { Fault } {
+    let units = stringify(value)?
+    let text = std.utf16.utf16_to_utf8_lossy(units)
+    if !text.starts_with("\0") && std.utf16.utf8_to_utf16(text) == units { return text }
+    let encoded = "\0"
+    for unit in units { std.text.push_hex_u64(mut encoded, unit.to_u64(), 4) }
+    assert encoded.len() == 1 + 4 * units.len()
+    assert encoded.starts_with("\0")
+    encoded
+}
+
+/// In and instanceof use property existence and identity, never numeric coercion.
+priv fn membership(mut vm: Realm, left: Value, right: Value, op: Binary) fails { Fault } {
+    assert op == .In || op == .Instance
+    if !object_like(right) {
+        raise(mut vm, "TypeError")?
+        return
+    }
+    if op == .In {
+        let found = property(vm, right, property_key(left)?, false).is_some()
+        vm.stack.push(.Boolean { value: found })
+        return
+    }
+    let proto = get(vm, right, "prototype")
+    if !object_like(proto) {
+        raise(mut vm, "TypeError")?
+        return
+    }
+    let target = handle_of(vm, proto)
+    let cursor = handle_of(vm, left)
+    let found = false
+    if object_like(left) {
+        for _ in 0..vm.heap.len() {
+            let raw = cursor ?? break
+            let i = slot(vm, raw)?
+            cursor = vm.heap.values_view()[i].prototype
+            assert cursor != .Some(raw)
+            if cursor == target {
+                found = true
+                break
+            }
+        }
+    }
+    vm.stack.push(.Boolean { value: found })
+}
+
+/// A false result means this stack slot is primitive and dispatch can continue.
+priv fn convert(mut vm: Realm, index: u64, string_hint: bool, tried: u64) -> bool fails { Fault } {
+    let top = vm.frames.len() - 1
+    assert index >= vm.frames[top].base
+    assert index < vm.stack.len()
+    if !reference(vm.stack[index]) { return false }
+    let receiver = unpack(vm, vm.stack[index])
+    for i in tried..2 {
+        let key = if (i == 0) == string_hint { "toString" } else { "valueOf" }
+        let method = get(vm, receiver, key)
+        if method is .Function { .. } {
+            vm.frames[top].converting = .Some(Conversion { index, string_hint, tried: i + 1 })
+            invoke(mut vm, method, [], receiver, false)?
+            return true
+        }
+        if method is .Builtin { name } {
+            if name == "Array.toString" || name == "Array.join" {
+                begin_join(mut vm, receiver, .Undefined, .Some(index))?
+                return true
+            }
+            if builtin_error(vm, name, receiver, [], false) is .Some(reason) {
+                raise(mut vm, reason)?
+                return true
+            }
+            let result = builtin(mut vm, name, receiver, [])?
+            if !object_like(result) {
+                let stored = pack(mut vm, result)?
+                vm.stack[index] = stored
+                return false
+            }
+        }
+    }
+    raise(mut vm, "TypeError")?
+    true
+}
+
+/// An object result retries the second method on the original receiver.
+priv fn resume_conversion(mut vm: Realm) -> bool fails { Fault } {
+    let top = vm.frames.len() - 1
+    if vm.frames[top].converting is .Some(c) {
+        let saved = c
+        assert saved.tried <= 2
+        vm.frames[top].converting = .None
+        let value = vm.stack.pop() ?? fail Fault { reason: "conversion result" }
+        assert saved.index < vm.stack.len()
+        if !reference(value) { vm.stack[saved.index] = value }
+        else if convert(mut vm, saved.index, saved.string_hint, saved.tried)? { return true }
+    }
+    false
+}
+
+/// Resume a conversion before evaluating the next operand. Strict comparisons skip it.
+priv fn prepare(mut vm: Realm, op: Op) -> bool fails { Fault } {
+    let top = vm.frames.len() - 1
+    if resume_conversion(mut vm)? { return true }
+    let n = vm.stack.len()
+    assert n >= vm.frames[top].base
+    match op {
+        .Unary { operator } => {
+            if operator == .Positive || operator == .Negative || operator == .Invert {
+                return convert(mut vm, n - 1, false, 0)?
+            }
+        }
+        .Read { .. } | .Delete => return convert(mut vm, n - 1, true, 0)?
+        .Set { post } => return convert(mut vm, n - if post { 3 } else { 2 }, true, 0)?
+        .Binary { operator } => {
+            if operator == .Strict || operator == .NotStrict || operator == .Instance {
+                return false
+            }
+            if operator == .In { return convert(mut vm, n - 2, true, 0)? }
+            if operator == .Equal || operator == .Unequal {
+                let a = vm.stack[n - 2]
+                let b = vm.stack[n - 1]
+                if reference(a) == reference(b) { return false }
+                if a is .Null || a is .Undefined || b is .Null || b is .Undefined { return false }
+            }
+            if convert(mut vm, n - 2, false, 0)? { return true }
+            return convert(mut vm, n - 1, false, 0)?
+        }
+        .Call { count, .. } => {
+            if count == 0 { return false }
+            let callee = unpack(vm, vm.stack[n - count - 1])
+            if callee is .Builtin { name } {
+                let hint = name == "String" || name == "Array.join" ||
+                    name == "parseInt" || name == "parseFloat"
+                if name.starts_with("Math.") {
+                    for i in n - count..n {
+                        if convert(mut vm, i, false, 0)? { return true }
+                    }
+                }
+                if hint || name == "Number" || name == "isNaN" || name == "isFinite" {
+                    return convert(mut vm, n - count, hint, 0)?
+                }
+            }
+        }
+        _ => {}
+    }
+    false
+}

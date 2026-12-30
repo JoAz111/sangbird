@@ -1,0 +1,66 @@
+/// CSS2 a4b56897 §8.3.1. Keep positive and negative extrema until the entire
+/// adjoining set is known, including chains of empty descendants and siblings.
+namespace layout
+
+@derive(Copy)
+priv struct Strut { positive: i64 = 0, negative: i64 = 0 }
+
+/// Separate signs at the point where the used margin first enters layout.
+priv fn strut(value: i64) -> Strut {
+    assert value >= -LIMIT
+    assert value <= LIMIT
+    Strut { positive: std.num.max(0, value), negative: std.num.min(0, value) }
+}
+
+/// Union is associative even for mixed signs.
+priv fn adjoining(a: Strut, b: Strut) -> Strut {
+    assert a.positive >= 0
+    assert b.positive >= 0
+    assert a.negative <= 0
+    assert b.negative <= 0
+    Strut {
+        positive: std.num.max(a.positive, b.positive),
+        negative: std.num.min(a.negative, b.negative),
+    }
+}
+
+/// Propagate the leading and trailing adjoining chains once, bottom-up. Whitespace
+/// that produced no line box is transparent. Formatting context roots stop propagation.
+priv fn margins(mut items: Vec<Item>, ids: Vec<u64>, i: u64) {
+    let box = items[i]
+    if box.independent || box.inline_level || box.parent == items.len() - 1 { return }
+    let y = box.axes[1]
+    let open = y.start == 0
+    let empty = for j in ids {
+        assert j > i
+        if items[j].floating { continue }
+        if items[j].clear_left || items[j].clear_right { break false }
+        if items[j].shared && items[j].group_height == 0 { continue }
+        if items[j].inline_level { break false }
+        if open {
+            items[i].top_margin = adjoining(items[i].top_margin, items[j].top_margin)
+            items[j].top_margin = Strut {}
+            if items[j].through {
+                items[i].top_margin = adjoining(items[i].top_margin, items[j].bottom_margin)
+                items[j].bottom_margin = Strut {}
+            }
+        }
+        if !items[j].through { break false }
+    } else { true }
+    if y.end == 0 && y.automatic && y.lower == y.start && y.upper >= LIMIT {
+        for k in 0..ids.len() {
+            let j = ids[ids.len() - 1 - k]
+            assert j > i
+            if items[j].floating { continue }
+            if items[j].shared && items[j].group_height == 0 { continue }
+            if items[j].inline_level { break }
+            // A trailing empty block's own position still depends on the previous
+            // sibling's margin, even if that margin also escapes this parent.
+            if items[j].through { break }
+            items[i].bottom_margin = adjoining(items[i].bottom_margin, items[j].bottom_margin)
+            items[j].bottom_margin = Strut {}
+            break
+        }
+    }
+    items[i].through = empty && y.size == 0 && y.lower == 0
+}

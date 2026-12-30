@@ -1,0 +1,320 @@
+/// Unicode 18 property aliases continued. See engine/syntax/UNICODE.md.
+namespace regexp
+
+/// Compare exact script spellings, including case and underscores.
+priv fn script184(key: str) -> bool {
+    match key {
+        "Meroitic_Hieroglyphs" => true
+        "Mlym" => true
+        "Malayalam" => true
+        "Modi" => true
+        "Mong" => true
+        "Mongolian" => true
+        "Mroo" => true
+        "Mro" => true
+        "Mtei" => true
+        "Meetei_Mayek" => true
+        "Mult" => true
+        "Multani" => true
+        "Mymr" => true
+        "Myanmar" => true
+        "Nagm" => true
+        "Nag_Mundari" => true
+        "Nand" => true
+        "Nandinagari" => true
+        "Narb" => true
+        "Old_North_Arabian" => true
+        "Nbat" => true
+        "Nabataean" => true
+        "Newa" => true
+        "Nkoo" => true
+        "Nko" => true
+        "Nshu" => true
+        "Nushu" => true
+        "Ogam" => true
+        "Ogham" => true
+        "Olck" => true
+        "Ol_Chiki" => true
+        "Onao" => true
+        "Ol_Onal" => true
+        "Orkh" => true
+        "Old_Turkic" => true
+        "Orya" => true
+        "Oriya" => true
+        "Osge" => true
+        "Osage" => true
+        "Osma" => true
+        "Osmanya" => true
+        "Ougr" => true
+        "Old_Uyghur" => true
+        "Palm" => true
+        _ => script230(key)
+    }
+}
+
+/// Compare exact script spellings, including case and underscores.
+priv fn script230(key: str) -> bool {
+    match key {
+        "Palmyrene" => true
+        "Pauc" => true
+        "Pau_Cin_Hau" => true
+        "Pcun" => true
+        "Proto_Cuneiform" => true
+        "Perm" => true
+        "Old_Permic" => true
+        "Phag" => true
+        "Phags_Pa" => true
+        "Phli" => true
+        "Inscriptional_Pahlavi" => true
+        "Phlp" => true
+        "Psalter_Pahlavi" => true
+        "Phnx" => true
+        "Phoenician" => true
+        "Plrd" => true
+        "Miao" => true
+        "Prti" => true
+        "Inscriptional_Parthian" => true
+        "Rjng" => true
+        "Rejang" => true
+        "Rohg" => true
+        "Hanifi_Rohingya" => true
+        "Runr" => true
+        "Runic" => true
+        "Samr" => true
+        "Samaritan" => true
+        "Sarb" => true
+        "Old_South_Arabian" => true
+        "Saur" => true
+        "Saurashtra" => true
+        "Seal" => true
+        "Sgnw" => true
+        "SignWriting" => true
+        "Shaw" => true
+        "Shavian" => true
+        "Shrd" => true
+        "Sharada" => true
+        "Sidd" => true
+        "Siddham" => true
+        "Sidt" => true
+        "Sidetic" => true
+        "Sind" => true
+        "Khudawadi" => true
+        "Sinh" => true
+        _ => script276(key)
+    }
+}
+
+/// Compare exact script spellings, including case and underscores.
+priv fn script276(key: str) -> bool {
+    match key {
+        "Sinhala" => true
+        "Sogd" => true
+        "Sogdian" => true
+        "Sogo" => true
+        "Old_Sogdian" => true
+        "Sora" => true
+        "Sora_Sompeng" => true
+        "Soyo" => true
+        "Soyombo" => true
+        "Sund" => true
+        "Sundanese" => true
+        "Sunu" => true
+        "Sunuwar" => true
+        "Sylo" => true
+        "Syloti_Nagri" => true
+        "Syrc" => true
+        "Syriac" => true
+        "Tagb" => true
+        "Tagbanwa" => true
+        "Takr" => true
+        "Takri" => true
+        "Tale" => true
+        "Tai_Le" => true
+        "Talu" => true
+        "New_Tai_Lue" => true
+        "Taml" => true
+        "Tamil" => true
+        "Tang" => true
+        "Tangut" => true
+        "Tavt" => true
+        "Tai_Viet" => true
+        "Tayo" => true
+        "Tai_Yo" => true
+        "Telu" => true
+        "Telugu" => true
+        "Tfng" => true
+        "Tifinagh" => true
+        "Tglg" => true
+        "Tagalog" => true
+        "Thaa" => true
+        "Thaana" => true
+        "Thai" => true
+        "Tibt" => true
+        "Tibetan" => true
+        "Tirh" => true
+        _ => script322(key)
+    }
+}
+
+/// Compare exact script spellings, including case and underscores.
+priv fn script322(key: str) -> bool {
+    match key {
+        "Tirhuta" => true
+        "Tnsa" => true
+        "Tangsa" => true
+        "Todr" => true
+        "Todhri" => true
+        "Tols" => true
+        "Tolong_Siki" => true
+        "Toto" => true
+        "Tutg" => true
+        "Tulu_Tigalari" => true
+        "Ugar" => true
+        "Ugaritic" => true
+        "Vaii" => true
+        "Vai" => true
+        "Vith" => true
+        "Vithkuqi" => true
+        "Wara" => true
+        "Warang_Citi" => true
+        "Wcho" => true
+        "Wancho" => true
+        "Xpeo" => true
+        "Old_Persian" => true
+        "Xsux" => true
+        "Cuneiform" => true
+        "Yezi" => true
+        "Yezidi" => true
+        "Yiii" => true
+        "Yi" => true
+        "Zanb" => true
+        "Zanabazar_Square" => true
+        "Zinh" => true
+        "Inherited" => true
+        "Qaai" => true
+        "Zyyy" => true
+        "Common" => true
+        "Zzzz" => true
+        "Unknown" => true
+        _ => false
+    }
+}
+
+/// Compare exact binary spellings, including case and underscores.
+priv fn binary(key: str) -> bool {
+    match key {
+        "ASCII" => true
+        "ASCII_Hex_Digit" => true
+        "AHex" => true
+        "Alphabetic" => true
+        "Alpha" => true
+        "Any" => true
+        "Assigned" => true
+        "Bidi_Control" => true
+        "Bidi_C" => true
+        "Bidi_Mirrored" => true
+        "Bidi_M" => true
+        "Case_Ignorable" => true
+        "CI" => true
+        "Cased" => true
+        "Changes_When_Casefolded" => true
+        "CWCF" => true
+        "Changes_When_Casemapped" => true
+        "CWCM" => true
+        "Changes_When_Lowercased" => true
+        "CWL" => true
+        "Changes_When_NFKC_Casefolded" => true
+        "CWKCF" => true
+        "Changes_When_Titlecased" => true
+        "CWT" => true
+        "Changes_When_Uppercased" => true
+        "CWU" => true
+        "Dash" => true
+        "Default_Ignorable_Code_Point" => true
+        "DI" => true
+        "Deprecated" => true
+        "Dep" => true
+        "Diacritic" => true
+        "Dia" => true
+        "Emoji" => true
+        "Emoji_Component" => true
+        "EComp" => true
+        "Emoji_Modifier" => true
+        "EMod" => true
+        "Emoji_Modifier_Base" => true
+        "EBase" => true
+        "Emoji_Presentation" => true
+        "EPres" => true
+        "Extended_Pictographic" => true
+        "ExtPict" => true
+        "Extender" => true
+        "Ext" => true
+        _ => binary46(key)
+    }
+}
+
+/// Compare exact binary spellings, including case and underscores.
+priv fn binary46(key: str) -> bool {
+    match key {
+        "Grapheme_Base" => true
+        "Gr_Base" => true
+        "Grapheme_Extend" => true
+        "Gr_Ext" => true
+        "Hex_Digit" => true
+        "Hex" => true
+        "IDS_Binary_Operator" => true
+        "IDSB" => true
+        "IDS_Trinary_Operator" => true
+        "IDST" => true
+        "ID_Continue" => true
+        "IDC" => true
+        "ID_Start" => true
+        "IDS" => true
+        "Ideographic" => true
+        "Ideo" => true
+        "Join_Control" => true
+        "Join_C" => true
+        "Logical_Order_Exception" => true
+        "LOE" => true
+        "Lowercase" => true
+        "Lower" => true
+        "Math" => true
+        "Noncharacter_Code_Point" => true
+        "NChar" => true
+        "Pattern_Syntax" => true
+        "Pat_Syn" => true
+        "Pattern_White_Space" => true
+        "Pat_WS" => true
+        "Quotation_Mark" => true
+        "QMark" => true
+        "Radical" => true
+        "Regional_Indicator" => true
+        "RI" => true
+        "Sentence_Terminal" => true
+        "STerm" => true
+        "Soft_Dotted" => true
+        "SD" => true
+        "Terminal_Punctuation" => true
+        "Term" => true
+        "Unified_Ideograph" => true
+        "UIdeo" => true
+        "Uppercase" => true
+        "Upper" => true
+        "Variation_Selector" => true
+        "VS" => true
+        _ => binary92(key)
+    }
+}
+
+/// Compare exact binary spellings, including case and underscores.
+priv fn binary92(key: str) -> bool {
+    match key {
+        "White_Space" => true
+        "space" => true
+        "XID_Continue" => true
+        "XIDC" => true
+        "XID_Start" => true
+        "XIDS" => true
+        _ => false
+    }
+}

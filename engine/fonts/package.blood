@@ -1,0 +1,9 @@
+/// Host-independent TrueType metrics and coverage.
+Package {
+    name: "fonts"
+    version: "0.0.1"
+    caps: []
+    deps: [
+        Dep { name: "graphics", caps: [] }
+    ]
+}

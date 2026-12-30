@@ -1,0 +1,204 @@
+/// One independently driven RFC 9113 session per HTTPS origin.
+namespace network
+
+pub linear struct Session {
+    priv stream: transport.Stream
+    priv host: str
+    priv mux: Mux = Mux {}
+    priv decoder: Framer = Framer {}
+    priv start: u64
+    priv times: Timeouts = Timeouts {}
+    priv limits: Limits = Limits {}
+    priv ready: bool = false
+    priv failed: bool = false
+}
+
+/// Offer both application protocols. No connection preface until authenticated selection.
+pub fn session(url: address.Address) -> Session
+    needs { transport.Backend, std.sys.Clock } fails { Failure } {
+    connect_session(url, Timeouts {})?
+}
+
+/// Apply the caller's handshake budget to the underlying transport as well.
+priv fn connect_session(url: address.Address, times: Timeouts) -> Session
+    needs { transport.Backend, std.sys.Clock } fails { Failure } {
+    let _ = request_block(url)?
+    let port = if url.port().is_empty() { 443u16 }
+        else { std.num.parse_u16(url.port()) ?? fail .Denied }
+    let stream = try {
+        transport.open_timed(url.hostname(), port, true, "h2,http/1.1", times.connect_ns)?
+    } catch { reason => fail translate(reason) }
+    Session { stream: move stream, host: url.host(), start: std.sys.Clock.now(), times }
+}
+
+/// RFC 9113 §3.4: disable push explicitly. Wait for peer limits before admitting streams.
+priv fn preface(mut s: Session) needs { transport.Backend } fails { Failure } {
+    let info = try { transport.poll(mut s.stream)? } catch { reason => fail translate(reason) }
+    let .Secure(peer) = info else { fail .Handshake }
+    if peer.alpn != "h2" { fail .Unsupported }
+    s.mux.output.push_bytes("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
+    // Reserve 256 KiB per stream, and enough connection credit for four such windows.
+    emit(mut s.mux.output, 4, 0, 0, [0,2,0,0,0,0,0,4,0,4,0,0])?
+    s.mux.rx_limit = 1048576
+    credit(mut s.mux.output, 0, s.mux.rx_limit-s.mux.rx)?
+    s.mux.rx = s.mux.rx_limit
+    s.ready = true
+}
+
+/// A GET has no request DATA. END_STREAM is sent with its HEADERS even at zero send credit.
+pub fn submit(mut s: Session, url: address.Address) -> u64
+    needs { std.sys.Clock } fails { Failure } {
+    open_lane(mut s, url, Request {})?
+}
+
+/// Open a stream with a declared upload length. DATA owns END_STREAM for nonempty bodies.
+priv fn open_lane(mut s: Session, url: address.Address, r: Request) -> u64
+    needs { std.sys.Clock } fails { Failure } {
+    if s.failed || s.mux.draining { fail .Reset }
+    if s.host != url.host() { fail .Denied }
+    if !s.mux.configured || s.mux.lanes.len() >= s.mux.maximum { fail .WouldBlock }
+    let block = encode_block(url, r)?
+    let id = s.mux.next
+    if id > 2147483647 { fail .Limit }
+    if s.mux.output.len() + block.len() + 9 > 65536 { fail .WouldBlock }
+    let flags: u8 = if r.body_bytes == 0 { 5 } else { 4 }
+    emit(mut s.mux.output, 1, flags, id, block)?
+    s.mux.next += 2
+    let interval = if r.body_bytes > 0 { s.times.idle_ns } else { s.times.first_byte_ns }
+    s.mux.lanes.push(Lane {
+        remaining: r.body_bytes, response: message(s.limits, r.method == .Head),
+        content: content(s.limits),
+        id, tx: s.mux.initial, times: s.times, rx: 262144,
+        deadline: std.sys.Clock.now().saturating_add(interval)
+    })
+    id.to_u64()
+}
+
+/// Grant a single consumer another piece. Other streams can continue while it is paused.
+pub fn grant(mut s: Session, id: u64) -> bool {
+    if id > 2147483647 { return false }
+    let i = lane(s.mux, id.to_u32()) ?? return false
+    if !s.mux.lanes[i].paused { return false }
+    s.mux.lanes[i].paused = false
+    true
+}
+
+/// RFC 9113 §6.4. Keep the connection's compression state alive after local cancellation.
+pub fn reset(mut s: Session, id: u64) fails { Failure } {
+    if id > 2147483647 { fail .Invalid }
+    let i = lane(s.mux, id.to_u32()) ?? fail .Invalid
+    emit(mut s.mux.output, 3, 0, id.to_u32(), [0, 0, 0, 8])?
+    let _ = s.mux.lanes.swap_remove(i) ?? fail .Invalid
+}
+
+/// Decode at most one input window and return one output window per scheduling turn.
+priv fn piece(mut l: Lane) -> Vec<u8> fails { Failure } {
+    let n = if l.content.drain { 0 } else { std.num.min(l.input.len(), WINDOW_BYTES) }
+    let end = l.end && n == l.input.len()
+    if end && !l.response.head && l.response.length is .Some(size) && l.response.status != 304 &&
+        size != l.response.wire_bytes { fail .Truncated }
+    let data = pull(mut l.content, l.response.encoding, l.input[..n], end)?
+    l.input.drop_front(n)
+    data
+}
+
+/// Stalls and peer resets terminate their own lane. A consumer must grant credit before
+/// more data is delivered; return flow-control credit only after its queue drains.
+priv fn deliver(mut m: Mux, now: u64) -> Option<Event> fails { Failure } {
+    for _ in 0..m.lanes.len() {
+        let i = m.cursor % m.lanes.len()
+        m.cursor = i + 1
+        let id = m.lanes[i].id
+        if m.lanes[i].error is .Some(reason) {
+            let _ = m.lanes.swap_remove(i) ?? fail .Invalid
+            emit(mut m.output, 3, 0, id, [0,0,0,1])?
+            return .Some(Event { id: id.to_u64(), result: .Err(reason) })
+        }
+        let timed = now >= m.lanes[i].deadline
+        if m.lanes[i].reset || timed {
+            let l = m.lanes.swap_remove(i) ?? fail .Invalid
+            if !l.reset { emit(mut m.output, 3, 0, id, [0, 0, 0, 8])? }
+            let why: Failure = if l.reset { .Reset } else { .Timeout }
+            return .Some(Event { id: id.to_u64(), result: .Err(why) })
+        }
+        if m.lanes[i].paused { continue }
+        if m.lanes[i].input.is_empty() && !m.lanes[i].content.drain && !m.lanes[i].end {
+            let n = m.lanes[i].credit
+            if n >= 16384 && m.lanes[i].rx <= 131072 {
+                credit(mut m.output, id, n)?
+                m.lanes[i].rx += n
+                m.lanes[i].credit = 0
+            }
+            continue
+        }
+        let bytes = match try piece(mut m.lanes[i]) {
+            .Ok(data) => data.clone()
+            .Err(reason) => {
+                let _ = m.lanes.swap_remove(i) ?? fail .Invalid
+                emit(mut m.output, 3, 0, id, [0, 0, 0, 1])?
+                return .Some(Event { id: id.to_u64(), result: .Err(reason) })
+            }
+        }
+        let last = m.lanes[i].content.finished
+        if !last && bytes.is_empty() { continue }
+        let page = response(m.lanes[i].response, move bytes)
+        if last {
+            if m.lanes[i].remaining > 0 { emit(mut m.output, 3, 0, id, [0,0,0,8])? }
+            let _ = m.lanes.swap_remove(i) ?? fail .Invalid
+        }
+        else { m.lanes[i].paused = true }
+        return .Some(Event { id: id.to_u64(), last, result: .Ok(page) })
+    }
+    .None
+}
+
+/// Submit at most one batch and consume at most one transport window before yielding.
+priv fn turn(mut s: Session) -> Option<Event>
+    needs { transport.Backend, std.sys.Clock } fails { Failure } {
+    let now = std.sys.Clock.now()
+    if !s.mux.configured && now.saturating_sub(s.start) >= s.times.connect_ns { fail .Timeout }
+    if !s.ready { preface(mut s)? }
+    if !s.mux.output.is_empty() {
+        match try transport.write(mut s.stream, s.mux.output) {
+            .Ok(_) => s.mux.output.clear()
+            .Err(.Busy) => {}
+            .Err(reason) => fail translate(reason)
+        }
+    }
+    if deliver(mut s.mux, now)? is .Some(event) { return .Some(event) }
+    match try transport.read(mut s.stream, transport.CHUNK_BYTES_MAX) {
+        .Ok(.Bytes(bytes)) => {
+            for i in 0..4 {
+                let at = i * WINDOW_BYTES
+                if at >= bytes.len() { break }
+                let end = std.num.min(bytes.len(), at+WINDOW_BYTES)
+                for frame in frames(mut s.decoder, bytes[at..end])? {
+                    incoming_frame(mut s.mux, frame, now)?
+                }
+            }
+            deliver(mut s.mux, now)?
+        }
+        .Ok(.End) => fail .Truncated
+        .Err(reason) => fail translate(reason)
+    }
+}
+
+/// WouldBlock permits waiting for backend events. Protocol errors poison only this session.
+pub fn pump(mut s: Session) -> Option<Event>
+    needs { transport.Backend, std.sys.Clock } fails { Failure } {
+    if s.failed { fail .Reset }
+    try { turn(mut s)? } catch {
+        reason => {
+            if reason == .WouldBlock { fail .WouldBlock }
+            s.failed = true
+            transport.cancel(mut s.stream)
+            fail reason
+        }
+    }
+}
+
+/// Release every lane and its bounded receive queue along with the transport.
+pub fn disconnect(move s: Session) needs { transport.Backend } {
+    let Session { stream, .. } = move s
+    transport.close(move stream)
+}

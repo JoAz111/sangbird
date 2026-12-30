@@ -1,0 +1,6 @@
+/// Inline text metrics, collapsing and line breaks.
+Package {
+    name: "web_text"
+    version: "0.0.1"
+    caps: []
+}

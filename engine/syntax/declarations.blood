@@ -1,0 +1,158 @@
+/// ECMA-262 §§10.2.11, 15.7.14 and Annex B.3. Function and class declaration instantiation.
+namespace syntax
+
+/// A named declaration has both a mutable outer binding and an immutable inner name.
+/// A class expression already declares its only name inside the class scope.
+priv fn class_binding(mut t: Tree, mut tables: Tables, id: u64) fails { Error } {
+    let n = t.nodes[id]
+    let name = part(t, n, 0)
+    if name.kind == .Empty { return }
+    let scope = n.scope.to_u64()
+    assert t.scopes[scope].kind == .Class
+    assert name.binding != NO_ID
+    if n.flags & DECLARED == 0 {
+        t.scopes[scope].class_self = name.binding.to_u64()
+        return
+    }
+    let key = key_id(scope, name.name.to_u64())
+    if tables.by_key.get_cloned(key).is_some() { fail issue(n, "class name") }
+    let index = t.bindings.len()
+    t.bindings.push(Binding {
+        name: name.name.to_u64(), node: id, scope, role: .ClassSelf,
+        initialized: n.end.to_u64(), tdz: true,
+    })
+    t.scopes[scope].class_self = index
+    tables.bindings[scope].push(index)
+    tables.by_key.insert(key, index)
+}
+
+/// Only an initializer or computed property introduces parameter expressions. A rest
+/// parameter or a plain destructuring pattern by itself does not split the var environment.
+priv fn has_expressions(t: Tree, params: Node) -> bool {
+    let todo: Vec<u64> = []
+    for i in 0..params.count.to_u64() { todo.push(child(t, params, i)) }
+    // Ends: follow disjoint binding patterns, stopping before any expression subtrees.
+    while !todo.is_empty() {
+        let id = todo.pop() ?? break
+        let n = t.nodes[id]
+        if n.kind is .Computed | .Assign { return true }
+        for i in 0..n.count.to_u64() { todo.push(child(t, n, i)) }
+    }
+    false
+}
+
+/// The Annex B replacement test ignores nested ordinary sloppy functions and simple catch
+/// parameters. All other lexical declarations and formal parameters are barriers.
+priv fn blocker(t: Tree, b: Binding) -> bool {
+    if b.role is .Var | .Arguments { return false }
+    if b.role == .Catch {
+        return part(t, t.nodes[t.scopes[b.scope].node], 0).kind != .Identifier
+    }
+    if b.role != .Function { return true }
+    let f = t.nodes[t.nodes[b.node].parent]
+    return f.flags & (ASYNC | GENERATOR | STRICT) != 0
+}
+
+/// Track the innermost blocking declaration per name. An eligibility query costs one
+/// lookup even when a deeply nested block contains many functions.
+priv fn hoist_blocks(mut t: Tree, mut tables: Tables) {
+    let heads: Vec<u64> = Vec.filled(t.names.len(), NONE)
+    let old: Vec<u64> = Vec.filled(t.bindings.len(), NONE)
+    let active = NONE
+    let eligible: Vec<u64> = []
+    for i in 0..t.scopes.len() {
+        let s = t.scopes[i]
+        // Ends: restore every entered scope at most once over the entire traversal.
+        while active != s.parent {
+            assert active < i
+            for id in tables.bindings[active] {
+                let b = t.bindings[id]
+                if heads[b.name] == id { heads[b.name] = old[id] }
+            }
+            active = t.scopes[active].parent
+        }
+        active = i
+        for id in tables.bindings[i] {
+            let b = t.bindings[id]
+            if blocker(t, b) {
+                old[id] = heads[b.name]
+                heads[b.name] = id
+            } else if b.role == .Function && s.kind == .Block {
+                let other = heads[b.name]
+                if other != NONE && t.scopes[t.bindings[other].scope].function == s.function {
+                    continue
+                }
+                eligible.push(id)
+            }
+        }
+    }
+    for id in eligible {
+        let b = t.bindings[id]
+        let scope = t.scopes[b.scope].variable
+        assert scope < b.scope
+        let key = key_id(scope, b.name)
+        let target = tables.by_key.get_cloned(key) ?? NONE
+        if target == NONE && scope != 0 && t.nodes[b.node].code == .KArguments {
+            let f = t.scopes[scope].function
+            target = t.scopes[f].arguments_binding
+            if target == NONE { continue }
+            t.scopes[f].uses_arguments = true
+        }
+        if target == NONE {
+            target = t.bindings.len()
+            t.bindings.push(Binding {
+                name: b.name, scope, node: b.node, role: .Var, initialized: 0,
+            })
+            tables.bindings[scope].push(target)
+            tables.by_key.insert(key, target)
+        }
+        t.bindings[id].annex_target = target
+    }
+}
+
+/// An arrow inherits its arguments owner. Direct eval can also read the implicit binding.
+/// Delay these decisions until all parameters and body declarations have been collected.
+priv fn implicit(mut t: Tree, mut tables: Tables) {
+    let arguments = NONE
+    for i in 0..t.names.len() { if t.names[i] == "arguments" { arguments = i } }
+    for step in 0..t.scopes.len() {
+        let i = t.scopes.len() - step - 1
+        let s = t.scopes[i]
+        if s.direct_eval || s.eval_visible {
+            t.scopes[i].eval_visible = true
+            if s.parent != NONE { t.scopes[s.parent].eval_visible = true }
+        }
+        t.scopes[i].uses_arguments = false
+        if s.kind != .Function || s.arguments_owner != i { continue }
+        if !s.uses_arguments && !t.scopes[i].eval_visible { continue }
+        if arguments == NONE {
+            arguments = t.names.len()
+            t.names.push("arguments")
+        }
+        assert arguments < t.names.len()
+        if tables.by_key.get_cloned(key_id(i, arguments)).is_some() { continue }
+        let f = t.nodes[s.node]
+        let body = part(t, f, f.count.to_u64() - 1).scope.to_u64()
+        assert t.scopes[body].kind == .Body
+        let existing = tables.by_key.get_cloned(key_id(body, arguments)) ?? NONE
+        if !s.parameter_expressions && existing != NONE {
+            if t.bindings[existing].role != .Var || t.scopes[body].arguments_function { continue }
+            t.scopes[i].arguments_binding = existing
+            t.bindings[existing].role = .Arguments
+            t.scopes[i].uses_arguments = true
+            continue
+        }
+        if t.scopes[i].eval_visible { t.scopes[i].uses_arguments = true }
+        let id = t.bindings.len()
+        if existing != NONE && t.bindings[existing].role == .Var
+            && !t.scopes[body].arguments_function {
+            t.scopes[i].arguments_copy = existing
+            t.scopes[i].uses_arguments = true
+        }
+        t.scopes[i].arguments_binding = id
+        tables.bindings[i].push(id)
+        t.bindings.push(Binding {
+            name: arguments, scope: i, node: s.node, role: .Arguments, initialized: 0,
+        })
+    }
+}

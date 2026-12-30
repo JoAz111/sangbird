@@ -1,0 +1,32 @@
+/// Both ends agree on the only supported authority: command input and reply output.
+namespace sandbox
+
+@derive(Copy, Eq)
+pub enum Policy { PipesOnly }
+@derive(Copy, Eq)
+pub enum Status { Ready, Unsupported, Refused }
+
+/// The supervisor samples and revokes only a process it owns and has not reaped.
+pub service Monitor {
+    fn resident(pid: u32) -> Option<u64>;
+    fn stop(pid: u32) -> bool;
+}
+
+/// The launcher checks support and strips the environment. The child enters before input.
+pub service Guard {
+    fn prepare(policy: Policy) -> Status;
+    fn enter(policy: Policy) -> Status;
+}
+
+/// Ports without enforcement cannot authorize even a provisional load.
+pub layer Missing: Guard {
+    fn prepare(_policy: Policy) -> Status { .Unsupported }
+    fn enter(_policy: Policy) -> Status { .Unsupported }
+}
+
+test "missing implementations refuse both sides" {
+    provide { Missing } {
+        assert Guard.prepare(.PipesOnly) == .Unsupported
+        assert Guard.enter(.PipesOnly) == .Unsupported
+    }
+}

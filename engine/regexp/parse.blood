@@ -1,0 +1,171 @@
+/// Iterative pattern grammar. An atom is quantified before joining its alternative.
+namespace regexp
+
+/// Saturate above the source limit. Compare the digit spans separately for overflowed bounds.
+priv fn decimal(s: [u16], mut i: u64) -> u32 {
+    let n: u32 = 0
+    // Ends: one ASCII digit per iteration.
+    while digit(at(s, i)) < 10 {
+        if n < 100000000 { n = n * 10 + digit(at(s, i)) }
+        i += 1
+    }
+    assert i <= s.len()
+    assert n < 1000000000
+    std.num.min(n, 100000000u32)
+}
+
+/// Compare unbounded decimal magnitudes without BigInt allocation.
+priv fn greater(s: [u16], x: u64, b: u64, y: u64, d: u64) -> bool {
+    let a = x
+    let c = y
+    // Ends: both cursors skip a finite prefix of zeros.
+    while a < b && s[a] == 48 { a += 1 }
+    // Ends: each iteration removes a leading zero.
+    while c < d && s[c] == 48 { c += 1 }
+    if b - a != d - c { return b - a > d - c }
+    for k in 0..(b - a) {
+        if s[a + k] != s[c + k] { return s[a + k] > s[c + k] }
+    }
+    false
+}
+
+/// Leave an incomplete brace sequence untouched for legacy literal fallback.
+priv fn bounds(s: [u16], mut i: u64) -> Option<Node> fails { Error } {
+    let n = Node { kind: .Repeat, high: END }
+    match at(s, i) {
+        42 => {}
+        43 => n.value = 1
+        63 => n.high = 1
+        123 => {
+            let a = i + 1
+            let j = a
+            n.value = decimal(s, mut j)
+            if j == a { return .None }
+            let b = j
+            if at(s, j) == 44 {
+                j += 1
+                let c = j
+                let max = decimal(s, mut j)
+                if at(s, j) != 125 { return .None }
+                if j > c {
+                    if greater(s, a, b, c, j) { fail Error { at: i } }
+                    n.high = max
+                }
+            } else {
+                if at(s, j) != 125 { return .None }
+                n.high = n.value
+            }
+            i = j
+        }
+        _ => return .None
+    }
+    i += 1
+    if at(s, i) == 63 {
+        n.negative = true
+        i += 1
+    }
+    assert i <= s.len()
+    assert n.value <= n.high
+    .Some(n)
+}
+
+/// Parse one non-group atom or assertion. Only legacy lookahead permits quantification.
+priv fn atom(s: [u16], mut p: Parser) -> Node fails { Error } {
+    let u = p.out.flags.unicode
+    let start = p.i
+    if bounds(s, mut p.i)? is .Some(_) { fail Error { at: start } }
+    let c = point(s, mut p.i, u)
+    assert p.i > start
+    assert p.i <= s.len()
+    match c {
+        91 => return class_set(s, mut p)?
+        92 => return escape(s, mut p, false)?
+        46 => return Node { kind: .Dot, modes: p.modes }
+        94 => return Node { kind: .Start, modes: p.modes }
+        36 => return Node { kind: .Finish, modes: p.modes }
+        93 | 123 | 125 => if u { fail Error { at: start } }
+        _ => {}
+    }
+    Node { kind: .Char, value: c, modes: p.modes }
+}
+
+/// Join the last sequence to completed alternatives, preserving empty branches.
+priv fn finish(mut p: Parser, frame: Frame) -> u32 {
+    let seq = frame.seq
+    if seq == END { seq = add(mut p, Node { kind: .Empty }) }
+    assert seq.to_u64() < p.out.nodes.len()
+    if frame.alt == END { return seq }
+    assert frame.alt < seq
+    add(mut p, Node { kind: .Choice, left: frame.alt, right: seq })
+}
+
+/// A quantified group owns all captures within its body, reset on each iteration.
+priv fn append(s: [u16], mut p: Parser, mut f: Frame, n: Node) fails { Error } {
+    let id = add(mut p, n)
+    if bounds(s, mut p.i)? is .Some(q) {
+        if (n.kind is .Start | .Finish | .Boundary)
+            || (n.kind == .Look && (n.behind || p.out.flags.unicode)) {
+            fail Error { at: p.i }
+        }
+        let repeat = q
+        repeat.left = id
+        id = add(mut p, repeat)
+    }
+    assert id.to_u64() < p.out.nodes.len()
+    assert f.seq == END || f.seq < id
+    if f.seq != END { id = add(mut p, Node { kind: .Sequence, left: f.seq, right: id }) }
+    f.seq = id
+}
+
+/// Parse UTF-16 without native recursion. The source limit matches the syntax host.
+pub fn compile(s: [u16], options: str) -> Program fails { Error } {
+    if s.len() > 8388608 { fail Error { at: 0 } }
+    let opts = flags(options)?
+    let p = Parser { out: Program { flags: opts }, modes: opts.modes }
+    census(s, mut p)
+    p.paths.push((0, END))
+    let f = Frame { node: Node { kind: .Group } }
+    // Ends: each iteration consumes at least one unit, including group boundaries.
+    while p.i < s.len() {
+        match at(s, p.i) {
+            40 => {
+                p.i += 1
+                p.stack.push(f)
+                f = open(s, mut p, f.branch)?
+            }
+            41 => {
+                p.i += 1
+                let n = f.node
+                n.left = finish(mut p, f)
+                p.modes = n.modes
+                f = p.stack.pop() ?? fail Error { at: p.i }
+                append(s, mut p, mut f, n)?
+            }
+            124 => {
+                p.i += 1
+                f.alt = finish(mut p, f)
+                f.seq = END
+                let path = p.paths[f.branch]
+                f.branch = p.paths.len().to_u32()
+                p.paths.push(path)
+            }
+            _ => {
+                let n = atom(s, mut p)?
+                append(s, mut p, mut f, n)?
+            }
+        }
+    }
+    if !p.stack.is_empty() { fail Error { at: p.i } }
+    let root = finish(mut p, f)
+    assert root.to_u64() + 1 == p.out.nodes.len()
+    assert p.i == s.len()
+    for n in p.out.nodes {
+        if n.kind != .Named { continue }
+        for pair in p.out.names {
+            if pair.0 == p.out.text[n.value] { break }
+        } else { fail Error { at: p.i } }
+    }
+    lower(mut p.out)
+    plan(mut p.out)
+    p.out
+}

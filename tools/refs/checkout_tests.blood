@@ -1,0 +1,71 @@
+/// Make a small local Git repository with a synthetic origin. No operation needs a remote.
+namespace refs
+
+priv fn rejected(pin: Pin, path: str, fetch: bool, expected: std.sys.IoKind) -> bool needs {
+    std.sys.Fs, std.sys.Process, std.sys.Stdio
+} fails { std.sys.Nonzero } {
+    try {
+        ensure(pin, path, fetch)?
+        false
+    } catch {
+        std.sys.IoError { kind, .. } => kind == expected
+        _ => ?
+    }
+}
+
+priv fn exercise_checkout(root: str) -> bool needs {
+    std.sys.Fs, std.sys.Process, std.sys.Stdio
+} fails { std.sys.IoError, std.sys.Nonzero, std.Malformed } {
+    let path = "$root/example"
+    let file = "$path/index.bs"
+    let pin = Pin {
+        name: "example", project: "example/spec", commit: REV, entry: "index.bs", sparse: [],
+    }
+    if !rejected(pin, path, false, .NotFound)? { return false }
+    if std.sys.Fs.exists(path)? { return false }
+    std.sys.Fs.make_dir_all(path)?
+    std.sys.write_text(file, "original\n")?
+    if !rejected(pin, path, true, .NotFound)? { return false }
+    if std.sys.Fs.read_text(file)? != "original\n" { return false }
+    let _ = git(path, ["init", "--quiet"], false)?
+    let _ = git(path, ["remote", "add", "origin", remote(pin)], false)?
+    let _ = git(path, ["add", "index.bs"], false)?
+    let _ = git(path, [
+        "-c", "user.name=Fixture", "-c", "user.email=fixture@example.org",
+        "commit", "--quiet", "-m", "Example specification",
+    ], false)?
+    if !rejected(pin, path, true, .Invalid)? { return false }
+    pin.commit = git(path, ["rev-parse", "HEAD"], false)?.trim().clone()
+    ensure(pin, path, false)?
+    let other = pin.clone()
+    other.project = "different/origin"
+    if !rejected(other, path, false, .Invalid)? { return false }
+    other = pin.clone()
+    other.entry = "untracked.bs"
+    std.sys.write_text("$path/untracked.bs", "outside the commit\n")?
+    if !rejected(other, path, false, .Invalid)? { return false }
+    let _ = git(path, ["sparse-checkout", "set", "--no-cone", "/index.bs"], false)?
+    if !rejected(pin, path, false, .Invalid)? { return false }
+    pin.sparse = ["/index.bs"]
+    ensure(pin, path, false)?
+    std.sys.write_text(file, "local edit\n")?
+    let object = "${pin.commit}:index.bs"
+    if read_blob(path, object, 9)? != "original\n" { return false }
+    for limit in [0u64, 8u64] {
+        let result = try read_blob(path, object, limit)
+        if !(result is .Err(std.sys.IoError { kind: .Invalid, .. })) { return false }
+    }
+    let missing = try read_blob(path, "${pin.commit}:untracked.bs", 1024)
+    if !(missing is .Err(std.sys.IoError { kind: .Invalid, .. })) { return false }
+    if !rejected(pin, path, true, .Invalid)? { return false }
+    std.sys.Fs.read_text(file)? == "local edit\n" && !std.sys.Fs.exists("$path.incoming")?
+}
+
+test "reference verification stays offline and preserves existing trees" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.new()?
+        let result: Option<bool> = try exercise_checkout(folder.path())
+        folder.close()?
+        assert result is .Some(true)
+    }
+}

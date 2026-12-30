@@ -1,0 +1,135 @@
+/// Cra d0fc6914 PaneToolbarView.swift:778–887 and ToolbarColor.swift (MIT, NOTICE.md).
+namespace desktop
+
+/// Read a two by twelve point patch from the first committed frame. Surface pixels are
+/// packed RGBA words in the renderer's logical viewport, independent of backing scale.
+priv fn sample_bar(surface: compositor.Surface) -> Option<u32> {
+    let w = surface.width
+    if w < 2 || surface.height < 12 || w > surface.pixels.len()/12 { return .None }
+    let red = 0u32
+    let green = 0u32
+    let blue = 0u32
+    for y in 0..12 {
+        for x in w-2..w {
+            let pixel = surface.pixels[y*w+x]
+            red += pixel >> 24
+            green += (pixel >> 16) & 255
+            blue += (pixel >> 8) & 255
+        }
+    }
+    assert red <= 6120
+    assert green <= 6120
+    assert blue <= 6120
+    .Some((((red+12)/24) << 16) | (((green+12)/24) << 8) | ((blue+12)/24))
+}
+
+/// The committed document owns the reading. A scroll must not retint the bar.
+@derive(Copy)
+priv struct BarSample { document: navigation.Document, rgb: u32 }
+
+/// Retain only visible pane readings; the session limits splits to eight panes.
+priv fn remember_colors(mut s: State) {
+    if !shell.has_toolbar(s.view, s.snap.space) { return }
+    for i in 0..s.cards.len() {
+        let card = s.cards[i]
+        if card.pending.is_some() { continue }
+        let .Some(document) = card.document else { continue }
+        if i < s.colors.len() && s.colors[i] is .Some(old) && old.document == document {
+            continue
+        }
+        let .Some(surface) = card.surface else { continue }
+        let rgb = sample_bar(surface) ?? continue
+        for _ in s.colors.len()..i+1 { s.colors.push(.None) }
+        assert i < s.colors.len()
+        assert i < 8
+        s.colors[i] = .Some(BarSample { document, rgb })
+    }
+}
+
+/// A toolbar press always targets the pane whose button received it.
+priv fn pane_command(mut s: State, i: u64, key: shell.Key, mut cmds: ui.Cmds<Msg>) {
+    let p = s.snap.space
+    if p.focused_pane.is_some() && i < p.panes.len() {
+        let item = p.panes[i].item
+        if p.selected != .Some(item) { act(mut s, .Select { item }) }
+    }
+    command_key(mut s, key, mut cmds)
+}
+
+/// Use Cra's 26-point targets with seven-point corners on the normal bar.
+priv fn tool(mut v: ui.View<Msg>, pane: u64, key: shell.Key, symbol: str, label: str,
+    ink: ui.Color, live: bool) {
+    let style = ui.Style { radius: 7.0 }
+    if live { style.hover_bg = .Some(ink.with_alpha(if ink.r > 0.5 { 0.1 } else { 0.05 })) }
+    let box = ui.Box {
+        w: .Fixed(26.0), h: .Fixed(26.0), align: .Center, justify: .Center, style: v.style(style)
+    }
+    v.row(label, box) { mut v =>
+        let color = ink.scale_alpha(if live { 1.0 } else { 0.38 })
+        v.system_symbol("mark", symbol, 18.0, 13.0, 1, .Color { color })
+    }
+    if live {
+        v.on_click(.Pane { pane, key })
+        v.describe_click_label(label)
+    }
+}
+
+/// Reserve equal widths on either side so the host stays centered when the toggle moves.
+priv fn toolbar(mut v: ui.View<Msg>, s: State, i: u64, width: f32, active: bool) {
+    let p = s.snap.space
+    let rgb = if p.theme.dark { 0u32 } else { 0xffffffu32 }
+    if i < s.colors.len() && i < s.cards.len() && s.colors[i] is .Some(sample)
+        && s.cards[i].document == .Some(sample.document) { rgb = sample.rgb }
+    let c = ui.rgb_bytes(rgb)
+    let light = 0.2126*c[0].to_f64()+0.7152*c[1].to_f64()+0.0722*c[2].to_f64() > 153.0
+    let ink = ui.Color.from_rgb(if light { 0 } else { 0xffffff }, 0.75)
+    let style = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(rgb, 1.0)) })
+    let split = p.focused_pane.is_some() && p.panes.len() > 1
+    let toggle = !split && !s.view.side.visible
+    let wide = width >= 300.0
+    let flank = if wide { 122.0 } else { 64.0 }
+    let pad = ui.Insets.xy(8.0, 0.0)
+    let group = ui.Box { w: .Fixed(flank), pad, align: .Center }
+    let hovered = v.hover_within(v.scope_id().child("tools"))
+    let height: f32 = if light { 31.0 } else { 32.0 }
+    v.row("tools", ui.Box { h: .Fixed(height), align: .Center, style }) { mut v =>
+        v.row("left", group) { mut v =>
+            if toggle { tool(mut v, i, .CmdS, "sidebar.left", "Toggle sidebar", ink, true) }
+            let back = !active || enabled(s, .NavBack)
+            let forward = !active || enabled(s, .NavForward)
+            tool(mut v, i, .Back, "arrow.left", "Back", ink, back)
+            tool(mut v, i, .Forward, "arrow.right", "Forward", ink, forward)
+            if wide && (active || hovered) {
+                tool(mut v, i, .Reload, "arrow.clockwise", "Reload", ink, p.selected.is_some())
+            }
+        }
+        let url = address(p)
+        if split && session.find(p, p.panes[i].item) is .Some(index) {
+            url = p.items[index].live_url.clone()
+        }
+        let host = session.host(url)
+        let label = if host.is_empty() { url } else { host }
+        let font = ui.Font { size_pt: 13.0, face: ui.FACE_MEDIUM }
+        let title = end_title(mut v, label, font, (width-2.0*flank-24.0).max(0.0))
+        let center = ui.Box { h: .Fixed(26.0), gap: 5.0, align: .Center, justify: .Center }
+        v.row("host", center) { mut v =>
+            if !title.is_empty() {
+                v.system_symbol("link", "link", 14.0, 12.0, 1, .Color { color: ink })
+                v.text("name", title, v.style(ui.Style { font, color: .Some(ink) }))
+            }
+        }
+        v.on_click(.Pane { pane: i, key: .CmdL })
+        v.describe_click_label("Edit address $label")
+        v.row("right", ui.Box { justify: .End, ..group }) { mut v =>
+            if split { tool(mut v, i, .CmdW, "xmark", "Close pane", ink, true) }
+            else {
+                let live = shell.split_action(p).is_some()
+                tool(mut v, i, .Split, "rectangle.split.2x1", "Add Split View", ink, live)
+            }
+        }
+    }
+    if light {
+        let line = ui.Color.from_rgb(rgb, 1.0).over_srgb(ui.Color.from_rgb(0, 1.0), 0.05)
+        v.rect("hairline", ui.Box { h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(line) }) })
+    }
+}

@@ -1,0 +1,87 @@
+/// Element payloads index attribute groups, character payloads index canonical UTF-16.
+namespace dom
+
+@derive(Eq)
+priv struct Instruction { id: u64, target: str }
+
+/// Empty groups share slot zero. Name lookups never allocate or copy attribute values.
+pub fn attributes(doc: Document, id: u64) -> view Vec<Attribute> from { doc } {
+    assert doc.attributes[0].is_empty()
+    if id >= doc.nodes.len() || doc.nodes[id].tag.starts_with("#") { return doc.attributes[0] }
+    let slot = doc.nodes[id].payload
+    assert slot < doc.attributes.len()
+    doc.attributes[slot]
+}
+
+/// Publish the parser spelling after charging the same number of attribute values.
+pub fn token_names(mut doc: Document, id: u64, attrs: Vec<Attribute>) fails { Invalid } {
+    assert id < doc.nodes.len()
+    let slot = doc.nodes[id].payload
+    assert !doc.nodes[id].tag.starts_with("#")
+    assert attrs.len() == doc.attributes[slot].len()
+    let bytes = doc.payload_bytes
+    for i in 0..attrs.len() {
+        bytes = bytes - doc.attributes[slot][i].name.len() + attrs[i].name.len()
+    }
+    if bytes > PAYLOAD_BYTES_MAX { fail Invalid { reason: "attribute name bytes" } }
+    doc.payload_bytes = bytes
+    for i in 0..attrs.len() {
+        doc.attributes[slot][i].name = attrs[i].name.clone()
+        doc.attributes[slot][i].ns = attrs[i].ns
+    }
+    index_id(mut doc, id, true)
+}
+
+/// UTF-8 is only a presentation view. DOM operations always read the original units.
+pub fn data(doc: Document, id: u64) -> str requires id < doc.nodes.len() {
+    if !doc.nodes[id].tag.starts_with("#") { return "" }
+    let slot = doc.nodes[id].payload
+    assert slot < doc.characters.len()
+    std.utf16.utf16_to_utf8_lossy(doc.characters[slot])
+}
+
+/// Avoid converting or copying text for :empty.
+pub fn empty_data(doc: Document, id: u64) -> bool {
+    id >= doc.nodes.len() || !doc.nodes[id].tag.starts_with("#") ||
+        doc.characters[doc.nodes[id].payload].is_empty()
+}
+
+/// Coalescing into a script-created node must retain unpaired surrogates.
+pub fn append_data(mut doc: Document, id: u64, text: str) fails { Invalid } {
+    assert doc.nodes[id].tag == "#text"
+    let slot = doc.nodes[id].payload
+    let units = std.utf16.utf8_to_utf16(text)
+    charge_text(mut doc, 0, units.len())?
+    doc.characters[slot].append_move(units)
+    changed(mut doc, id, .Data)
+}
+
+/// Maintain numeric order across slot reuse for binary search.
+pub fn instruction(mut doc: Document, parent: Option<u64>, target: str, text: str)
+    -> u64 fails { Invalid } {
+    let id = insert(mut doc, parent, "#pi", text)?
+    let at = doc.targets.len()
+    // Ends: every step visits an earlier target.
+    while at > 0 && doc.targets[at - 1].id > id { at -= 1 }
+    doc.targets.insert(at, Instruction { id, target: target.clone() }) ??
+        fail Invalid { reason: "instruction index" }
+    assert doc.targets.len() <= doc.nodes.len()
+    assert doc.nodes[id].tag == "#pi"
+    id
+}
+
+/// Binary search keeps a long sequence of instructions cheap to serialize.
+pub fn target(doc: Document, id: u64) -> str {
+    let lo: u64 = 0
+    let hi = doc.targets.len()
+    // Ends: remove the midpoint and at least half of the remaining range.
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        assert mid < doc.targets.len()
+        let item = doc.targets[mid]
+        if item.id == id { return item.target.clone() }
+        if item.id < id { lo = mid + 1 } else { hi = mid }
+    }
+    assert lo == hi
+    ""
+}

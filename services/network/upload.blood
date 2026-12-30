@@ -1,0 +1,152 @@
+/// Request metadata and bounded upload credit shared by both protocol encoders.
+namespace network
+
+@derive(Copy, Eq)
+pub enum Method { Get, Head, Post, Put, Delete, Patch, Options }
+pub struct Header { pub name: str, pub value: str }
+pub struct Request {
+    pub method: Method = .Get
+    pub headers: Vec<Header> = []
+    pub body_bytes: u64 = 0
+}
+
+/// Emit an exact case-sensitive method token.
+priv fn token(method: Method) -> str {
+    match method {
+        .Get => "GET"
+        .Head => "HEAD"
+        .Post => "POST"
+        .Put => "PUT"
+        .Delete => "DELETE"
+        .Patch => "PATCH"
+        .Options => "OPTIONS"
+    }
+}
+
+/// Reserve framing, origin, credential and connection metadata for the service.
+priv fn allowed(name: str) -> bool {
+    if name.starts_with("proxy-") || name.starts_with("sec-") { return false }
+    match name {
+        "host" | "content-length" | "transfer-encoding" | "connection" | "te" | "trailer" |
+        "upgrade" | "keep-alive" | "expect" | "accept-encoding" | "cookie" | "cookie2" |
+        "authorization" | "origin" | "referer" | "via" | "date" | "accept-charset" |
+        "access-control-request-method" | "access-control-request-headers" |
+        "x-http-method" | "x-http-method-override" | "x-method-override" => false
+        _ => true
+    }
+}
+
+/// Reserve room for pseudo-fields and the URL in a single 16 KiB HEADERS frame.
+priv fn validate(r: Request) fails { Failure } {
+    if r.body_bytes > 0 && (r.method == .Get || r.method == .Head) { fail .Invalid }
+    if r.headers.len() > 64 { fail .Limit }
+    let size: u64 = 0
+    for h in r.headers {
+        if !resources.valid_header(h.name, h.value) || h.value.trim() != h.value { fail .Invalid }
+        if !allowed(std.text.ascii_lower_str(h.name)) { fail .Denied }
+        size += h.name.len() + h.value.len() + 10
+        if size > 11000 { fail .Limit }
+    }
+}
+
+/// RFC 9110 §8.6: POST and PUT can explicitly carry a zero-length representation.
+priv fn send_length(r: Request) -> bool {
+    r.body_bytes > 0 || r.method == .Post || r.method == .Put || r.method == .Patch
+}
+
+/// Set framing before any bytes reach a reused or newly authenticated socket.
+priv fn prepare(mut x: Exchange, job: Job, limits: Limits) {
+    let r = job.request
+    x.remaining = r.body_bytes
+    x.received = message(limits, r.method == .Head)
+    x.content = content(limits)
+    x.text = request_head(x.text, r)
+}
+
+/// Preserve the previously checked request target, authority and persistence policy.
+priv fn request_head(base: str, r: Request) -> str {
+    let text = "${token(r.method)} ${base[4..base.len()-2]}"
+    for h in r.headers { text.push("${h.name}: ${h.value}\r\n") }
+    if send_length(r) { text.push("Content-Length: ${r.body_bytes}\r\n") }
+    text.push("\r\n")
+    text
+}
+
+/// Accept a prefix only when both HTTP/2 windows and the bounded send batch permit it.
+priv fn upload_lane(mut m: Mux, stream: u64, data: [u8]) -> u64 fails { Failure } {
+    let i = lane(m, stream.to_u32()) ?? fail .Invalid
+    if m.lanes[i].end || m.lanes[i].reset { fail .Reset }
+    if data.len > m.lanes[i].remaining { fail .Invalid }
+    if m.tx <= 0 || m.lanes[i].tx <= 0 || m.output.len() >= 65527 { return 0 }
+    let space = std.num.min(65527-m.output.len(), WINDOW_BYTES)
+    let credit = std.num.min(m.tx.to_u64(), m.lanes[i].tx.to_u64())
+    let n = std.num.min(data.len, std.num.min(space, credit))
+    let flags: u8 = if n == m.lanes[i].remaining { 1 } else { 0 }
+    emit(mut m.output, 0, flags, stream.to_u32(), data[..n])?
+    m.tx -= n.to_i64()
+    m.lanes[i].tx -= n.to_i64()
+    m.lanes[i].remaining -= n
+    n
+}
+
+/// Submit a body prefix. Zero means drive the pool before offering the same bytes again.
+/// The caller retains any suffix. There is no rewind or automatic body replay.
+pub fn upload(mut p: Pool, id: u64, data: [u8]) -> u64
+    needs { transport.Backend, std.sys.Clock } fails { Failure } {
+    if data.len == 0 { return 0 }
+    if binding(p, id) is .Some(pair) {
+        let (i,j) = pair
+        let stream = p.shared[i].jobs[j].stream
+        if stream == 0 { return 0 }
+        let n = upload_lane(mut p.shared[i].session.mux, stream, data)?
+        if n > 0 {
+            let k = lane(p.shared[i].session.mux, stream.to_u32()) ?? fail .Invalid
+            let interval = if p.shared[i].session.mux.lanes[k].remaining == 0 {
+                p.times.first_byte_ns
+            } else { p.times.idle_ns }
+            p.shared[i].session.mux.lanes[k].deadline = std.sys.Clock.now().saturating_add(interval)
+        }
+        return n
+    }
+    for i in 0..p.active.len() {
+        if p.active[i].job.id != id { continue }
+        if !p.active[i].exchange.sent { return 0 }
+        if data.len > p.active[i].exchange.remaining { fail .Invalid }
+        let n = std.num.min(WINDOW_BYTES, data.len)
+        match try transport.write(mut p.active[i].exchange.stream, data[..n]) {
+            .Ok(_) => {
+                p.active[i].exchange.remaining -= n
+                p.active[i].exchange.start = std.sys.Clock.now()
+                return n
+            }
+            .Err(.Busy) => return 0
+            .Err(e) => fail translate(e)
+        }
+    }
+    for job in p.waiting { if job.id == id { return 0 } }
+    fail .Invalid
+}
+
+test "RFC 9113 section 6.9 upload respects both windows and ends exactly once" {
+    let m = Mux { tx: 3, lanes: [Lane { id: 1, tx: 2, remaining: 4 }] }
+    assert upload_lane(mut m, 1, "abcd")? == 2
+    assert m.output[4] == 0
+    assert upload_lane(mut m, 1, "cd")? == 0
+    m.lanes[0].tx = 2
+    assert upload_lane(mut m, 1, "cd")? == 1
+    assert upload_lane(mut m, 1, "d")? == 0
+    m.tx = 1
+    assert upload_lane(mut m, 1, "d")? == 1
+    assert m.output[25] == 1
+    assert (try upload_lane(mut m, 1, "x")) is .Err(.Invalid)
+}
+
+test "request fields cannot override framing, credentials, authority or Expect" {
+    for name in ["Host", "CoNNection", "content-length", "Transfer-Encoding", "cookie",
+        "Expect", "Sec-Fetch-Site", "Proxy-Authorization", "Upgrade"] {
+        let r = Request { headers: [Header { name: name.clone(), value: "x" }] }
+        assert (try validate(r)) is .Err(.Denied)
+    }
+    let r = Request { headers: [Header { name: "X", value: "x\r\nY: z" }] }
+    assert (try validate(r)) is .Err(.Invalid)
+}

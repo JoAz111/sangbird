@@ -1,0 +1,7 @@
+/// ECMAScript front end, independent of execution.
+Package {
+    name: "syntax"
+    version: "0.0.1"
+    caps: []
+    deps: [Dep { name: "regexp", caps: [] }]
+}

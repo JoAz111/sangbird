@@ -1,0 +1,25 @@
+# Compiler stores, captures and local output.
+.blood/
+/build/
+/out/
+/target/
+.DS_Store
+
+# Read-only upstream source checkouts. Only the pins and guide travel with this repo.
+/references/src/
+
+# The examples in this tree are invented. Real browsing data stays outside it.
+.env
+.env.*
+*.key
+*.pem
+*.p8
+*.p12
+*.db
+*.sqlite*
+*.har
+*.pcap*
+*.log
+profiles/
+downloads/
+cookies.txt

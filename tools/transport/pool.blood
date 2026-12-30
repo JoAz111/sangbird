@@ -1,0 +1,69 @@
+/// Live pool checks use the same trust layer as the certificate controls.
+namespace transport_tests
+
+test "RFC 9112 section 9.4 independent plain sockets" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, network.Plain } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0),
+            std.sys.ListenOptions { backlog: 2 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let a = transport.open("127.0.0.1", port, false, "")?
+        defer transport.close(move a)
+        let b = transport.open("127.0.0.1", port, false, "")?
+        defer transport.close(move b)
+        let first = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move first)
+        let second = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move second)
+        transport.cancel(mut a)
+        for _ in 0..100 {
+            if (try transport.poll(mut b)) != .Err(.Busy) { break }
+            transport.Backend.wait(10000000)
+        }
+        assert transport.poll(mut b)? == .Plain
+        transport.write(mut b, "ok")?
+        transport.half_close(mut b)?
+        let bytes = std.bytes.Bytes.new()
+        assert std.sys.Net.recv_upto(second, mut bytes, 2)? == 2
+    }
+}
+
+/// RFC 9112 §9.4: queued and active cancellation release capacity independently.
+priv fn parallel_page(url: address.Address)
+    needs { std.sys.Clock, transport.Backend, transport_macos.Native, std.sys.Stdio }
+    fails { transport.Failure } {
+    let pool = network.pool()
+    defer network.shutdown(move pool)
+    for i in 0..12 {
+        let priority: network.Priority = if i == 11 { .Document } else { .Image }
+        let _ = network.enqueue(mut pool, url, priority) ?? fail .Limit
+    }
+    let before = transport_macos.started()
+    if network.step(mut pool).is_some() { fail .Io }
+    // The first authenticated selection unlocks five more HTTP/1.1 slots.
+    for _ in 0..500 {
+        if transport_macos.started() - before == 6 { break }
+        if network.step(mut pool).is_some() { fail .Io }
+        transport.Backend.wait(1000000)
+    }
+    if transport_macos.started() - before != 6 { fail .Limit }
+    if !network.withdraw(mut pool, 12) || !network.withdraw(mut pool, 10) { fail .Io }
+    let completed: u64 = 0
+    for _ in 0..10000 {
+        if network.step(mut pool) is .Some(event) {
+            if event.id == 12 || event.id == 10 { fail .Io }
+            if event.result is .Err(reason) {
+                std.sys.Stdio.eprintln("pool id=${event.id} failed $reason after $completed")
+                fail .Io
+            }
+            let .Ok(page) = event.result else { fail .Io }
+            if page.body != std.bytes.of_str("<p>ok</p>") { fail .Truncated }
+            completed += 1
+            if completed == 10 {
+                std.sys.Stdio.eprintln("pool: six concurrent, two cancelled, ten completed")
+                return
+            }
+        } else { transport.Backend.wait(10000000) }
+    }
+    fail .Timeout
+}

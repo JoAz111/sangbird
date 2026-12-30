@@ -1,0 +1,12 @@
+/// Offline WPT tree construction driver.
+Package {
+    name: "htmltests"
+    version: "0.0.1"
+    entry: "htmltests.main"
+    caps: [.Env, .Fs, .Stdio]
+    deps: [
+        Dep { name: "dom", caps: [] }
+        Dep { name: "page", caps: [] }
+        Dep { name: "web_html", caps: [] }
+    ]
+}

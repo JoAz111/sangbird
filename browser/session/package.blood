@@ -1,0 +1,6 @@
+/// Browser-owned window state.
+Package {
+    name: "session"
+    version: "0.0.1"
+    caps: []
+}

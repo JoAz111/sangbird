@@ -1,0 +1,105 @@
+/// Pinned upstream sources. The first path in each row must be a readable file.
+namespace refs
+
+priv const CATALOG: str = "references/pins.txt"
+priv const ROOT: str = "references/src"
+
+priv struct Pin {
+    name: str
+    project: str
+    commit: str
+    entry: str
+    sparse: Vec<str>
+}
+
+priv fn remote(pin: Pin) -> str {
+    "https://github.com/${pin.project}.git"
+}
+
+priv fn valid_commit(hash: str) -> bool {
+    if hash.len() != 40 { return false }
+    for b in std.bytes.of_str(hash) {
+        if !(b >= 'a' && b <= 'f') && !(b >= '0' && b <= '9') { return false }
+    }
+    true
+}
+
+/// Local names have no path separators, Git options or case aliases.
+priv fn valid_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 48 || name.starts_with("-") { return false }
+    for b in std.bytes.of_str(name) {
+        if b == '-' || (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') { continue }
+        return false
+    }
+    true
+}
+
+priv fn valid_path(path: str, pattern: bool) -> bool {
+    if path.is_empty() || path.len() > 256 || path.starts_with("/") { return false }
+    if path.contains("..") || path.contains("//") || path.starts_with("-") { return false }
+    if !pattern && path.ends_with("/") { return false }
+    for part in path.split("/") { if part.starts_with(".") { return false } }
+    for b in std.bytes.of_str(path) {
+        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') {
+            continue
+        }
+        if b == '/' || b == '.' || b == '-' || b == '_' || (pattern && b == '*') { continue }
+        return false
+    }
+    true
+}
+
+/// Validate the entire row before any part of it reaches Git.
+priv fn parse_row(line: str) -> Option<Pin> {
+    let fields = line.split_whitespace()
+    if fields.len() < 4 || fields.len() > 96 { return .None }
+    if !valid_name(fields[0]) || !valid_commit(fields[2]) { return .None }
+    if !valid_path(fields[1], false) || fields[1].split("/").len() != 2 { return .None }
+    if !valid_path(fields[3], false) { return .None }
+    let sparse: Vec<str> = []
+    if fields.len() > 4 {
+        for i in 3..fields.len() {
+            if !valid_path(fields[i], true) { return .None }
+            sparse.push("/${fields[i]}")
+        }
+    }
+    .Some(Pin {
+        name: fields[0].clone(), project: fields[1].clone(), commit: fields[2].clone(),
+        entry: fields[3].clone(), sparse,
+    })
+}
+
+priv fn parse_pins(text: str) -> Vec<Pin> fails { std.sys.IoError } {
+    let result: Vec<Pin> = []
+    let names = Set.new<str>()
+    let lines = text.lines()
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line.is_empty() || line.starts_with("#") { continue }
+        let pin = parse_row(line) ?? fail std.sys.io(.Invalid, "$CATALOG:${i + 1}")
+        if !names.insert(pin.name.clone()) { fail std.sys.io(.Invalid, "$CATALOG:${i + 1}") }
+        result.push(pin)
+    }
+    if result.is_empty() { fail std.sys.io(.Invalid, CATALOG) }
+    result
+}
+
+/// The source map relies on these names and projects. Review a move before changing them.
+priv fn required_projects(pins: Vec<Pin>) fails { std.sys.IoError } {
+    for (name, project) in [
+        ("blood", "anomalyco/blood"), ("tigerstyle", "tigerbeetle/tigerbeetle"),
+        ("cra", "crabrowser/cra"), ("firefox", "mozilla-firefox/firefox"),
+        ("chromium", "chromium/chromium"), ("v8", "v8/v8"), ("webkit", "WebKit/WebKit"),
+        ("ladybird", "LadybirdBrowser/ladybird"), ("specs", "w3c/browser-specs"),
+        ("webref", "w3c/webref"), ("wpt", "web-platform-tests/wpt"), ("test262", "tc39/test262"),
+        ("ecma262", "tc39/ecma262"), ("ecma402", "tc39/ecma402"), ("html", "whatwg/html"),
+        ("url", "whatwg/url"), ("fetch", "whatwg/fetch"), ("dom", "whatwg/dom"),
+        ("css", "w3c/csswg-drafts"),
+    ] {
+        let present = false
+        for pin in pins {
+            if pin.name == name && pin.project == project { present = true }
+        }
+        if !present { fail std.sys.io(.Invalid, "$CATALOG: expected $name from $project") }
+    }
+}

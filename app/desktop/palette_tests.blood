@@ -1,0 +1,172 @@
+/// Cra d0fc6914 CommandBarOpening and CommandBarRowWindow scenarios (MIT, see NOTICE.md).
+namespace desktop
+
+test "public URLs and searches show a card without enqueueing navigation or changing history" {
+    provide { std.sys.Host, ui.WindowHost, std.Unsafe, sandbox_macos.Host } {
+        let ids = navigation.Routes.open()
+        defer navigation.Routes.dispose(move ids)
+        let r = ui.app.Runner.open_headless<ui.app.Main, Msg>(.Scale1x)
+        defer r.close()
+        r.set_idle_wait_ms(0)
+        let s = start(.None)
+        let pool = Vec.new_linear<renderers.Live>()
+        defer shutdown(move pool)
+        assert settle(mut s, mut r, mut ids, mut pool)
+        let before = s.snap.clone()
+        let cmd = ui.Mods { cmd: true }
+        let openers: Vec<u32> = ['t', 'l']
+        for ch in openers {
+            for text in ["https://example.org/path", "example.org", "rust and iron"] {
+                assert press_key(mut r, mut s, mut ids, .Char { ch }, cmd)
+                assert inject(mut r, mut s, .Commit { text: text.clone() })
+                assert turn(mut s, mut r, mut ids)
+                assert inject(mut r, mut s, .Key { key: .Enter })
+                assert s.request.is_none()
+                assert s.snap == before
+                assert turn(mut s, mut r, mut ids)
+                let message = s.notice ?? fail navigation.Exhausted {}
+                if text == "rust and iron" { assert message.contains("Search") }
+                else { assert message.contains("public web") }
+                assert s.tracks.len() == 1
+                assert s.tracks[0].writer.history.len() == 1
+                assert press_key(mut r, mut s, mut ids, .Escape, ui.Mods {})
+                assert s.notice.is_none()
+            }
+        }
+    }
+}
+
+test "Cra command-bar-shortcut-closes and restore last closed tab through keyboard" {
+    provide { std.sys.Host, ui.WindowHost, std.Unsafe, sandbox_macos.Host } {
+        let ids = navigation.Routes.open()
+        defer navigation.Routes.dispose(move ids)
+        let r = ui.app.Runner.open_headless<ui.app.Main, Msg>(.Scale1x)
+        defer r.close()
+        r.set_idle_wait_ms(0)
+        let s = start(.None)
+        let pool = Vec.new_linear<renderers.Live>()
+        defer shutdown(move pool)
+        assert settle(mut s, mut r, mut ids, mut pool)
+        let cmd = ui.Mods { cmd: true }
+        let shift = ui.Mods { cmd: true, shift: true }
+        let opt = ui.Mods { cmd: true, opt: true }
+        let original = s.snap.space.selected
+        assert press_key(mut r, mut s, mut ids, .Char { ch: 't' }, cmd)
+        assert inject(mut r, mut s, .Commit { text: "again" })
+        assert turn(mut s, mut r, mut ids)
+        assert press_key(mut r, mut s, mut ids, .Down, opt)
+        assert s.view.bar.is_none()
+        assert s.snap.space.selected != original
+        assert press_key(mut r, mut s, mut ids, .Up, opt)
+        assert s.snap.space.selected == original
+        assert press_key(mut r, mut s, mut ids, .Char { ch: 'w' }, cmd)
+        assert s.snap.space.selected != original
+        assert press_key(mut r, mut s, mut ids, .Char { ch: 't' }, shift)
+        assert s.snap.space.selected == original
+    }
+}
+
+/// Exercise the native keyboard route, including the focus change on the next frame.
+priv fn press_key(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: State,
+    mut ids: navigation.Routes, key: ui.KeyIn, mods: ui.Mods) -> bool
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Net, ui.WindowHost } {
+    inject(mut r, mut s, .Key { key, mods }) && turn(mut s, mut r, mut ids)
+}
+
+test "Cmd T type Down Return switches to an existing tab and Escape cancels Edit Address" {
+    provide { std.sys.Host, ui.WindowHost, std.Unsafe, sandbox_macos.Host } {
+        let ids = navigation.Routes.open()
+        defer navigation.Routes.dispose(move ids)
+        let r = ui.app.Runner.open_headless<ui.app.Main, Msg>(.Scale1x)
+        defer r.close()
+        r.set_idle_wait_ms(0)
+        let s = start(.None)
+        let pool = Vec.new_linear<renderers.Live>()
+        defer shutdown(move pool)
+        assert settle(mut s, mut r, mut ids, mut pool)
+        let cmd = ui.Mods { cmd: true }
+        let count = s.snap.space.items.len()
+        assert press_key(mut r, mut s, mut ids, .Char { ch: 't' }, cmd)
+        assert inject(mut r, mut s, .Commit { text: "flexbox", composed: false })
+        assert turn(mut s, mut r, mut ids)
+        assert s.results[1].hint == "Switch to Tab"
+        assert press_key(mut r, mut s, mut ids, .Down, ui.Mods {})
+        assert press_key(mut r, mut s, mut ids, .Enter, ui.Mods {})
+        assert address(s.snap.space) == FLEX
+        assert s.snap.space.items.len() == count
+        assert press_key(mut r, mut s, mut ids, .Tab, ui.Mods {})
+        let prior = window_focus(mut r)
+        assert prior != ui.Id.none()
+        assert press_key(mut r, mut s, mut ids, .Char { ch: 'l' }, cmd)
+        assert s.field.value == FLEX
+        assert s.field.selected() == FLEX
+        assert press_key(mut r, mut s, mut ids, .Escape, ui.Mods {})
+        assert s.view.bar.is_none()
+        assert window_focus(mut r) == prior
+        assert address(s.snap.space) == FLEX
+    }
+}
+
+/// Inspect the committed semantic tree, not the strings passed to the view builder.
+priv fn semantics(mut r: ui.app.Runner<ui.app.Main, Msg>) -> str {
+    let ix = r.find_slot(ui.app.MAIN) ?? return ""
+    let .Some(slot) = r.take_slot(ix) else { return "" }
+    let scene = slot.session.scene
+    let bar = ui.key("window").child("modal").child("placement").child("bar")
+    let row = bar.child("slot0").child("result")
+    let field = query_id()
+    let typed = scene.a11y.node(field) is .Some(f) && f.role == .TextField
+    let named = scene.a11y.speak(field).contains("Search or Enter URL")
+    let button = scene.a11y.node(row) is .Some(b) && b.role == .Button
+    let title = scene.a11y.speak(row).contains("Switch to Tab")
+    let focused = scene.focused() == field
+    let dialog = scene.a11y.node(bar) is .Some(d) && d.role == .Dialog
+    let speech = scene.a11y.speak(bar)
+    r.restore_slot(ix, move slot)
+    if typed && named && button && title && focused && dialog && speech.contains("Command Bar") {
+        return "ok"
+    }
+    speech
+}
+
+test "the field owns option movement, line selection, undo and marked Escape" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let ids = navigation.Routes.open()
+        defer navigation.Routes.dispose(move ids)
+        let r = ui.app.Runner.open_headless<ui.app.Main, Msg>(.Scale1x)
+        defer r.close()
+        r.set_idle_wait_ms(0)
+        let s = start(.None)
+        assert turn(mut s, mut r, mut ids)
+        assert turn(mut s, mut r, mut ids)
+        let cmd = ui.Mods { cmd: true }
+        assert press_key(mut r, mut s, mut ids, .Char { ch: 't' }, cmd)
+        assert semantics(mut r) == "ok"
+        assert inject(mut r, mut s, .Commit { text: "one two", composed: false })
+        assert turn(mut s, mut r, mut ids)
+        assert press_key(mut r, mut s, mut ids, .Left, ui.Mods { opt: true, shift: true })
+        // The scene owns arrow selection until the next edit carries it to TextField.
+        assert inject(mut r, mut s, .Commit { text: "new" })
+        assert turn(mut s, mut r, mut ids)
+        assert s.field.value == "one new"
+        assert press_key(mut r, mut s, mut ids, .Char { ch: 'z' }, cmd)
+        assert s.field.selected() == "two"
+        let paste = ui.FieldChange { operation: .Paste, selection: s.field.selection, text: "三" }
+        assert r.send(mut s, ui.app.MAIN, Msg.Edit(paste), on)
+        assert turn(mut s, mut r, mut ids)
+        assert s.field.value == "one 三"
+        assert press_key(mut r, mut s, mut ids, .Char { ch: 'z' }, cmd)
+        assert s.field.value == "one two"
+        assert press_key(mut r, mut s, mut ids, .Left, cmd)
+        assert press_key(mut r, mut s, mut ids, .Right, ui.Mods { cmd: true, shift: true })
+        assert inject(mut r, mut s, .Commit { text: "whole" })
+        assert turn(mut s, mut r, mut ids)
+        assert s.field.value == "whole"
+        assert inject(mut r, mut s, .Preedit { text: "日本", cursor_end: 6 })
+        assert turn(mut s, mut r, mut ids)
+        assert press_key(mut r, mut s, mut ids, .Escape, ui.Mods {})
+        assert s.view.bar.is_some()
+        assert s.field.marked_line.is_empty()
+        assert s.field.value == "whole"
+    }
+}

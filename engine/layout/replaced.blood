@@ -1,0 +1,101 @@
+/// Replaced inline and block content. Keep source-space offsets independent of visible size.
+namespace layout
+
+@derive(Copy, Eq)
+pub struct Natural { pub slot: u64 = 0, pub width: u64 = 0, pub height: u64 = 0 }
+
+@derive(Eq)
+pub struct Placement {
+    pub slot: u64
+    pub x: u64
+    pub y: u64
+    pub width: u64
+    pub height: u64
+    pub offset_x: u64
+    pub offset_y: u64
+    pub full_width: u64
+    pub full_height: u64
+}
+
+/// Missing or out-of-range dimensions select the same fallback as a failed request.
+priv fn source(sizes: Vec<Natural>, i: u64) -> Option<Natural> {
+    if i >= sizes.len() { return .None }
+    let size = sizes[i]
+    if size.width == 0 || size.height == 0 || size.width > 8192 || size.height > 8192 {
+        return .None
+    }
+    .Some(size)
+}
+
+/// CSS2 a4b56897 §10.3.2, §10.6.2: resolve the definite axis first. Apply ratios
+/// to the content area, even for border-box sizing. Broken images measure their alt.
+priv fn replaced(mut item: Item, doc: dom.Document, i: u64, sizes: Vec<Natural>,
+    s: style.Computed, mut text: Vec<web_text.Line>) {
+    item.replaced = true
+    let x = item.axes[0]
+    let y = item.axes[1]
+    let w: i64 = 0
+    let h: i64 = 0
+    if source(sizes, i) is .Some(size) {
+        w = size.width.to_i64()
+        h = size.height.to_i64()
+        if x.automatic && !y.automatic { w = inner(y) * w / h }
+        if x.automatic { x.size = clamp(x, w + x.start + x.end) }
+        if y.automatic { h = inner(x) * size.height.to_i64() / size.width.to_i64() }
+        if x.automatic && y.automatic {
+            // CSS2 §10.4: transfer a binding block-axis constraint back to the
+            // content width, then honor any conflicting inline-axis minimum.
+            let used = clamp(y, h + y.start + y.end) - y.start - y.end
+            if used != h {
+                let scaled = used * size.width.to_i64() / size.height.to_i64()
+                x.size = clamp(x, scaled + x.start + x.end)
+            }
+        }
+    } else {
+        let units = dom.attribute(doc, i, "alt") ?? []
+        let alt = std.utf16.utf16_to_utf8_lossy(units)
+        if !alt.is_empty() && s.font_size != 0 {
+            let width = if x.automatic { LIMIT } else { inner(x) }
+            text = web_text.wrap_lines(alt, s.font_size, std.num.max(1, width).to_u64())
+            for line in text {
+                w = std.num.max(w, line.width.to_i64())
+                h += line.height.to_i64()
+            }
+        }
+        if x.automatic { x.size = clamp(x, w + x.start + x.end) }
+    }
+    if y.automatic { y.size = clamp(y, h + y.start + y.end) }
+    assert x.size >= x.start + x.end
+    assert y.size >= y.start + y.end
+    x.automatic = false
+    y.automatic = false
+    item.axes = [x, y]
+}
+
+/// Intersect the original content rectangle with every ancestor clip. Do not scale
+/// to the clipped dimensions: the missing strip still contributes to sampling.
+priv fn place(mut scene: Scene, item: Item, i: u64, sizes: Vec<Natural>, clip: Clip,
+    s: style.Computed, text: Vec<web_text.Line>, base: u32) {
+    let x = item.axes[0]
+    let y = item.axes[1]
+    let left = x.origin + x.start
+    let top = y.origin + y.start
+    let l = std.num.max(left, clip.left)
+    let t = std.num.max(top, clip.top)
+    let r = std.num.min(left + inner(x), clip.right)
+    let b = std.num.min(top + inner(y), clip.bottom)
+    if l >= r || t >= b { return }
+    assert l >= 0
+    assert t >= 0
+    let .Some(size) = source(sizes, i) else {
+        let bounds = Clip { left: l, top: t, right: r, bottom: b }
+        emit(mut scene, text, Item { parent: i }, item, s, bounds, base)
+        return
+    }
+    scene.images.push(Placement {
+        slot: size.slot, x: l.to_u64(), y: t.to_u64(),
+        width: (r - l).to_u64(), height: (b - t).to_u64(),
+        offset_x: (l - left).to_u64(), offset_y: (t - top).to_u64(),
+        full_width: inner(x).to_u64(), full_height: inner(y).to_u64(),
+    })
+}

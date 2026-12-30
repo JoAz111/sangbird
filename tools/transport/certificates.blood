@@ -1,0 +1,115 @@
+/// Local fixtures use the OpenSSL 4 command line only as an independent test peer.
+namespace transport_tests
+
+priv fn issue(root: str, args: Vec<str>) needs { std.sys.Process, std.sys.Stdio }
+    fails { std.sys.IoError, transport.Failure } {
+    let cmd = std.sys.command("openssl")
+    cmd.cwd = root.clone()
+    cmd.args = args.clone()
+    cmd.timeout_ns = 15_000_000_000
+    let output = std.sys.Process.run_status(cmd)?
+    if output.status != (.Code { code: 0 }) {
+        std.sys.Stdio.eprintln(output.stderr)
+        fail .Io
+    }
+}
+
+/// One disposable trust anchor, one leaf and no system store changes.
+priv fn authorities(root: str) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { std.sys.IoError, transport.Failure } {
+    issue(root, [
+        "req", "-new", "-x509", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=Test Root",
+        "-keyout", "root.key", "-out", "root.pem", "-days", "2",
+        "-addext", "basicConstraints=critical,CA:TRUE",
+    ])?
+    issue(root, ["x509", "-in", "root.pem", "-outform", "DER", "-out", "root.der"])?
+    issue(root, [
+        "req", "-new", "-nodes", "-newkey", "rsa:2048", "-subj", "/CN=local.test",
+        "-keyout", "leaf.key", "-out", "leaf.csr",
+    ])?
+    let config = "basicConstraints=CA:FALSE\nsubjectAltName=DNS:local.test\n"
+    config.push("extendedKeyUsage=serverAuth\n")
+    std.sys.Fs.write("$root/ext.cnf", std.bytes.of_str(config))?
+    issue(root, [
+        "x509", "-req", "-in", "leaf.csr", "-CA", "root.pem", "-CAkey", "root.key",
+        "-set_serial", "3", "-extfile", "ext.cnf", "-out", "valid.pem", "-days", "1",
+    ])?
+}
+
+/// Reserve a candidate port on the loopback interface. A lost bind race fails the case.
+priv fn free_port() -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
+    let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 0)
+    let listener = std.sys.Net.listen(addr, std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.local_port(listener)?
+}
+
+/// File-serving mode runs in a separate directory containing only the synthetic response.
+priv fn server(root: str, port: u16, single: bool) -> std.sys.IoChild
+    needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("openssl")
+    cmd.cwd = if single { root.clone() } else { "$root/pages" }
+    let prefix = if single { "" } else { "../" }
+    cmd.timeout_ns = if single { 10_000_000_000 } else { 120_000_000_000 }
+    cmd.args = [
+        "s_server", "-quiet", "-accept", "127.0.0.1:$port", "-cert", "${prefix}valid.pem",
+        "-key", "${prefix}leaf.key", "-alpn", "http/1.1", "-tls1_3",
+    ]
+    if single { cmd.args.append_move(["-naccept", "1", "-no_ign_eof"]) }
+    else { cmd.args.append_move(["-HTTP", "-http_server_binmode"]) }
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+}
+
+/// The same server captures decrypted application data on stdout in both cases.
+priv fn check_peer(root: str, trusted: bool)
+    needs { std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Stdio, transport.Backend }
+    fails { std.sys.IoError, transport.Failure } {
+    let port = free_port()?
+    let child = server(root, port, true)?
+    std.sys.Clock.sleep(std.time.millis(120))
+    let received = std.bytes.Bytes.new()
+    let result = try exchange(port, trusted, mut child, mut received)
+    let output = child.close()?
+    let prefix = received.to_str() ?? fail transport.Failure.Invalid
+    let actual = "$prefix${output.stdout}"
+    std.sys.Stdio.eprintln("trusted=$trusted server application bytes=${actual.len()}")
+    if result is .Err(reason) {
+        std.sys.Stdio.eprintln("exchange failed: $reason; server: ${output.stderr}")
+        fail reason
+    }
+    let expected = if trusted { "client data\n" } else { "" }
+    if actual != expected { fail .Io }
+}
+
+/// OpenSSL may exit on stdin EOF before servicing a pending TLS receive. Wait for the
+/// decrypted control request before replying, then check for extra bytes on close.
+priv fn exchange(port: u16, trusted: bool, mut child: std.sys.IoChild,
+    mut received: std.bytes.Bytes)
+    needs { std.sys.Clock, std.sys.Process, std.sys.Stdio, transport.Backend }
+    fails { transport.Failure } {
+    let s = transport.open("local.test", port, true, "http/1.1")?
+    defer transport.close(move s)
+    if !trusted {
+        if (try wait_ready(mut s)) != .Err(.Certificate) { fail .Handshake }
+        if (try transport.write(mut s, b"client data\n")) != .Err(.Certificate) { fail .Io }
+        std.sys.Stdio.eprintln("Failure.Certificate")
+        return
+    }
+    let info = wait_ready(mut s)?
+    let .Secure(peer) = info else { fail .Handshake }
+    if peer.version != .Tls13 || peer.alpn != "http/1.1" { fail .Handshake }
+    std.sys.Stdio.eprintln("TLS 1.3 ${peer.certificate} ${peer.alpn}")
+    transport.write(mut s, b"client data\n")?
+    for _ in 0..12 {
+        if received.len() >= 12 { break }
+        if (child.read_stdout_within(mut received, 1000000000) ?? fail .Io) == 0 { fail .Io }
+    }
+    if (try child.write_all(b"server data\n")) is .Err(_) { fail .Io }
+    let data = read_chunk(mut s)?
+    if data != .Bytes(std.bytes.of_str("server data\n")) { fail .Io }
+    std.sys.Stdio.eprintln("client received server data")
+    child.close_stdin()
+    transport.half_close(mut s)?
+    if read_chunk(mut s)? != .End { fail .Truncated }
+    std.sys.Stdio.eprintln("clean end")
+}

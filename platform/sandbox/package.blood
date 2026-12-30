@@ -1,0 +1,6 @@
+/// Portable renderer authority.
+Package {
+    name: "sandbox"
+    version: "0.0.1"
+    caps: []
+}

@@ -1,0 +1,83 @@
+/// Decode first-frame straight RGBA without granting the decoder any host access.
+namespace images
+
+/// Synchronous offline resource provider. Only embedded data is authorized here.
+pub fn embedded(url: str, remaining: u64) -> Option<display.ImageBlit> {
+    if remaining < 4 { return .None }
+    let .Ok(data) = try decode_data_url(url, remaining / 4, display.IMAGE_BYTES_MAX)
+        else { return .None }
+    assert data.rgba.len() <= remaining
+    assert data.rgba.len() == data.width * data.height * 4
+    .Some(display.ImageBlit {
+        x: 0, y: 0, width: data.width, height: data.height,
+        src_width: data.width, src_height: data.height, rgba: data.rgba,
+    })
+}
+
+pub struct DecodeError { pub reason: str }
+@derive(Eq)
+pub struct Decoded { pub width: u64, pub height: u64, pub rgba: Vec<u8> }
+
+/// Cap both the encoded resource and the decoded allocation before decoding the raster.
+pub fn decode_bytes(bytes: [u8], pixels_max: u64, bytes_max: u64) -> Decoded fails {
+    DecodeError
+} {
+    let budget = std.num.min(bytes_max, display.IMAGE_BYTES_MAX)
+    let pixels = std.num.min(pixels_max, budget / 4)
+    if bytes.len > budget || pixels == 0 { fail DecodeError { reason: "image budget" } }
+    let caps = image.Caps { max_pixels: pixels }
+    let .Ok(header) = try image.inspect(bytes, caps) else {
+        fail DecodeError { reason: "image header" }
+    }
+    let width = header.w.to_u64()
+    let height = header.h.to_u64()
+    if width == 0 || height == 0 || width > display.SIDE_MAX || height > display.SIDE_MAX
+        || width * height > pixels { fail DecodeError { reason: "image dimensions" } }
+    let .Ok(result) = try image.decode(bytes, caps) else {
+        fail DecodeError { reason: "image raster" }
+    }
+    assert result.w == header.w
+    assert result.h == header.h
+    assert result.pixels.len() == width * height * 4
+    assert result.pixels.len() <= budget
+    Decoded { width, height, rgba: result.pixels }
+}
+
+/// Accept a bounded image media type and strict RFC 4648 payload, sniffing the actual codec.
+pub fn decode_data_url(url: str, pixels_max: u64, bytes_max: u64) -> Decoded fails {
+    DecodeError
+} {
+    let bad = DecodeError { reason: "image data URL" }
+    let budget = std.num.min(bytes_max, display.IMAGE_BYTES_MAX)
+    let limit = std.enc.base64_encoded_len(budget, .Standard)
+    if url.len() > limit + 128 { fail bad }
+    let comma = std.bytes.find_byte(url, 0, url.len(), ',')
+    if comma >= url.len() || comma >= 128 { fail bad }
+    let prefix = std.text.ascii_lower_str(url[..comma].clone())
+    if !prefix.starts_with("data:image/") || !prefix.ends_with(";base64")
+        || prefix.len() <= 18 { fail bad }
+    for i in 11..prefix.len() - 7 {
+        let c = prefix.byte(i)
+        if !std.text.is_ascii_alnum(c) && c != '-' && c != '+' && c != '.' { fail bad }
+    }
+    let start = comma + 1
+    if url.len() - start > limit { fail bad }
+    let raw: [u8] = url
+    let .Ok(bytes) = try std.enc.base64_decode_vec(raw[start..], .Standard) else { fail bad }
+    assert bytes.len() <= budget + 2
+    decode_bytes(bytes, pixels_max, budget)?
+}
+
+/// Recheck caller-constructed rasters before passing them to the display protocol.
+pub fn to_blit(decoded: Decoded, x: u64, y: u64, width: u64, height: u64) -> display.ImageBlit
+    fails { display.Invalid } {
+    if decoded.rgba.len() > display.IMAGE_BYTES_MAX {
+        fail display.Invalid { reason: "image bytes" }
+    }
+    let blit = display.ImageBlit {
+        x, y, width, height, src_width: decoded.width, src_height: decoded.height,
+        rgba: decoded.rgba.clone(),
+    }
+    display.validate_image(blit)?
+    blit
+}

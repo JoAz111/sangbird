@@ -1,0 +1,98 @@
+/// Equal wire serializations must never grant opaque principals shared authority.
+namespace policy
+
+test "wildcards, exceptions, private domains and unknown suffixes use the prevailing rule" {
+    assert site_host("x.a.b.kawasaki.jp") == "a.b.kawasaki.jp"
+    assert site_host("x.city.kawasaki.jp") == "city.kawasaki.jp"
+    assert site_host("test.www.ck") == "www.ck"
+    assert site_host("x.test.blogspot.com") == "test.blogspot.com"
+    assert site_host("x.a.unknown") == "a.unknown"
+    assert site_host("127.0.0.1") == "127.0.0.1"
+}
+
+test "opaque identity survives inheritance but never a second data load" {
+    let ids = identity.Counter.new()
+    defer identity.Counter.close(move ids)
+    let url = address.parse("data:,x")?
+    let a = derive_origin(url, mut ids, .None)?
+    let b = derive_origin(url, mut ids, .None)?
+    assert serialize(a) == "null"
+    assert !same_origin(a, b)
+    assert !same_site(a, b)
+    let child = derive_origin(address.parse("about:blank#x")?, mut ids, .Some(a.clone()))?
+    assert same_origin(a, child)
+}
+
+test "effective ports, blob inner origins and file isolation" {
+    let ids = identity.Counter.new()
+    defer identity.Counter.close(move ids)
+    let defaults: Vec<(str, u16)> = [
+        ("http", 80), ("https", 443), ("ws", 80), ("wss", 443), ("ftp", 21)
+    ]
+    for (scheme, port) in defaults {
+        let url = address.parse("$scheme://Example.org:$port/path")?
+        let origin = derive_origin(url, mut ids, .None)?
+        assert serialize(origin) == "$scheme://example.org"
+        assert same_origin(origin, derive_origin(address.parse("$scheme://example.org")?,
+            mut ids, .None)?)
+    }
+    let blob = address.parse("blob:https://example.org:8443/id")?
+    assert serialize(derive_origin(blob, mut ids, .None)?) == "https://example.org:8443"
+    for text in ["file:///fixture", "blob:ftp://example.org/x", "about:blank", "custom:thing"] {
+        let url = address.parse(text)?
+        let first = derive_origin(url, mut ids, .None)?
+        assert serialize(first) == "null"
+        assert !same_origin(first, derive_origin(url, mut ids, .None)?)
+    }
+}
+
+test "schemeful site boundaries and cookie gates" {
+    let ids = identity.Counter.new()
+    defer identity.Counter.close(move ids)
+    let top = derive_origin(address.parse("https://bank.co.uk")?, mut ids, .None)?
+    let evil = derive_origin(address.parse("https://evil.co.uk")?, mut ids, .None)?
+    let sub = derive_origin(address.parse("https://x.bank.co.uk:81")?, mut ids, .None)?
+    let plain = derive_origin(address.parse("http://bank.co.uk")?, mut ids, .None)?
+    assert !same_site(top, evil)
+    assert same_site(top, sub)
+    assert !same_origin(top, sub)
+    assert !same_site(top, plain)
+    let context = CookieContext { secure: true, top_level: true, method: "GET" }
+    assert !cookie_allowed(.Strict, context, top, evil)
+    assert cookie_allowed(.Lax, context, top, evil)
+    assert cookie_allowed(.None, context, top, evil)
+    assert !cookie_allowed(.None, context, top, plain)
+    context.top_level = false
+    assert !cookie_allowed(.Lax, context, top, evil)
+    context.secure = false
+    assert !cookie_allowed(.None, context, top, evil)
+    for (a, b) in [("localhost", "sub.localhost"), ("127.0.0.1", "127.0.0.2"),
+        ("[::1]", "[::2]"), ("local", "other"), ("a.github.io", "b.github.io")] {
+        let left = derive_origin(address.parse("https://$a/")?, mut ids, .None)?
+        let right = derive_origin(address.parse("https://$b/")?, mut ids, .None)?
+        assert !same_site(left, right)
+    }
+}
+
+test "mixed content, credentialed CORS and sanitized referrers" {
+    let ids = identity.Counter.new()
+    defer identity.Counter.close(move ids)
+    let url = address.parse("https://user:secret@example.org/path?query#fragment")?
+    let top = derive_origin(url, mut ids, .None)?
+    for host in ["localhost", "127.0.0.1", "[::1]"] {
+        assert mixed_allowed(top, address.parse("http://$host/")?)
+    }
+    assert !mixed_allowed(top, address.parse("http://127.evil.test/")?)
+    assert cors_allowed(top, "*", false, "")
+    assert !cors_allowed(top, "*", true, "true")
+    assert !cors_allowed(top, "https://example.org", true, "")
+    assert cors_allowed(top, "https://example.org", true, "true")
+    assert !cors_allowed(top, "https://example.org/", false, "")
+    let other = address.parse("https://elsewhere.test/")?
+    assert referrer(.NoReferrer, url, url) == ""
+    assert referrer(.SameOrigin, url, url) == "https://example.org/path?query"
+    assert referrer(.SameOrigin, url, other) == ""
+    assert referrer(.StrictOriginWhenCrossOrigin, url, other) == "https://example.org/"
+    let plain = address.parse("http://example.org/")?
+    assert referrer(.StrictOriginWhenCrossOrigin, url, plain) == ""
+}

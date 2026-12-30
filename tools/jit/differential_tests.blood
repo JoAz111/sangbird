@@ -1,0 +1,129 @@
+/// Call only private synthetic IR, never content or serialized code.
+namespace jitlab
+
+/// Publication failure is distinct from every valid result and exit code.
+priv fn native(image: [u8], arg: u64, fuel: u64) -> (u64, u64) needs { codemem.Memory } {
+    codemem.Memory.invoke(image, arg, fuel) ?? (9999, 0)
+}
+
+priv fn compare(ops: [jit.Op], arg: u64, fuel: u64) needs { codemem.Memory } {
+    let ref_result = jit.interpret(ops, arg, fuel)
+    assert ref_result.is_some()
+    if !codemem.Memory.available() {
+        assert evaluate(ops, arg, fuel) == ref_result
+        return
+    }
+    let image = build_image(ops) ?? []
+    assert !image.is_empty()
+    let result = native(image, arg, fuel)
+    assert ref_result == .Some(result)
+}
+
+test "backedges recursion and exhaustion unwind with the same reason" {
+    provide { std.Unsafe } { provide { codemem.Host } {
+        for n in [0u64, 1, 2, 7, 14] {
+            compare(counted(), n, 10000)
+            compare(fib(), n, 10000)
+        }
+        compare(fib(), 10, 3)
+        compare(fib(), 999, 200)
+        compare([jit.Op { kind: .Jump }, jit.Op { kind: .Return }], 0, 7)
+        assert jit.interpret(fib(), 14, 10000) == .Some((0, 377))
+        assert jit.interpret(counted(), 10, 100) == .Some((0, 45))
+    } }
+}
+
+/// Blood's shrinking runner uses the VM, which cannot provide Darwin. Drive native seeds here.
+test "integer and double expressions generated on Tape" {
+    provide { std.Unsafe } { provide { codemem.Host } {
+        for seed in 0..256 {
+            let t = std.tape.fresh(seed)
+            compare(generated(mut t), seed, 100)
+        }
+    } }
+}
+
+priv fn generated(mut t: std.Tape) -> Vec<jit.Op> {
+    let ops: Vec<jit.Op> = []
+    let base: u64 = if t.pick(2) == 0 { 0 } else { 4 }
+    for i in 0..4 {
+        let n = t.uint_span(1, 31)
+        let bits = if base == 0 { n } else { (n.to_f64() / 8.0).to_bits() }
+        ops.push(jit.Op { kind: .Const, d: base + i, imm: bits })
+    }
+    for _ in 0..t.uint_span(1, 24) {
+        let kind: jit.Kind = match t.pick(4) {
+            0 => .Add
+            1 => .Sub
+            2 => .Mul
+            _ => if base == 0 { .Square } else { .Div }
+        }
+        let a = base + t.pick(4)
+        let b = base + t.pick(4)
+        ops.push(jit.Op { d: base + t.pick(3), a, b: if kind is .Div { 7 } else { b }, kind })
+    }
+    ops.push(jit.Op { kind: .Return, a: base + t.pick(3) })
+    ops
+}
+
+test "ordered guards reject NaN and resume at their own PC" {
+    let ops: Vec<jit.Op> = [
+        jit.Op { kind: .Const, d: 4, imm: std.f64.NAN.to_bits() },
+        jit.Op { kind: .GuardLess, a: 4, b: 5 },
+        jit.Op { kind: .Return },
+    ]
+    provide { std.Unsafe } { provide { codemem.Host } {
+        compare(ops, 23, 1)
+        assert jit.interpret(ops, 23, 1) == .Some((4, 0))
+        ops[0].imm = (-0.5f64).to_bits()
+        compare(ops, 23, 1)
+    } }
+}
+
+/// Deliberately faulty instruction selection, independent of the target register file.
+priv fn broken_lowering(ops: [jit.Op]) -> Option<Vec<u8>> {
+    let wrong: Vec<jit.Op> = []
+    for op in ops {
+        let selected = op
+        if op.kind is .Add { selected.kind = .Sub }
+        wrong.push(selected)
+    }
+    build_image(wrong)
+}
+
+test "the oracle catches lowering ADD as SUB" {
+    let ops: Vec<jit.Op> = [
+        jit.Op { kind: .Const, d: 1, imm: 3 },
+        jit.Op { kind: .Add, b: 1 },
+        jit.Op { kind: .Return },
+    ]
+    let image = build_image(ops) ?? []
+    let expected = jit.interpret(ops, 9, 1)
+    provide { std.Unsafe } { provide { codemem.Host } {
+        if !codemem.Memory.available() {
+            assert evaluate(ops, 9, 1) == .Some((0, 12))
+            return
+        }
+        assert expected == .Some(native(image, 9, 1))
+        let broken = broken_lowering(ops) ?? []
+        let actual = native(broken, 9, 1)
+        assert actual == (0, 6)
+        assert expected != .Some(actual)
+    } }
+}
+
+test "a failed speculation restarts the pure function in the interpreter" {
+    let ops: Vec<jit.Op> = [
+        jit.Op { kind: .Const, d: 1, imm: 7 },
+        jit.Op { kind: .GuardLess, b: 1 },
+        jit.Op { kind: .Square },
+        jit.Op { kind: .Return },
+    ]
+    provide { std.Unsafe } { provide { codemem.Host } {
+        let (exit, _) = evaluate(ops, 8, 1) ?? (9999, 0)
+        assert exit == 4
+        assert jit.recover(ops, 8, exit, 1) == .Some((0, 64))
+        assert jit.recover(ops, 8, 1, 1).is_none()
+        assert jit.recover(ops, 8, 5, 1).is_none()
+    } }
+}

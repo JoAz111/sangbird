@@ -1,0 +1,144 @@
+/// HTML dfb63a41 source:154800–154955. An isolated stack and tokenizer never execute scripts.
+namespace web_html
+
+/// The temporary html element is disconnected and its children become the fragment result.
+pub fn fragment(mut doc: dom.Document, context: str, source: str, scripting: bool)
+    -> u64 fails { Invalid, dom.Invalid } {
+    parse_fragment(mut doc, context, source, scripting, .None)?
+}
+
+/// Preserve the real context's namespace, annotation encoding and nearest form pointer.
+pub fn fragment_at(mut doc: dom.Document, id: u64, source: str, scripting: bool)
+    -> u64 fails { Invalid, dom.Invalid } {
+    if !dom.occupied(doc, id) { fail Invalid { reason: "fragment context" } }
+    let name = doc.nodes[id].tag.clone()
+    if doc.nodes[id].ns == .Svg { name = "svg $name" }
+    if doc.nodes[id].ns == .Math { name = "math $name" }
+    assert !name.is_empty()
+    assert id < doc.nodes.len()
+    parse_fragment(mut doc, name, source, scripting, .Some(id))?
+}
+
+/// HTML source:154802–154926. Raw contexts have no appropriate end tag in this stream.
+priv fn parse_fragment(mut doc: dom.Document, context: str, source: str, scripting: bool,
+    element: Option<u64>) -> u64 fails { Invalid, dom.Invalid } {
+    if source.len() > BODY_BYTES_MAX { fail Invalid { reason: "fragment bytes" } }
+    let root = dom.create_element(mut doc, "html")?
+    let p = Parser { scripting, mode: .InBody, open: [root], context: context.clone() }
+    p.quirks = doc.quirks
+    if context.starts_with("svg ") { doc.nodes[root].ns = .Svg }
+    if context.starts_with("math ") { doc.nodes[root].ns = .Math }
+    if doc.nodes[root].ns != .Html {
+        p.context = context.split(" ")[1].clone()
+    }
+    if element is .Some(id) {
+        if dom.attribute(doc, id, "encoding") is .Some(value) {
+            dom.set_attribute(mut doc, root, "encoding", value)?
+        }
+        let node = element
+        for _ in 0..doc.nodes.len() {
+            let current = node ?? break
+            if doc.nodes[current].ns == .Html && doc.nodes[current].tag == "form" {
+                p.form = node
+                break
+            }
+            node = doc.nodes[current].parent
+        }
+    }
+    if context == "template" {
+        p.mode = .InTemplate
+        p.templates.push(p.mode)
+    }
+    if context == "colgroup" { p.mode = .InColumnGroup }
+    if context == "caption" { p.mode = .InCaption }
+    if context == "frameset" { p.mode = .InFrameset }
+    if context == "table" { p.mode = .InTable }
+    if among(context, "tbody thead tfoot") { p.mode = .InTableBody }
+    if context == "tr" { p.mode = .InRow }
+    if context == "html" { p.mode = .BeforeHead }
+    if among(context, "title textarea style xmp iframe noembed noframes script plaintext") ||
+        (context == "noscript" && scripting) {
+        p.raw = context.clone()
+        p.mode = .Text
+        p.state = .Plaintext
+        p.data.push_str(source.replace("\r\n", "\n").replace("\r", "\n"))
+        p.bytes = source.len()
+        let _ = flush(mut p, mut doc)?
+    } else {
+        for b in std.bytes.of_str(source) { let _ = push(mut p, mut doc, b)? }
+        finish(mut p, mut doc)?
+    }
+    assert !doc.nodes[root].connected
+    assert doc.nodes[root].parent.is_none()
+    root
+}
+
+/// Encode text and attribute delimiters independently of URL or JavaScript syntax.
+priv fn escape(value: str, attr: bool) -> str {
+    let text = value.replace("&", "&amp;").replace(" ", "&nbsp;")
+    assert text.len() >= value.len()
+    if attr { text = text.replace("\"", "&quot;") }
+    assert text.len() <= value.len() * 6
+    text.replace("<", "&lt;").replace(">", "&gt;")
+}
+
+/// Emit one node's opening representation; the explicit walk owns end tags.
+priv fn opening(doc: dom.Document, id: u64, mut out: str) {
+    let name = doc.nodes[id].tag
+    assert !name.is_empty()
+    if name == "#text" {
+        let parent = doc.nodes[id].parent
+        if parent is .Some(owner) {
+            let raw = "style script xmp iframe noembed noframes plaintext"
+            let tag = doc.nodes[owner].tag
+            let literal = among(tag, raw) || (tag == "noscript" && doc.scripting)
+            if doc.nodes[owner].ns == .Html && literal {
+                out.push(dom.data(doc, id))
+                return
+            }
+        }
+        out.push(escape(dom.data(doc, id), false))
+    } else if name == "#comment" { out.push("<!--${dom.data(doc, id)}-->") }
+    else if name == "#pi" { out.push("<?${dom.target(doc, id)} ${dom.data(doc, id)}?>") }
+    else if name == "#doctype" { out.push("<!DOCTYPE ${dom.data(doc, id)}>") }
+    else {
+        out.push("<$name")
+        for a in dom.attributes(doc, id) {
+            let value = escape(std.utf16.utf16_to_utf8_lossy(a.value), true)
+            out.push(" ${a.name}=\"$value\"")
+        }
+        out.push(">")
+    }
+    assert !out.is_empty() || name == "#text"
+}
+
+/// HTML fragment serialization uses an explicit stack, bounded by the live node count.
+pub fn serialize(doc: dom.Document, id: u64, outer: bool) -> str fails { Invalid } {
+    if !dom.occupied(doc, id) { fail Invalid { reason: "fragment root" } }
+    let stack: Vec<(u64, bool)> = [(id, false)]
+    let out = ""
+    for _ in 0..2 * doc.nodes.len() {
+        let (node, close) = stack.pop() ?? break
+        let tag = doc.nodes[node].tag
+        if close { out.push("</$tag>") }
+        else {
+            let emit = (node != id || outer) && tag != "#fragment"
+            if emit { opening(doc, node, mut out) }
+            let container = tag == "#fragment" || !tag.starts_with("#")
+            if container && (doc.nodes[node].ns != .Html || !void_element(tag)) {
+                if emit { stack.push((node, true)) }
+                let target = doc.contents.lookup(node) ?? node
+                let child = doc.nodes[target].last_child
+                // Ends: previous siblings belong to this node and form a finite list.
+                while child is .Some(c) {
+                    assert doc.nodes[c].parent == .Some(target)
+                    stack.push((c, false))
+                    child = doc.nodes[c].prev_sibling
+                }
+            }
+        }
+        if out.len() > BODY_BYTES_MAX { fail Invalid { reason: "serialization bytes" } }
+    }
+    assert stack.is_empty()
+    out
+}

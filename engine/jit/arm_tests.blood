@@ -1,0 +1,44 @@
+/// Clang/otool checks and signed word displacement boundaries.
+namespace jit
+
+test "clang arm64 branch and literal offsets are relative to instruction PC" {
+    assert relative(0x54000004, -17, true) == .Some(0x54fffde4)
+    assert relative(0x94000000, -18, false) == .Some(0x97ffffee)
+    assert relative(0x14000000, -19, false) == .Some(0x17ffffed)
+    assert relative(0x58000002, 9, true) == .Some(0x58000122)
+    assert three(0x8b000000, 2, 3, 4) == 0x8b040062
+    assert three(0x9b007c00, 2, 3, 4) == 0x9b047c62
+    assert three(0xeb000000, 31, 3, 4) == 0xeb04007f
+    assert three(0x1e602800, 0, 0, 1) == 0x1e612800
+}
+
+test "branch displacement includes minimum but excludes positive limit" {
+    for short in [true, false] {
+        let limit: i64 = if short { 262144 } else { 33554432 }
+        assert relative(0, -limit, short).is_some()
+        assert relative(0, limit - 1, short).is_some()
+        assert relative(0, -limit - 1, short).is_none()
+        assert relative(0, limit, short).is_none()
+    }
+}
+
+test "labels cannot escape text and a full buffer cannot admit a literal" {
+    let b = Buffer { labels: [UNBOUND] }
+    branch(mut b, 0x14000000, 0, false)
+    assert !finish(mut b)
+    bind(mut b, 0)
+    assert !finish(mut b)
+    literal(mut b, 2, 0x8877665544332211)
+    emit(mut b, 0xd65f03c0)
+    assert finish(mut b)
+    assert b.code[0] == 0x14000001
+    assert b.code[1] == 0x58000062
+    assert b.code[4] == 0x44332211
+    assert b.code[5] == 0x88776655
+    let full = Buffer {}
+    literal(mut full, 1, 2)
+    for _ in 1..WORDS_MAX { emit(mut full, 0xd503201f) }
+    assert !finish(mut full)
+    emit(mut full, 0xd65f03c0)
+    assert full.overflow
+}

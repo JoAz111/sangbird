@@ -1,0 +1,100 @@
+/// Boxed primitives own internal data independent of writable public properties.
+namespace js
+
+/// Only constructor calls and explicit Object conversion allocate wrappers.
+priv fn boxed_value(mut vm: Realm, value: Value) -> Value fails { Fault } {
+    let prototype = handle_of(vm, value)
+    assert prototype.is_some()
+    assert !object_like(value)
+    charge(mut vm, value)?
+    let handle = allocate(mut vm, Cell { prototype, boxed: value.clone() })?
+    .Object { handle }
+}
+
+/// Distinguish a real internal slot from an object inheriting the same prototype.
+priv fn unboxed(vm: Realm, value: Value) -> Value {
+    if value is .Object { handle } {
+        let i = locate(vm, handle) ?? return .Undefined
+        let data = vm.heap.values_view()[i].boxed
+        assert !object_like(data)
+        assert !(data is .Null)
+        return data.clone()
+    }
+    value.clone()
+}
+
+/// Object.prototype.toString uses internal data and callable identity.
+priv fn class_tag(vm: Realm, receiver: Value) -> str {
+    if is_array(vm, receiver) { return "Array" }
+    if receiver is .Null { return "Null" }
+    if receiver is .Undefined { return "Undefined" }
+    let v = unboxed(vm, receiver)
+    match v {
+        .Number { .. } => "Number"
+        .Boolean { .. } => "Boolean"
+        .Text { .. } => "String"
+        .Function { .. } | .Native { .. } | .Builtin { .. } => "Function"
+        _ => "Object"
+    }
+}
+
+/// Primitive prototype value extraction requires a matching receiver.
+priv fn wrapper_method(name: str) -> bool {
+    name == "Number.valueOf" || name == "Number.toString" ||
+        name == "Boolean.valueOf" || name == "Boolean.toString" ||
+        name == "String.valueOf" || name == "String.toString"
+}
+
+/// Constructor, receiver and range errors are guest exceptions at the call boundary.
+priv fn builtin_error(vm: Realm, name: str, receiver: Value, args: Vec<Value>,
+    construct: bool) -> Option<str> {
+    let a = args.get(0) ?? Value.Undefined
+    if construct && intrinsic(vm, name).is_none() { return .Some("TypeError") }
+    if wrapper_method(name) {
+        let tag = class_tag(vm, receiver)
+        if !name.starts_with("$tag.") { return .Some("TypeError") }
+        if name == "Number.toString" && !(a is .Undefined) {
+            let radix = number(a).trunc()
+            if radix.is_nan() || radix < 2.0 || radix > 36.0 { return .Some("RangeError") }
+        }
+    }
+    if name == "Array" && args.len() == 1 && a is .Number { .. } {
+        if uint32(number(a)).to_f64() != number(a) { return .Some("RangeError") }
+    }
+    if name == "Object.create" && !object_like(a) && !(a is .Null) { return .Some("TypeError") }
+    assert args.len() <= ARGS_MAX
+    assert !vm.frames.is_empty()
+    .None
+}
+
+/// Render decimal data through the common Number::toString implementation.
+priv fn unbox_method(vm: Realm, receiver: Value, name: str, radix: Value)
+    -> Value fails { Fault } {
+    let v = unboxed(vm, receiver)
+    assert wrapper_method(name)
+    if name.ends_with("valueOf") { return v }
+    if name == "Number.toString" && !(radix is .Undefined) {
+        let base = number(radix).trunc()
+        let n = number(v)
+        if base != 10.0 && n.is_finite() && n != 0.0 {
+            if base < 2.0 || base > 36.0 || base.is_nan() || n.trunc() != n ||
+                n.abs() > 9007199254740991.0 {
+                fail Fault { reason: "unsupported radix conversion" }
+            }
+            let word = n.abs().to_u64()
+            let digits: Vec<u16> = []
+            for _ in 0..64 {
+                if word == 0 { break }
+                let d = word % base.to_u64()
+                digits.push((d + if d < 10 { 48 } else { 87 }).to_u16())
+                word /= base.to_u64()
+            }
+            assert word == 0
+            let units: Vec<u16> = []
+            if n < 0.0 { units.push(45) }
+            for i in 0..digits.len() { units.push(digits[digits.len() - i - 1]) }
+            return .Text { units }
+        }
+    }
+    .Text { units: stringify(v)? }
+}

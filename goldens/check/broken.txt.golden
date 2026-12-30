@@ -1,0 +1,14 @@
+17 lines of code
+4 debt
+13 swallowed_error
+0 missing_intro
+3 unmarked_item
+5 outside_in_core
+6 unbounded_loop
+7 crowded_line
+8 combined_assert
+9 loose_whitespace
+9 qualifier_first
+9 unidiomatic
+10 swallowed_error
+0 few_asserts

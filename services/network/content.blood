@@ -1,0 +1,206 @@
+/// RFC 9110 §8.4.1: pull one bounded piece, draining pending output before accepting input.
+namespace network
+
+/// A codec boundary may fall inside a read or between reads. Only HTTP ends delivery.
+priv fn suffix(kind: str, wire: Vec<u8>) fails { Failure } {
+    for split in 0..wire.len()+1 {
+        let c = Content {}
+        let body = pull(mut c, kind, wire[..split], false)?
+        assert !c.finished
+        body.append_move(pull(mut c, kind, wire[split..], false)?)
+        assert !c.finished
+        body.append_move(pull(mut c, kind, "junk", true)?)
+        assert body == std.bytes.of_str("abc")
+        assert c.finished
+    }
+}
+
+test "Brotli ignores bytes after the padded last block" {
+    // Node zlib.brotliCompressSync('abc').
+    suffix("br", [11,1,128,97,98,99,3,255])?
+}
+
+test "gzip ignores subsequent members and garbage after the first footer" {
+    let wire = std.compress.gzip.compress("abc")
+    wire.append_move(std.compress.gzip.compress("second"))
+    suffix("gzip", wire)?
+}
+
+test "deflate ignores bytes after a verified Adler checksum" {
+    let wire = std.compress.deflate.deflate_zlib("abc")
+    wire.push_bytes("trailing")
+    suffix("deflate", wire)?
+}
+
+test "only a verified first footer permits ignoring more input" {
+    let plain = Vec.filled<u8>(WINDOW_BYTES, 65)
+    for kind in ["gzip", "deflate"] {
+        let wire = if kind == "gzip" { std.compress.gzip.compress(plain) }
+            else { std.compress.deflate.deflate_zlib(plain) }
+        let last = wire.len()-1
+        assert (try collect(kind, wire[..last])) is .Err(.Encoding)
+        wire.push_bytes("extra")
+        assert collect(kind, wire)? == plain
+        wire[last] = wire[last] ^ 1
+        assert (try collect(kind, wire)) is .Err(.Encoding)
+    }
+}
+
+test "discarded suffix still needs HTTP credit and an explicit message end" {
+    let header = "HTTP/1.1 200 OK\r\nContent-Encoding: br\r\nContent-Length: 9\r\n\r\n"
+    let wire: Vec<u8> = [11,1,128,97,98,99,3,255,255]
+    let small = message(Limits { stream_bytes: .Some(8) }, false)
+    assert (try feed(mut small, header)) is .Err(.Limit)
+    let cut = decoder()
+    assert !feed(mut cut, header)?
+    assert !feed(mut cut, wire[..8])?
+    assert (try finish(move cut)) is .Err(.Truncated)
+    let full = decoder()
+    assert !feed(mut full, header)?
+    assert feed(mut full, wire)?
+    assert finish(move full)?.body == std.bytes.of_str("abc")
+}
+
+priv const WINDOW_BYTES: u64 = 16384
+priv struct Content {
+    limit: u64 = BODY_BYTES_MAX
+    br: web_brotli.Decoder = web_brotli.decoder(BODY_BYTES_MAX)
+    codec: std.compress.gzip.Decoder = std.compress.gzip.Decoder.with_options(
+        std.compress.gzip.Options { max_out: BODY_BYTES_MAX })
+    tail: Vec<u8> = []
+    started: bool = false
+    sealed: bool = false
+    adler: u32 = 1
+    crc: u32 = 0
+    produced: u64 = 0
+    drain: bool = false
+    finished: bool = false
+}
+
+/// An Adler match inside DEFLATE data is possible. Require the inflater to consume
+/// exactly eight synthetic footer bytes without output before accepting that boundary.
+priv fn at_footer(c: Content) -> bool {
+    let probe = c.codec.clone()
+    let out: Vec<u8> = []
+    let trailer: Vec<u8> = []
+    trailer.push_u32_le(c.crc)
+    trailer.push_u32_le((c.codec.bytes_out() % 4294967296).to_u32())
+    let _ = probe.push_bounded(trailer[..7], 1, mut out) ?? return false
+    if probe.members() != 0 || !out.is_empty() { return false }
+    let _ = probe.push_bounded(trailer[7..], 1, mut out) ?? return false
+    probe.members() == 1 && out.is_empty()
+}
+
+/// Chromium 68e9406e gzip_source_stream.cc ignores everything after the first member.
+/// Stop at each possible gzip magic so the multi-member inflater cannot start another.
+/// For zlib keep four bytes of lookahead for the Adler trailer (RFC 1950 §2.2).
+priv fn inflate(mut c: Content, zlib: bool, src: [u8], mut out: Vec<u8>) fails { Failure } {
+    c.tail.push_bytes(src)
+    if zlib && !c.started {
+        if c.tail.len() < 2 { return }
+        let check = c.tail[0].to_u64() * 256 + c.tail[1].to_u64()
+        if c.tail[0] != 120 || check % 31 != 0 || (c.tail[1] & 32) != 0 { fail .Encoding }
+        c.tail.drop_front(2)
+        let header: Vec<u8> = [31,139,8,0,0,0,0,0,0,255]
+        let _ = c.codec.push_bounded(header, WINDOW_BYTES, mut out) ?? fail .Encoding
+        c.started = true
+    }
+    let at: u64 = 0
+    // At most one initial drain, then each iteration consumes input or stops.
+    for _ in 0..c.tail.len()+2 {
+        let next = at
+        if !c.drain {
+            if zlib && c.tail.len()-at >= 4 && std.bytes.load_u32_be(c.tail, at) == c.adler &&
+                at_footer(c) {
+                c.sealed = true
+                break
+            }
+            if at == c.tail.len() || (zlib && c.tail.len()-at <= 4) { break }
+            next += 1
+            if !zlib {
+                for i in next..c.tail.len() {
+                    if c.tail[i] == 31 { break }
+                    next += 1
+                }
+            }
+        }
+        let before = out.len()
+        let result = try c.codec.push_bounded(c.tail[at..next], WINDOW_BYTES-before, mut out)
+        at = next
+        c.drain = out.len() == WINDOW_BYTES
+        if !zlib && c.codec.members() == 1 && !c.drain {
+            c.sealed = true
+            break
+        }
+        if result is .Err(_) || (zlib && c.codec.members() != 0) { fail .Encoding }
+        if zlib && out.len() > before {
+            c.adler = std.compress.deflate.adler32_from(c.adler, out[before..])
+            c.crc = std.hash.crc32_from(c.crc, out[before..])
+        }
+        if c.drain { break }
+    }
+    c.tail.drop_front(at)
+}
+
+/// Consume one input window or drain already staged data, never exceeding one output credit.
+priv fn pull(mut c: Content, kind: str, src: [u8], end: bool) -> Vec<u8> fails { Failure } {
+    if c.finished || src.len > WINDOW_BYTES || (c.drain && src.len != 0) { fail .Invalid }
+    let out: Vec<u8> = []
+    if c.sealed {
+        c.finished = end
+        return out
+    } else if kind == "" || kind == "identity" {
+        out.push_bytes(src)
+        c.finished = end
+    } else if kind == "br" {
+        out = web_brotli.push_prefix(mut c.br, src, end) ?? fail .Encoding
+        c.drain = web_brotli.draining(c.br)
+        c.sealed = web_brotli.complete(c.br)
+        c.finished = end && c.sealed
+    } else if kind == "deflate" || kind == "gzip" {
+        let zlib = kind == "deflate"
+        inflate(mut c, zlib, src, mut out)?
+        if end && !c.drain && !c.sealed { fail .Encoding }
+        c.finished = end && c.sealed
+    } else { fail .Encoding }
+    if out.len() > c.limit-c.produced { fail .Limit }
+    c.produced += out.len()
+    out
+}
+
+/// The buffered parser has already verified HTTP framing and charged every wire byte.
+priv fn collect(kind: str, wire: [u8]) -> Vec<u8> fails { Failure } {
+    let c = Content {}
+    let body: Vec<u8> = []
+    let at: u64 = 0
+    // Ends: each turn advances input, drains a bounded decoder step or finishes.
+    while !c.finished {
+        let next = if c.drain { at } else { std.num.min(wire.len, at+WINDOW_BYTES) }
+        body.append_move(pull(mut c, kind, wire[at..next], next == wire.len)?)
+        at = next
+    }
+    body
+}
+
+/// Exercise split headers, payloads, trailers and repeated output pulls.
+test "RFC 9110 section 8.4.1 gzip and deflate expansion obeys output credit" {
+    let body = Vec.filled<u8>(150000, 65)
+    for kind in ["gzip", "deflate"] {
+        let wire = if kind == "gzip" { std.compress.gzip.compress(body) }
+            else { std.compress.deflate.deflate_zlib(body) }
+        let c = Content {}
+        let total: u64 = 0
+        let at: u64 = 0
+        for _ in 0..wire.len() + 40 {
+            let n: u64 = if c.drain || at == wire.len() { 0 } else { 1 }
+            let output = pull(mut c, kind, wire[at..at+n], at == wire.len())?
+            at += n
+            assert output.len() <= WINDOW_BYTES
+            for b in output { assert b == 65 }
+            total += output.len()
+            if c.finished { break }
+        }
+        assert c.finished
+        assert total == body.len()
+    }
+}

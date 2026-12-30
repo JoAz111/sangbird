@@ -1,0 +1,53 @@
+/// URL a08ef586 file state. Native path bytes are literal; URL references use resolve.
+namespace address
+
+test "native names retain literal URL delimiters" (seed: u64, mut t: std.Tape) {
+    let name = t.utf8(128)
+    if name.contains("/") || name.contains("\\") || name.contains("\x00") { return }
+    let path = "/local/a$name?#%.html"
+    let url = from_path(path)?
+    assert local_path(url) == .Some(path)
+    assert url.hash().is_empty()
+    assert url.search().is_empty()
+}
+
+/// Escape delimiters before parsing so a POSIX filename cannot inject a query or host.
+pub fn from_path(path: str) -> Address fails { std.Malformed }
+    ensures { a => a.url.scheme == "file" }
+    ensures { a => a.url.host.is_empty() }
+{
+    if !path.starts_with("/") || path.contains("\x00") || path.len() > 4096 {
+        fail std.Malformed { at: 0 }
+    }
+    let url = "file://"
+    std.enc.push_percent(mut url, path, .Path)
+    parse(url)?
+}
+
+/// Decode once, after URL dot-segment removal. Never turn an encoded byte into a separator.
+pub fn local_path(a: Address) -> Option<str> {
+    if a.scheme() != "file" || !a.hostname().is_empty() { return .None }
+    let path = a.pathname()
+    if !path.starts_with("/") || path.len() > 4096 { return .None }
+    if std.text.ascii_lower_str(path).contains("%2f") { return .None }
+    let decoded = ""
+    let .Ok(_) = try std.enc.push_percent_decode(mut decoded, path) else { return .None }
+    if decoded.contains("\x00") || decoded.contains("\\") { return .None }
+    for part in decoded.split("/") {
+        if part == "." || part == ".." { return .None }
+    }
+    assert decoded.starts_with("/")
+    assert decoded.len() <= path.len()
+    .Some(move decoded)
+}
+
+test "literal paths round trip and relative URLs preserve delimiters" {
+    let base = from_path("/dir/sub/a#?% 你好.html")?
+    assert local_path(base) == .Some("/dir/sub/a#?% 你好.html")
+    let next = resolve(base, "../b%20c.html?q#f")?
+    assert next.href() == "file:///dir/b%20c.html?q#f"
+    assert local_path(next) == .Some("/dir/b c.html")
+    for bad in ["file://server/x", "file:///x%00", "file:///a%2fb", "file:///a%ff"] {
+        assert local_path(parse(bad)?).is_none()
+    }
+}

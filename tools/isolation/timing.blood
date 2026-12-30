@@ -1,0 +1,105 @@
+/// Paired startup measurements. Only this development binary has an unrestricted mode.
+namespace isolation
+
+/// Replay the renderer's first transition with the same executable for both measurements.
+priv fn worker(locked: bool) -> bool needs { sandbox.Guard, std.sys.Stdio }
+    fails { std.sys.IoError, page.Problem } {
+    if locked && sandbox.Guard.enter(.PipesOnly) != .Ready { return false }
+    std.sys.Stdio.write_out([1u8])?
+    let data = std.bytes.Bytes.new()
+    let end: u64 = 8
+    // Ends: consume at most one bounded packet or return on premature EOF.
+    while data.len() < end {
+        if std.sys.Stdio.read_in_max(mut data, end - data.len())? == 0 { return false }
+        if data.len() == 8 {
+            end = 8 + std.bytes.load_u32_be(data, 4).to_u64()
+            if end < 32 || end > channel.PACKET_BYTES_MAX { return false }
+        }
+    }
+    let route = channel.Route { renderer: 1, document: 2 }
+    let cursor = route
+    let .Some(.Load { width, height, html }) = channel.receive(mut cursor, data, .Commands)
+        else { return false }
+    let doc = page.load(html, page.Options { width, height })?
+    page.resolve_images(mut doc, images.embedded)
+    let wire = channel.encode(route, .Paint {
+        frame: page.frame(mut doc)?, title: page.title(doc), deadline: std.u64.MAX, link: .None
+    }) ?? return false
+    std.sys.Stdio.write_out(wire)?
+    true
+}
+
+/// Stop the clock on receipt of the final frame byte. Validate against the oracle afterward.
+priv fn exchange_frame(mut child: std.sys.IoChild, load: Vec<u8>, oracle: Vec<u8>) -> u64
+    needs { std.sys.Clock } fails { std.sys.IoError } {
+    let ready = std.bytes.Bytes.new()
+    if child.read_stdout_some(mut ready)? != 1 || ready.byte(0) != 1 {
+        fail std.sys.io(.Invalid, "startup")
+    }
+    child.write_all(load)?
+    let data = std.bytes.Bytes.new()
+    // Ends: consume the exact oracle length, fail on EOF or reach the child deadline.
+    while data.len() < oracle.len() {
+        if child.read_stdout_some(mut data)? == 0 { fail std.sys.io(.Invalid, "frame") }
+    }
+    let finished = std.sys.Clock.now()
+    if !std.bytes.eq(data, oracle) { fail std.sys.io(.Invalid, "oracle") }
+    finished
+}
+
+/// The third series checks the actual shipped executable under the same timing method.
+priv fn measure(mode: u64, load: Vec<u8>, oracle: Vec<u8>, close: Vec<u8>) -> u64
+    needs { std.sys.Process, std.sys.Clock, sandbox.Guard }
+    fails { std.sys.IoError, renderers.Failure } {
+    let cmd = std.sys.command(if mode == 2 { "./out/renderer" } else { "./out/isolation" })
+    if mode < 2 { cmd.args = [if mode == 0 { "--control" } else { "--locked" }] }
+    renderers.prepare(mut cmd)?
+    let options = std.sys.SpawnOptions.piped()
+    options.stderr = .Null
+    let start = std.sys.Clock.now()
+    let child = std.sys.spawn_io(cmd, options)?
+    let elapsed = try {
+        let finished = exchange_frame(mut child, load, oracle)?
+        if mode == 2 { child.write_all(close)? }
+        finished - start
+    } catch {
+        e => {
+            child.abort()
+            fail e
+        }
+    }
+    if child.close_exit()? != (.Code { code: 0 }) { fail std.sys.io(.Invalid, "exit") }
+    elapsed
+}
+
+/// Rotate order so each series runs first, second and last across the same 50 rounds.
+priv fn benchmark() -> bool needs {
+    std.sys.Fs, std.sys.Process, std.sys.Clock, sandbox.Guard, std.sys.Stdio
+} fails { std.sys.IoError, renderers.Failure, page.Problem } {
+    let data = std.sys.Fs.read_regular_bounded_nofollow("goldens/page/order.html", 8192)?
+    let route = channel.Route { renderer: 1, document: 2 }
+    let doc = page.render(data, page.Options { width: 320, height: 240 })?
+    let html = std.slice.to_vec(data)
+    let load = channel.encode(route, .Load { width: 320, height: 240, html }) ?? return false
+    let oracle = channel.encode(route, .Paint {
+        frame: doc.frame.clone(), title: "Order", deadline: std.u64.MAX, link: .None
+    }) ?? return false
+    route.next += 1
+    let close = channel.encode(route, .Close) ?? return false
+    let times: Vec<Vec<u64>> = [[], [], []]
+    for i in 0..50 {
+        for j in 0..3 {
+            let mode = (i + j) % 3
+            let ns = measure(mode, load, oracle, close)?
+            times[mode].push(ns)
+        }
+    }
+    let names: Vec<str> = ["control", "locked", "renderer"]
+    for i in 0..3 {
+        times[i].sort()
+        let median = (times[i][24] + times[i][25]) / 2000
+        let p95 = times[i][47] / 1000
+        std.sys.Stdio.eprintln("${names[i]} n=50 median=${median}us p95=${p95}us")
+    }
+    true
+}

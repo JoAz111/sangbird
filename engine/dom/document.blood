@@ -1,0 +1,217 @@
+/// Stable arena indices survive moves and removals; only snapshots use tree-order indices.
+namespace dom
+
+pub const NODE_BYTES_MAX: u64 = 134217728
+pub const NODES_MAX: u64 = NODE_BYTES_MAX / 128
+priv const PAYLOAD_BYTES_MAX: u64 = 134217728
+pub const ATTRIBUTES_MAX: u64 = 256
+priv const NAME_BYTES_MAX: u64 = 4096
+priv const VALUE_UNITS_MAX: u64 = 524288
+priv const ATTRIBUTE_UNITS_MAX: u64 = 4194304
+
+pub struct Invalid { pub reason: str }
+@derive(Copy, Eq)
+pub enum QuirksMode { NoQuirks, LimitedQuirks, Quirks }
+@derive(Eq)
+pub struct Attribute { pub name: str, pub value: Vec<u16>, pub ns: AttributeSpace = .None }
+@derive(Copy, Eq)
+pub enum AttributeSpace { None, Xml, Xmlns, Xlink }
+@derive(Copy, Eq)
+pub enum Namespace { Html, Svg, Math }
+@derive(Eq)
+pub struct Node {
+    pub ns: Namespace = .Html
+    pub tag: str
+    pub parent: Option<u64>
+    priv payload: u64 = 0
+    pub connected: bool = false
+    priv generation: u32 = 0
+    pub first_child: Option<u64> = .None
+    pub last_child: Option<u64> = .None
+    pub prev_sibling: Option<u64> = .None
+    pub next_sibling: Option<u64> = .None
+}
+@derive(Eq)
+pub struct Document {
+    pub quirks: QuirksMode = .Quirks
+    pub scripting: bool = true
+    pub contents: Map<u64, u64> = Map.new()
+    pub nodes: Vec<Node> = []
+    pub revision: u64 = 0
+    priv units: u64 = 0
+    priv listeners: Map<u64, Vec<Listener>> = Map.new()
+    priv listener_bytes: u64 = 0
+    priv ids: std.BTreeMap<Vec<u16>, Vec<u64>> = std.BTreeMap.new()
+    priv payload_bytes: u64 = 0
+    priv collected: u64 = 0
+    priv pending: Changes = Changes {}
+    priv attributes: Vec<Vec<Attribute>> = [[]]
+    priv characters: Vec<Vec<u16>> = []
+    priv targets: Vec<Instruction> = []
+    priv free: Vec<u64> = []
+    priv spare_data: Vec<u64> = []
+    priv spare_attributes: Vec<u64> = []
+    priv allocations: u64 = 0
+    pub public_id: str = ""
+    pub system_id: str = ""
+}
+
+/// Start a new document with its own index space and no retained attribute storage.
+pub fn document() -> Document {
+    let doc = Document {}
+    assert std.mem.size_of<Node>() <= NODE_BYTES_MAX / NODES_MAX
+    assert doc.nodes.is_empty()
+    assert doc.units == 0
+    doc
+}
+
+/// The initial HTML and DOM subset accepts ASCII names with hyphens, underscores and colons.
+pub fn valid_name(name: str) -> bool {
+    if name.is_empty() || name.len() > NAME_BYTES_MAX { return false }
+    for b in std.bytes.of_str(name) {
+        if !std.text.is_ascii_alnum(b) && b != '-' && b != '_' && b != ':' { return false }
+    }
+    true
+}
+
+/// Reject orphaned nodes before publishing a new revision.
+pub fn insert(mut doc: Document, parent: Option<u64>, tag: str, text: str) -> u64 fails {
+    Invalid
+} {
+    let id = doc.nodes.len()
+    if id >= NODES_MAX && doc.free.is_empty() { fail Invalid { reason: "node count" } }
+    if parent is .Some(i) {
+        if !container(doc, i) || tag == "#doctype" {
+            fail Invalid { reason: "parent" }
+        }
+    }
+    if tag != "#text" && tag != "#comment" && tag != "#doctype" && tag != "#pi" &&
+        tag != "#fragment" && (!valid_name(tag) || !text.is_empty()) {
+        fail Invalid { reason: "element" }
+    }
+    let payload: u64 = 0
+    let cost = tag.len() + 2 * std.utf16.utf8_to_utf16(text).len()
+    if cost > PAYLOAD_BYTES_MAX - doc.payload_bytes { fail Invalid { reason: "node bytes" } }
+    doc.payload_bytes += cost
+    if tag.starts_with("#") {
+        payload = doc.spare_data.pop() ?? doc.characters.len()
+        if payload == doc.characters.len() { doc.characters.push([]) }
+        doc.characters[payload] = std.utf16.utf8_to_utf16(text)
+    }
+    let node = Node {
+        tag: std.text.ascii_lower_str(tag), parent: .None, payload, connected: true,
+    }
+    if !doc.free.is_empty() {
+        id = doc.free.pop() ?? fail Invalid { reason: "free slot" }
+        node.generation = doc.nodes[id].generation
+        doc.nodes[id] = node
+    } else { doc.nodes.push(node) }
+    doc.allocations += 1
+    if parent is .Some(p) { link(mut doc, p, id, .None) }
+    changed(mut doc, id, .Created)
+    assert occupied(doc, id)
+    assert doc.nodes[id].parent == parent
+    id
+}
+
+/// Attribute values keep all DOMString code units. Missing and present-empty are distinct.
+pub fn attribute(doc: Document, id: u64, name: str) -> Option<Vec<u16>> {
+    if id >= doc.nodes.len() { return .None }
+    let lower = if doc.nodes[id].ns == .Html { std.text.ascii_lower_str(name) } else { name }
+    assert lower.len() == name.len()
+    for attr in attributes(doc, id) {
+        if attr.name == lower {
+            assert attr.value.len() <= VALUE_UNITS_MAX
+            return .Some(attr.value.clone())
+        }
+    }
+    .None
+}
+
+/// The first nonempty matching ID in preorder wins, including immediately after a rename.
+pub fn by_id(doc: Document, key: Vec<u16>) -> Option<u64> {
+    if key.is_empty() { return .None }
+    let bucket = doc.ids.get_view(key) ?? return .None
+    assert !bucket.is_empty()
+    assert doc.nodes[bucket[0]].connected
+    .Some(bucket[0])
+}
+
+/// Presence is independent of whether the value is empty.
+pub fn has_attribute(doc: Document, id: u64, name: str) -> bool {
+    attribute(doc, id, name).is_some()
+}
+
+/// Release attribute storage only when the named attribute existed.
+pub fn remove_attribute(mut doc: Document, id: u64, name: str) -> bool {
+    if id >= doc.nodes.len() || doc.nodes[id].tag.starts_with("#") { return false }
+    let slot = doc.nodes[id].payload
+    let key = if doc.nodes[id].ns == .Html { std.text.ascii_lower_str(name) } else { name }
+    for i in 0..doc.attributes[slot].len() {
+        if doc.attributes[slot][i].name != key { continue }
+        if key == "id" { index_id(mut doc, id, false) }
+        let old = doc.attributes[slot].remove(i) ?? return false
+        doc.payload_bytes -= old.name.len() + std.mem.size_of<Attribute>()
+        assert old.value.len() <= doc.units
+        doc.units -= old.value.len()
+        changed(mut doc, id, .Attribute)
+        assert !has_attribute(doc, id, key)
+        return true
+    }
+    false
+}
+
+/// DOM b86566b9 dom.bs:198 permits non-ASCII attribute names including dataset keys.
+priv fn attribute_name(name: str) -> bool {
+    if name.is_empty() { return false }
+    for b in std.bytes.of_str(name) {
+        if b == 0 || b == 9 || b == 10 || b == 12 || b == 13 || b == 32 ||
+            b == '/' || b == '=' || b == '>' { return false }
+    }
+    true
+}
+
+/// Charge live attribute storage before replacing a value. Every write invalidates style.
+pub fn set_attribute(mut doc: Document, id: u64, name: str, value: Vec<u16>) fails { Invalid } {
+    if !occupied(doc, id) || doc.nodes[id].tag.starts_with("#") {
+        fail Invalid { reason: "attribute target" }
+    }
+    if !attribute_name(name) { fail Invalid { reason: "InvalidCharacterError" } }
+    if name.len() > NAME_BYTES_MAX { fail Invalid { reason: "attribute name bytes" } }
+    let lower = if doc.nodes[id].ns == .Html { std.text.ascii_lower_str(name) } else { name }
+    let slot = doc.nodes[id].payload
+    let index = doc.attributes[slot].len()
+    let old: u64 = 0
+    for i in 0..index {
+        if doc.attributes[slot][i].name == lower {
+            index = i
+            old = doc.attributes[slot][i].value.len()
+            break
+        }
+    }
+    assert old <= doc.units
+    if index >= ATTRIBUTES_MAX || value.len() > VALUE_UNITS_MAX
+        || value.len() > ATTRIBUTE_UNITS_MAX - (doc.units - old) {
+        fail Invalid { reason: "attribute capacity" }
+    }
+    if index == doc.attributes[slot].len() {
+        let bytes = name.len() + std.mem.size_of<Attribute>()
+        if bytes > PAYLOAD_BYTES_MAX - doc.payload_bytes { fail Invalid { reason: "node bytes" } }
+        doc.payload_bytes += bytes
+    }
+    let identifier = lower == "id"
+    if identifier { index_id(mut doc, id, false) }
+    if slot == 0 {
+        slot = doc.spare_attributes.pop() ?? doc.attributes.len()
+        doc.nodes[id].payload = slot
+        if slot == doc.attributes.len() { doc.attributes.push([]) }
+    }
+    if index == doc.attributes[slot].len() {
+        doc.attributes[slot].push(Attribute { name: lower, value: value.clone() })
+    } else { doc.attributes[slot][index].value = value.clone() }
+    doc.units = doc.units - old + value.len()
+    if identifier { index_id(mut doc, id, true) }
+    changed(mut doc, id, .Attribute)
+    assert doc.units <= ATTRIBUTE_UNITS_MAX
+    assert doc.attributes[slot].len() <= ATTRIBUTES_MAX
+}

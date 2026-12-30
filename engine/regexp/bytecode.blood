@@ -1,0 +1,102 @@
+/// Compact instructions and continuation-based lowering. Lookbehind reverses concatenation.
+namespace regexp
+
+@derive(Copy, Eq)
+priv enum Op { Test, Split, Save, Enter, Leave, Init, Decide, Clear, Next, Accept }
+
+/// Offsets are instruction indices; the node operand contains shared immutable metadata.
+@derive(Copy)
+priv struct Inst { op: Op, id: u32, next: u32, other: u32 = END, back: bool = false }
+
+/// Compile a subtree toward an already allocated successor, without patching source nodes.
+@derive(Copy)
+priv struct Job { id: u32, next: u32, back: bool, stage: u32 = 0, saved: u32 = END }
+
+/// Append a bytecode row. A loop entry may still need its body address filled in later.
+priv fn emit(mut code: Vec<Inst>, op: Op, j: Job, other: u32) -> u32 {
+    let pc = code.len().to_u32()
+    assert j.next == END || j.next < pc
+    assert j.id != END
+    code.push(Inst { op, id: j.id, next: j.next, other, back: j.back })
+    pc
+}
+
+/// A repeat has one counter and one progress register, independent of its numeric bounds.
+priv fn lower(mut program: Program) {
+    let root = program.nodes.len().to_u32() - 1
+    let code: Vec<Inst> = []
+    let todo: Vec<Job> = [Job { id: root, next: 0, back: false }]
+    code.push(Inst { op: .Accept, id: root, next: END })
+    let pc: u32 = 0
+    // Ends: a node receives one entry plus at most two child-return continuations.
+    for _ in 0..(program.nodes.len() * 3) {
+        let j = todo.pop() ?? break
+        let n = program.nodes[j.id]
+        let child = Job { id: n.left, next: j.next, back: j.back }
+        let stage = j.stage
+        j.stage += 1
+        match n.kind {
+            .Empty => pc = j.next
+            .Sequence | .Choice => {
+                let choice = n.kind == .Choice
+                if stage == 2 {
+                    j.next = pc
+                    pc = emit(mut code, .Split, j, j.saved)
+                    continue
+                }
+                if (stage == 0) != (j.back && !choice) { child.id = n.right }
+                if stage == 0 { todo.push(j) }
+                else if choice {
+                    j.saved = pc
+                    todo.push(j)
+                }
+                else { child.next = pc }
+                todo.push(child)
+            }
+            .Group | .Look => {
+                let look = n.kind == .Look
+                if !look && n.value == 0 {
+                    todo.push(child)
+                    continue
+                }
+                if stage == 0 {
+                    child.next = emit(mut code, if look { .Leave } else { .Save }, j, 1)
+                    if look { child.back = n.behind }
+                    todo.push(j)
+                    todo.push(child)
+                } else {
+                    let after = j.next
+                    j.next = pc
+                    let exit = if look { after } else { 0u32 }
+                    pc = emit(mut code, if look { .Enter } else { .Save }, j, exit)
+                }
+            }
+            .Repeat => lower_repeat(mut code, mut todo, mut j, mut child, mut pc)
+            _ => pc = emit(mut code, .Test, j, END)
+        }
+    }
+    assert todo.is_empty()
+    assert pc.to_u64() < code.len()
+    program.entry = pc
+    program.code = code
+}
+
+/// Place the body between the decision and progress check, then link its backward edge.
+priv fn lower_repeat(mut code: Vec<Inst>, mut todo: Vec<Job>, mut j: Job, mut child: Job,
+    mut pc: u32) {
+    assert j.stage > 0
+    assert j.stage <= 2
+    if j.stage == 1 {
+        j.saved = emit(mut code, .Decide, j, END)
+        j.next = j.saved
+        child.next = emit(mut code, .Next, j, END)
+        todo.push(j)
+        todo.push(child)
+    } else {
+        child.next = pc
+        child.id = j.id
+        let start = emit(mut code, .Clear, child, END)
+        code[j.saved].other = start
+        pc = emit(mut code, .Init, j, END)
+    }
+}

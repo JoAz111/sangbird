@@ -1,0 +1,151 @@
+/// RFC 7932 §§1.5, 3. Read low bits first; canonical codes themselves are MSB first.
+namespace web_brotli
+
+@derive(Eq, Copy, Show)
+pub enum Error { Short, Invalid, Limit }
+
+/// The caller commits its local bit offset only when the whole syntax unit is available.
+priv fn bits(src: [u8], mut pos: u64, n: u64) -> u64 fails { Error } {
+    assert n <= 24
+    assert pos <= src.len*8
+    if pos + n > src.len * 8 { fail .Short }
+    let at = pos / 8
+    let word: u64 = 0
+    for i in 0..((pos % 8 + n + 7) / 8) { word |= src[at+i].to_u64() << (8*i) }
+    let shift = pos % 8
+    pos += n
+    (word >> shift) & ((1u64 << n) - 1)
+}
+
+/// Length counts and ordered symbols avoid allocating a 15-bit table per tree.
+priv struct Code {
+    counts: [u64; 16] = [0u64; 16]
+    symbols: Vec<u16> = []
+}
+
+/// Verify the Kraft sum and construct the canonical order, allowing a singleton.
+priv fn build(lens: [u8]) -> Code fails { Error } {
+    assert lens.len <= 704
+    assert lens.len > 0
+    let c = Code {}
+    let sum: u64 = 0
+    for width in 1..16 {
+        for i in 0..lens.len {
+            if lens[i].to_u64() == width {
+                c.counts[width] += 1
+                c.symbols.push(i.to_u16())
+                sum += 32768 >> width
+            }
+        }
+    }
+    if c.symbols.len() != 1 && sum != 32768 { fail .Invalid }
+    c
+}
+
+/// Each bit either selects a leaf of this width or descends one level.
+priv fn symbol(src: [u8], mut pos: u64, c: Code) -> u64 fails { Error } {
+    assert !c.symbols.is_empty()
+    assert c.symbols.len() <= 704
+    if c.symbols.len() == 1 { return c.symbols[0].to_u64() }
+    let rank: u64 = 0
+    let first: u64 = 0
+    for width in 1..16 {
+        rank = rank * 2 + bits(src, mut pos, 1)?
+        if rank < c.counts[width] { return c.symbols[first+rank].to_u64() }
+        rank -= c.counts[width]
+        first += c.counts[width]
+    }
+    fail .Invalid
+}
+
+/// RFC 7932 §3.4 simple codes keep symbol order within equal lengths.
+priv fn simple(src: [u8], mut pos: u64, size: u64) -> Code fails { Error } {
+    assert size > 1
+    assert size <= 704
+    let count = bits(src, mut pos, 2)? + 1
+    let width: u64 = 0
+    for i in 0..11 {
+        if (1u64 << i) >= size {
+            width = i
+            break
+        }
+    }
+    let ids: Vec<u64> = []
+    let lens = Vec.filled<u8>(size, 0)
+    for _ in 0..count {
+        let id = bits(src, mut pos, width)?
+        if id >= size || lens[id] != 0 { fail .Invalid }
+        lens[id] = if count <= 2 { 1 } else { 2 }
+        ids.push(id)
+    }
+    if count == 3 { lens[ids[0]] = 1 }
+    if count == 4 && bits(src, mut pos, 1)? == 1 {
+        lens[ids[0]] = 1
+        lens[ids[2]] = 3
+        lens[ids[3]] = 3
+    }
+    build(lens)?
+}
+
+/// Decode the fixed alphabet that describes code lengths (§3.5).
+priv fn lengths(src: [u8], mut pos: u64, skip: u64) -> Code fails { Error } {
+    assert skip <= 3
+    assert skip != 1
+    let lens = [0u8; 18]
+    let space: u64 = 32
+    for i in skip..18 {
+        let key = bits(src, mut pos, 2)?
+        if key == 3 {
+            key += bits(src, mut pos, 1)? << 2
+            if key == 7 { key += bits(src, mut pos, 1)? << 3 }
+        }
+        let len = CL_PREFIX_VALUE[key]
+        lens[CL_ORDER[i]] = len
+        if len == 0 { continue }
+        let cost = 32u64 >> len.to_u64()
+        if cost > space { fail .Invalid }
+        space -= cost
+        if space == 0 { break }
+    }
+    build(lens)?
+}
+
+/// Consecutive repeat instructions extend the preceding run in base four or eight.
+priv fn tree(src: [u8], mut pos: u64, size: u64) -> Code fails { Error } {
+    assert size > 1
+    assert size <= 704
+    let skip = bits(src, mut pos, 2)?
+    if skip == 1 { return simple(src, mut pos, size)? }
+    let cl = lengths(src, mut pos, skip)?
+    let lens: Vec<u8> = []
+    let prev: u64 = 8
+    let repeat: u64 = 0
+    let last: u64 = 0
+    let space: u64 = 32768
+    for _ in 0..size {
+        let code = symbol(src, mut pos, cl)?
+        let width = code
+        let count: u64 = 1
+        if code < 16 {
+            repeat = 0
+            if code > 0 { prev = code }
+        } else {
+            width = if code == 16 { prev } else { 0 }
+            if last != width { repeat = 0 }
+            last = width
+            let old = repeat
+            let extra = code - 14
+            if old > 0 { repeat = (old - 2) << extra }
+            repeat += 3 + bits(src, mut pos, extra)?
+            count = repeat - old
+        }
+        if count + lens.len() > size { fail .Invalid }
+        for _ in 0..count { lens.push(width.to_u8()) }
+        if width == 0 { continue }
+        let cost = count * (32768u64 >> width)
+        if cost > space { fail .Invalid }
+        space -= cost
+        if space == 0 { return build(lens)? }
+    }
+    fail .Invalid
+}

@@ -1,0 +1,29 @@
+/// Isolate per-frame overhead and RFC 7541 C.4 request decoding from host scheduling.
+namespace network
+
+/// Measure a complete default-sized DATA payload across two transport reads.
+pub fn bench_frame(mut b: std.perf.Bencher) -> u64 {
+    let data = Vec.filled<u8>(16384, 42)
+    let count: u64 = 0
+    // Ends: benchmark iteration budget.
+    while b.step() {
+        let f = Framer {}
+        let _ = frames(mut f, [0,64,0,0,0,0,0,0,1]) ?? break
+        let events = frames(mut f, data) ?? break
+        count += events.len()
+    }
+    count
+}
+
+/// Indexed and Huffman-coded fields in one short block.
+pub fn bench_fields(mut b: std.perf.Bencher) -> u64 {
+    let data = std.enc.hex_decode_vec("828684418cf1e3c2e5f23a6ba0ab90f4ff") ?? return 0
+    let count: u64 = 0
+    // Ends: benchmark iteration budget.
+    while b.step() {
+        let h = Pack {}
+        let fields = unpack(mut h, data) ?? break
+        count += fields.len()
+    }
+    count
+}

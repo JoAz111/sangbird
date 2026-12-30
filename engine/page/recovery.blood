@@ -1,0 +1,89 @@
+/// HTML dfb63a41 source:121638 reports a script failure, cleans up and returns to the document.
+namespace page
+
+/// DOM and host limits already carry exception names. Anything else is an exhausted quota.
+priv fn exception(reason: str) -> str {
+    assert !reason.is_empty()
+    if reason.ends_with("Error") { reason.clone() } else { "QuotaExceededError" }
+}
+
+/// Escape guest-controlled text before it reaches the diagnostic trace.
+priv fn complain(mut state: Page, reason: str) {
+    let text = escaped(std.utf16.utf8_to_utf16(reason))
+    record(mut state, "error $text")
+    assert state.trace.len() <= TRACE_BYTES_MAX
+}
+
+/// Retry only capacity checks that precede observable mutation. Live timers are strong roots.
+priv fn retryable(reason: str) -> bool {
+    return reason == "node count" || reason == "node bytes" || reason == "listener bytes" ||
+        reason == "attribute capacity" || reason == "timer capacity"
+}
+
+/// Convert a refused host operation into an exception at the guest's call site.
+priv fn host(mut state: Page, call: js.Call) fails { js.Fault } {
+    let value: Option<js.Value> = .None
+    let failure: Option<(str, str)> = .None
+    for attempt in 0..2 {
+        failure = .None
+        try {
+            value = answer(mut state, call)?
+        } catch {
+            bindings.Rejected { reason } => failure = .Some(("TypeError", reason.clone()))
+            dom.Invalid { reason } => failure = .Some((exception(reason), reason.clone()))
+            Problem { reason, .. } => failure = .Some((exception(reason), reason.clone()))
+            js.Fault { reason, .. } => failure = .Some(("TypeError", reason.clone()))
+        }
+        let (_, reason) = failure ?? break
+        if attempt > 0 || !retryable(reason) { break }
+        js.pin_request(mut state.vm, call)
+        let swept = try collect(mut state)
+        js.unpin_request(mut state.vm)
+        if swept is .Err(_) { break }
+    }
+    if failure is .Some((name, message)) {
+        assert value.is_none()
+        js.reject(mut state.vm, name, message)?
+        return
+    }
+    if value is .Some(result) { js.resume(mut state.vm, result)? }
+}
+
+/// Drop activations and nested dispatches above the caller's depth. Tree mutations remain.
+priv fn recover(mut state: Page, reason: str, depth: u64) fails { Problem } {
+    assert depth <= state.dispatches.len()
+    complain(mut state, reason)
+    js.abort(mut state.vm)
+    // Ends: every iteration pops one abandoned dispatch.
+    while state.dispatches.len() > depth { let _ = end_dispatch(mut state)? }
+    assert state.dispatches.len() == depth
+}
+
+/// Enter one callback as its own reportable task step.
+priv fn invoke(mut state: Page, job: js.Value) fails { Problem, bindings.Rejected } {
+    let depth = state.dispatches.len()
+    assert !js.suspended(state.vm)
+    try {
+        js.callback(mut state.vm, job)?
+        turn(mut state)?
+    } catch {
+        js.Fault { reason, .. } => recover(mut state, reason, depth)?
+        _ => ?
+    }
+    assert js.idle(state.vm)
+}
+
+/// Advance the outer event by one listener. A failed listener still counts as delivered.
+priv fn listener(mut state: Page) -> bool fails { Problem, bindings.Rejected } {
+    assert state.dispatches.len() == 1
+    let more = true
+    try {
+        more = advance(mut state)?
+        if more { turn(mut state)? }
+    } catch {
+        js.Fault { reason, .. } => recover(mut state, reason, 1)?
+        _ => ?
+    }
+    assert js.idle(state.vm)
+    more
+}

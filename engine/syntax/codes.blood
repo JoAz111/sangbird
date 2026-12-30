@@ -1,0 +1,214 @@
+/// ECMA-262 §12. Terminal codes distinguish operators and contextual words without
+/// changing the broad lexical categories used by property names and escaped identifiers.
+namespace syntax
+
+@derive(Copy, Eq)
+pub enum Code {
+    Other, LParen, RParen, LBrace, RBrace, LBracket, RBracket, Semi, Comma, Dot, Question,
+    Colon, Tilde, Not, Add, Sub, Mul, Div, Rem, Lt, Gt, Assign, And, Or, Xor, UShrAssign,
+    StrictEq, StrictNe, UShr, ShlAssign, ShrAssign, PowAssign, BothAssign, EitherAssign,
+    NullishAssign, Spread, Arrow, Inc, Dec, Pow, Eq, Ne, Le, Ge, Shl, Shr, Both, Either,
+    Nullish, AddAssign, SubAssign, MulAssign, DivAssign, RemAssign, AndAssign, OrAssign,
+    XorAssign, Optional, KBreak, KCase, KCatch, KClass, KConst, KContinue, KDebugger,
+    KDefault, KDelete, KDo, KElse, KEnum, KExport, KExtends, KFalse, KFinally, KFor,
+    KFunction, KIf, KImport, KIn, KInstanceof, KNew, KNull, KReturn, KSuper, KSwitch, KThis,
+    KThrow, KTrue, KTry, KTypeof, KVar, KVoid, KWhile, KWith, KImplements, KInterface,
+    KPackage, KPrivate, KProtected, KPublic, KStatic, KLet, KYield, KAwait, KAsync, KOf,
+    KUsing, KGet, KSet, KAs, KFrom, KSource, KDefer, KMeta, KTarget, KEval, KArguments,
+    KConstructor, Directive,
+}
+
+/// Punctuators have fixed name IDs to preserve the ordinary spelling API.
+priv fn initial_names() -> Vec<str> {
+    [
+    "", "(", ")", "{", "}", "[", "]", ";", ",", ".", "?", ":", "~", "!", "+", "-", "*", "/",
+    "%", "<", ">", "=", "&", "|", "^", ">>>=", "===", "!==", ">>>", "<<=", ">>=", "**=",
+    "&&=", "||=", "??=", "...", "=>", "++", "--", "**", "==", "!=", "<=", ">=", "<<", ">>",
+    "&&", "||", "??", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "?.",
+    ]
+}
+
+/// Classify each distinct interned name once. Escapes remain a separate grammar check.
+priv fn keyword(text: str) -> Code {
+    match text {
+        "break" => .KBreak
+        "case" => .KCase
+        "catch" => .KCatch
+        "class" => .KClass
+        "const" => .KConst
+        "continue" => .KContinue
+        "debugger" => .KDebugger
+        "default" => .KDefault
+        "delete" => .KDelete
+        "do" => .KDo
+        "else" => .KElse
+        "enum" => .KEnum
+        "export" => .KExport
+        "extends" => .KExtends
+        "false" => .KFalse
+        "finally" => .KFinally
+        "for" => .KFor
+        "function" => .KFunction
+        "if" => .KIf
+        "import" => .KImport
+        "in" => .KIn
+        "instanceof" => .KInstanceof
+        "new" => .KNew
+        "null" => .KNull
+        "return" => .KReturn
+        "super" => .KSuper
+        "switch" => .KSwitch
+        "this" => .KThis
+        "throw" => .KThrow
+        "true" => .KTrue
+        "try" => .KTry
+        "typeof" => .KTypeof
+        "var" => .KVar
+        "void" => .KVoid
+        "while" => .KWhile
+        "with" => .KWith
+        "implements" => .KImplements
+        "interface" => .KInterface
+        "package" => .KPackage
+        "private" => .KPrivate
+        "protected" => .KProtected
+        "public" => .KPublic
+        "static" => .KStatic
+        "let" => .KLet
+        "yield" => .KYield
+        "await" => .KAwait
+        "async" => .KAsync
+        "of" => .KOf
+        "using" => .KUsing
+        "get" => .KGet
+        "set" => .KSet
+        "as" => .KAs
+        "from" => .KFrom
+        "source" => .KSource
+        "defer" => .KDefer
+        "meta" => .KMeta
+        "target" => .KTarget
+        "eval" => .KEval
+        "arguments" => .KArguments
+        "constructor" => .KConstructor
+        _ => .Other
+    }
+}
+
+/// Longest match after dispatch on the first unit. Each branch inspects only legal suffixes.
+priv fn punct(s: [u16], mut i: u64, mut t: Token) fails { Error } {
+    assert i < s.len()
+    let c = unit(s, i)
+    let b = unit(s, i + 1)
+    let (code, id) = match c {
+        40 => (Code.LParen, 1u64)
+        41 => (Code.RParen, 2u64)
+        123 => (Code.LBrace, 3u64)
+        125 => (Code.RBrace, 4u64)
+        91 => (Code.LBracket, 5u64)
+        93 => (Code.RBracket, 6u64)
+        59 => (Code.Semi, 7u64)
+        44 => (Code.Comma, 8u64)
+        46 => {
+            if b == 46 && unit(s, i + 2) == 46 { (Code.Spread, 35u64) }
+            else { (Code.Dot, 9u64) }
+        }
+        63 => {
+            if b == 63 && unit(s, i + 2) == 61 { (Code.NullishAssign, 34u64) }
+            else if b == 63 { (Code.Nullish, 48u64) }
+            else if b == 46 && digit(unit(s, i + 2)) >= 10 { (Code.Optional, 57u64) }
+            else { (Code.Question, 10u64) }
+        }
+        58 => (Code.Colon, 11u64)
+        126 => (Code.Tilde, 12u64)
+        33 => {
+            if b == 61 && unit(s, i + 2) == 61 { (Code.StrictNe, 27u64) }
+            else if b == 61 { (Code.Ne, 41u64) }
+            else { (Code.Not, 13u64) }
+        }
+        43 => {
+            if b == 43 { (Code.Inc, 37u64) }
+            else if b == 61 { (Code.AddAssign, 49u64) }
+            else { (Code.Add, 14u64) }
+        }
+        45 => {
+            if b == 45 { (Code.Dec, 38u64) }
+            else if b == 61 { (Code.SubAssign, 50u64) }
+            else { (Code.Sub, 15u64) }
+        }
+        42 => {
+            if b == 42 && unit(s, i + 2) == 61 { (Code.PowAssign, 31u64) }
+            else if b == 42 { (Code.Pow, 39u64) }
+            else if b == 61 { (Code.MulAssign, 51u64) }
+            else { (Code.Mul, 16u64) }
+        }
+        47 => {
+            if b == 61 { (Code.DivAssign, 52u64) }
+            else { (Code.Div, 17u64) }
+        }
+        37 => {
+            if b == 61 { (Code.RemAssign, 53u64) }
+            else { (Code.Rem, 18u64) }
+        }
+        _ => relation_or_bitwise(s, i, c, b)?
+    }
+    assert id < PUNCT_LENGTH.len()
+    assert PUNCT_LENGTH[id] > 0
+    t.code = code
+    t.id = id
+    i += PUNCT_LENGTH[id].to_u64()
+    assert i <= s.len()
+}
+
+priv const PUNCT_LENGTH: [u8; 58] = [
+    0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 4, 3, 3, 3, 3,
+    3, 3, 3, 3, 3, 3, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+]
+
+/// Shift assignments are the only four-unit punctuators. Keep invalid initial units here
+/// so the error points to the first code unit, even when suffix lookahead reached EOF.
+priv fn relation_or_bitwise(s: [u16], i: u64, c: u32, b: u32) -> (Code, u64) fails { Error } {
+    assert i < s.len()
+    assert c == unit(s, i)
+    match c {
+        60 => {
+            if b == 60 && unit(s, i + 2) == 61 { (Code.ShlAssign, 29u64) }
+            else if b == 61 { (Code.Le, 42u64) }
+            else if b == 60 { (Code.Shl, 44u64) }
+            else { (Code.Lt, 19u64) }
+        }
+        62 => {
+            if b == 62 && unit(s, i + 2) == 62 && unit(s, i + 3) == 61 {
+                (Code.UShrAssign, 25u64)
+            }
+            else if b == 62 && unit(s, i + 2) == 62 { (Code.UShr, 28u64) }
+            else if b == 62 && unit(s, i + 2) == 61 { (Code.ShrAssign, 30u64) }
+            else if b == 61 { (Code.Ge, 43u64) }
+            else if b == 62 { (Code.Shr, 45u64) }
+            else { (Code.Gt, 20u64) }
+        }
+        61 => {
+            if b == 61 && unit(s, i + 2) == 61 { (Code.StrictEq, 26u64) }
+            else if b == 62 { (Code.Arrow, 36u64) }
+            else if b == 61 { (Code.Eq, 40u64) }
+            else { (Code.Assign, 21u64) }
+        }
+        38 => {
+            if b == 38 && unit(s, i + 2) == 61 { (Code.BothAssign, 32u64) }
+            else if b == 38 { (Code.Both, 46u64) }
+            else if b == 61 { (Code.AndAssign, 54u64) }
+            else { (Code.And, 22u64) }
+        }
+        124 => {
+            if b == 124 && unit(s, i + 2) == 61 { (Code.EitherAssign, 33u64) }
+            else if b == 124 { (Code.Either, 47u64) }
+            else if b == 61 { (Code.OrAssign, 55u64) }
+            else { (Code.Or, 23u64) }
+        }
+        94 => {
+            if b == 61 { (Code.XorAssign, 56u64) }
+            else { (Code.Xor, 24u64) }
+        }
+        _ => fail Error { at: i, reason: "punctuator" }
+    }
+}

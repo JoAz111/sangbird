@@ -1,0 +1,94 @@
+/// Native hostile-input and timing probes. The PRNG is reproducible and local to this tool.
+namespace gfxlab
+
+priv fn probe(data: [u8], id: u64) -> bool {
+    let .Ok(face) = try fonts.parse(data) else { return false }
+    let .Ok(image) = try fonts.mask(face,id,16.0,id%4) else { return false }
+    assert image.coverage.alpha.len() <= 524288
+    let dst = graphics.surface(96,32,[255,255,255,255])
+    let .Ok(info) = try fonts.draw(mut face,mut dst,"AVé0",16.0,1.25,23,[0,0,0,255])
+        else { return false }
+    assert fonts.cache_bytes(face) <= 4194304
+    info.skipped == 0
+}
+
+/// Locate the glyph touched by a mutation in the original glyf table.
+priv fn owners(data: [u8], n: u64) -> Vec<u64> fails { fonts.Invalid } {
+    let glyf = 0u64
+    let loca = 0u64
+    let count = 0u64
+    let wide = false
+    for i in 0..n {
+        let at = 12+i*16
+        let tag = std.bytes.load_u32_be(data,at)
+        let pos = std.bytes.load_u32_be(data,at+8).to_u64()
+        if tag == 0x676c7966 { glyf = pos }
+        if tag == 0x6c6f6361 { loca = pos }
+        if tag == 0x6d617870 { count = std.bytes.load_u16_be(data,pos+4).to_u64() }
+        if tag == 0x68656164 { wide = std.bytes.load_u16_be(data,pos+50) == 1 }
+    }
+    let ends: Vec<u64> = [glyf]
+    for i in 1..(count+1) {
+        let off = if wide { std.bytes.load_u32_be(data,loca+i*4).to_u64() }
+            else { std.bytes.load_u16_be(data,loca+i*2).to_u64()*2 }
+        if glyf+off > data.len { fail fonts.Invalid {} }
+        ends.push(glyf+off)
+    }
+    ends
+}
+
+/// The caller has already parsed the original font. Only mutated bytes go through probe.
+priv fn exercise(data: [u8]) needs { std.sys.Stdio } fails { fonts.Invalid } {
+    if std.bytes.load_u32_be(data,0) == 0x74746366 {
+        std.sys.Stdio.eprintln("single-font probe skipped for collection")
+        return
+    }
+    let n = std.bytes.load_u16_be(data,4).to_u64()
+    let ends = owners(data,n)?
+    let cuts = 0u64
+    let rejected = 0u64
+    for i in 0..n {
+        let start = std.bytes.load_u32_be(data,20+16*i).to_u64()
+        let end = start+std.bytes.load_u32_be(data,24+16*i).to_u64()
+        for cut in [start,end-std.num.min(1u64,end),end] {
+            if cut == data.len { continue }
+            if !probe(data[..cut],0) { rejected += 1 }
+            cuts += 1
+        }
+    }
+    let rng = std.rand.seeded(3102)
+    let bytes = data.to_vec()
+    let failed = 0u64
+    for _ in 0..1000 {
+        let at = rng.below(data.len)
+        let id = rng.below(ends.len()-1)
+        for j in 1..ends.len() {
+            if at >= ends[j-1] && at < ends[j] { id = j-1 }
+        }
+        bytes[at] = data[at] ^ (1+rng.below(255)).to_u8()
+        if !probe(bytes,id) { failed += 1 }
+        bytes[at] = data[at]
+    }
+    std.sys.Stdio.eprintln("cuts=$cuts refused=$rejected mutations=1000 refused=$failed")
+}
+
+/// All characters distinct. Clear before each cold run; warm once before timed cached runs.
+priv fn speed(mut face: fonts.Face, n: u64, warm: bool) needs { std.sys.Stdio }
+    fails { fonts.Invalid } {
+    let text = "Hamburgefonstiv 0123456789.,;:!?"
+    let dst = graphics.surface(512,40,[255,255,255,255])
+    let ink: [u8; 4] = [0,0,0,255]
+    let _ = fonts.draw(mut face,mut dst,text,16.0,0.25,24,ink)?
+    let hits = 0u64
+    let start = std.perf.now_ns()
+    for _ in 0..n {
+        if !warm { fonts.clear_cache(mut face) }
+        let stats = fonts.draw(mut face,mut dst,text,16.0,0.25,24,ink)?
+        if stats.skipped != 0 { fail fonts.Invalid {} }
+        hits += stats.hits
+    }
+    let ns = std.perf.now_ns()-start
+    let count = n*text.len()
+    let rate = count*1000000000/std.num.max(ns,1u64)
+    std.sys.Stdio.eprintln("glyphs=$count warm=$warm hits=$hits ns=$ns glyphs/s=$rate")
+}

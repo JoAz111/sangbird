@@ -1,0 +1,207 @@
+/// Cra d0fc6914 CommandBarView, CommandBarShadow, CommandBarType and Tones (MIT, see NOTICE.md).
+namespace desktop
+
+/// Cra App/KeyBindings.swift: preserve command arrows and undo for the native field.
+priv fn bind(mut v: ui.View<Msg>, chord: str, key: shell.Key, active: bool) {
+    if chord.is_empty() { return }
+    if active && (chord == "⌘←" || chord == "⌘→" || key == .CmdZ) { return }
+    let mods = ui.Mods {
+        cmd: chord.contains("⌘"), shift: chord.contains("⇧"),
+        ctrl: chord.contains("⌃"), opt: chord.contains("⌥")
+    }
+    let stroke: ui.KeyIn = if chord.ends_with("↑") { .Up }
+        else if chord.ends_with("↓") { .Down }
+        else if chord.ends_with("←") { .Left }
+        else if chord.ends_with("→") { .Right }
+        else if chord.ends_with("⇥") { .Tab }
+        else { .Char { ch: std.text.ascii_lower(chord.byte(chord.len()-1)).to_u32() } }
+    v.key(stroke, mods, .Key(key))
+}
+
+/// Unmodified navigation belongs to the field while composing.
+priv fn shortcuts(mut v: ui.View<Msg>, active: bool, spaces: u64) {
+    for b in shell.bindings(spaces) {
+        bind(mut v, b.chord, b.action, active)
+        bind(mut v, b.alternate, b.action, active)
+    }
+    v.key(.Escape, ui.Mods {}, .Key(.Escape))
+    if active {
+        v.key(.Enter, ui.Mods {}, .Key(.Return))
+        v.key(.Up, ui.Mods {}, .Key(.Up))
+        v.key(.Down, ui.Mods {}, .Key(.Down))
+    }
+}
+
+/// Anchor to the focused split only when the entire group is visible.
+priv fn placement(s: State) -> shell.Rect {
+    let p = s.snap.space
+    let bounds = s.view.bounds
+    let pane: Option<shell.Rect> = .None
+    let rects = shell.card_rects(s.view, s.snap)
+    if rects.len() > 1 {
+        for i in 0..rects.len() {
+            if p.focused_pane == .Some(p.panes[i].id) { pane = .Some(rects[i]) }
+        }
+    }
+    shell.command_rect(bounds, pane, bounds.width.min(766.0))
+}
+
+/// The editor has priority over the platform's macOS Up/Down caret bindings.
+priv fn query(mut v: ui.View<Msg>, s: State) {
+    let style = v.style(ui.Style {
+        font: ui.Font { size_pt: 18.0, face: ui.FACE_MEDIUM },
+        color: .Some(title_ink(s.snap.space.theme)),
+        bg: .Some(ui.Color.clear()), pad: ui.Insets.zero()
+    })
+    let spec = ui.FieldSpec { h: .Fixed(30.0), style }
+    let hint = "Search or Enter URL…"
+    if s.field.marked_line.is_empty() {
+        v.text_field("query", hint, s.field, spec, { move change => Msg.Edit(move change) })
+        v.on_key(.Up, ui.Mods {}, .Key(.Up))
+        v.on_key(.Down, ui.Mods {}, .Key(.Down))
+    } else {
+        // text_field declares the committed value only. Show the provisional line separately
+        // without changing the real selection that the IME commit will replace.
+        let preview = ui.TextField {
+            value: s.field.marked_line.clone(), selection: s.field.marked, rev: s.field.rev
+        }
+        v.text_field("query", hint, preview, spec, { move change => Msg.Edit(move change) })
+    }
+    v.on_input({ move event =>
+        match event.kind {
+            .Composing { text, caret } => .Send(Msg.Preedit { text: text.clone(), caret })
+            _ => .Pass
+        }
+    })
+}
+
+/// Draw the fixed search field and the shell's five-row scrolling selection window.
+priv fn overlay(mut v: ui.View<Msg>, s: State, bar: shell.Bar) {
+    // CommandBarController.swift:794 uses AppKit utilityWindow, with no specified duration.
+    let style = v.style(ui.Style {
+        overlay: true, bg: .Some(ui.Color.clear()), fade_enter: s.animate,
+        transition: if s.animate { .Inherit } else { .Snap }
+    })
+    v.stack("modal", ui.Box { h: .Fill, style }) { mut v =>
+        v.rect("veil", ui.Box { h: .Fill })
+        v.on_click(.Key(.Escape))
+        panel_view(mut v, s, bar)
+    }
+}
+
+/// Keep all controls in the same modal subtree so the backdrop cannot hide them from AX.
+priv fn panel_view(mut v: ui.View<Msg>, s: State, bar: shell.Bar) {
+    let r = placement(s)
+    let theme = s.snap.space.theme
+    let pad = ui.Insets { left: r.x.to_f32(), top: r.y.to_f32() }
+    v.col("placement", ui.Box { pad }) { mut v =>
+        let style = v.style(material(theme.dark, s.opaque))
+        let width = r.width.to_f32()
+        let count = std.num.min(s.results.len(), 5)
+        let height: f32 = if count == 0 { 64.0 } else { 78.0 + count.to_f32() * 50.0 }
+        v.col("bar", ui.Box { w: .Fixed(width), h: .Fixed(height), style }) { mut v =>
+            if bar.composing {
+                v.key(.Escape, ui.Mods {}, .Preedit { text: "", caret: 0 })
+            } else { shortcuts(mut v, true, s.snap.destinations.len()) }
+            let inset = ui.Insets { left: 21.0, right: 22.0 }
+            let field = ui.Box { h: .Fixed(64.0), align: .Center, pad: inset, gap: 9.0 }
+            v.row("field", field) { mut v =>
+                let color = secondary_text(theme.dark)
+                let glyph = if bar.owner == .NewTab { "magnifyingglass" } else { "globe" }
+                if bar.selected >= s.results.len()
+                    || !result_icon(mut v, s, s.results[bar.selected], 22.0) {
+                    v.system_symbol("glyph", glyph, 22.0, 18.0, 1, .Color { color })
+                }
+                query(mut v, s)
+            }
+            if count == 0 { return }
+            let rule = ui.Color.from_rgb(if theme.dark { 0xffffff } else { 0 }, 0.12)
+            v.row("inset", ui.Box { h: .Fixed(6.0), pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
+                let line = v.style(ui.Style { bg: .Some(rule) })
+                v.rect("divider", ui.Box { h: .Fixed(1.0), style: line })
+            }
+            for i in bar.first..std.num.min(s.results.len(), bar.first + 5) {
+                suggestion(mut v, s, i, bar, width, theme)
+            }
+        }
+        v.describe_pane_title("Command Bar")
+        v.describe(0, "Command Bar")
+        v.describe_dialog()
+    }
+}
+
+/// Non-glass secondary text from CommandBarTones.
+priv fn secondary_text(dark: bool) -> ui.Color {
+    ui.Color.from_rgb(if dark { 0x757575 } else { 0x999999 }, 1.0)
+}
+
+/// Keep the title and URL on one baseline and emphasize the first literal match.
+priv fn matched(mut v: ui.View<Msg>, text: str, query: str, font: ui.Font, ink: ui.Color) {
+    let q = std.text.ascii_lower_str(query.trim())
+    let at = if q.is_empty() { text.len() } else {
+        std.text.find(std.text.ascii_lower_str(text), q) ?? text.len()
+    }
+    let style = v.style(ui.Style { font, color: .Some(ink) })
+    if at > 0 { v.text("before", text[..at], style) }
+    if at == text.len() { return }
+    let bold = ui.Font { size_pt: 13.0, face: ui.FACE_SEMIBOLD }
+    let emph = v.style(ui.Style { font: bold, color: .Some(ink) })
+    v.text("match", text[at..at+q.len()], emph)
+    if at+q.len() < text.len() { v.text("after", text[at+q.len()..], style) }
+}
+
+/// The 24-point tile shares its center at x=32 with the field glyph.
+priv fn suggestion(mut v: ui.View<Msg>, s: State, i: u64, bar: shell.Bar,
+    width: f32, theme: session.Theme) {
+    let row = s.results[i]
+    let selected = bar.selected == i
+    let white = ui.Color.from_rgb(0xffffff, 1.0)
+    let shade = ui.Color.from_rgb(theme.accent_rgb, 1.0)
+    let selection = stop_color(shell.command_selection(theme))
+    let paper = ui.Color.from_rgb(if theme.dark { 0x1c1c1c } else { 0xffffff }, 1.0)
+    let focus = paper.over_srgb(selection, selection.a)
+    let ink = if selected { white } else {
+        ui.Color.from_rgb(if theme.dark { 0xd6d6d6 } else { 0x262626 }, 1.0)
+    }
+    let secondary = if selected { white.with_alpha(0.85) } else { secondary_text(theme.dark) }
+    let color = if selected { shade } else { ink }
+    let fill = if selected { focus } else { ui.Color.clear() }
+    let style = v.style(ui.Style { bg: .Some(fill), radius: 8.0, clip_children: true })
+    let font = ui.Font { face: ui.FACE_MEDIUM, size_pt: 13.0 }
+    let hint = if width < 330.0 { "" } else { row.hint.clone() }
+    let room = (width - 100.0 - v.measure_text(hint, font)).max(0.0)
+    let title = end_title(mut v, row.title, font, room)
+    let remaining = room - v.measure_text(title, font) - 6.0
+    let detail = end_title(mut v, row.subtitle, ui.Font { size_pt: 13.0 }, remaining)
+    let slot = ui.Box { h: .Fixed(50.0), pad: ui.Insets.xy(10.0, 0.0) }
+    v.row("slot$i", slot) { mut v =>
+        let pad = ui.Insets { left: 10.0, right: 12.0 }
+        let box = ui.Box { h: .Fixed(46.0), align: .Center, gap: 8.0, pad, style }
+        v.row("result", box) { mut v =>
+            let tile = if selected { white } else { ink.with_alpha(0.05) }
+            let badge = v.style(ui.Style { bg: .Some(tile), radius: 5.0 })
+            let icon = ui.Box {
+                w: .Fixed(24.0), h: .Fixed(24.0), align: .Center, justify: .Center, style: badge
+            }
+            v.row("icon", icon) { mut v =>
+                if !result_icon(mut v, s, row, 16.0) {
+                    v.system_symbol("symbol", row.icon, 16.0, 13.0, 1, .Color { color })
+                }
+            }
+            v.row("text", ui.Box { align: .Center }) { mut v =>
+                matched(mut v, title, bar.query, font, ink)
+                if !detail.is_empty() {
+                    let face = ui.Font { size_pt: 13.0 }
+                    let small = v.style(ui.Style { font: face, color: .Some(secondary) })
+                    v.text("detail", "  $detail", small)
+                }
+            }
+            if !hint.is_empty() {
+                v.text("hint", hint, v.style(ui.Style { font, color: .Some(secondary) }))
+            }
+        }
+        v.on_click(.Choose(i))
+        v.describe_click_label("${row.title} ${row.subtitle} ${row.hint}".trim())
+        if selected { v.describe(ui.SELECTED, "") }
+    }
+}

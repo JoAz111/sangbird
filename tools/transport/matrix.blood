@@ -1,0 +1,221 @@
+/// Every control uses the same local endpoint class, client, trust path and HTTP request.
+namespace transport_tests
+
+priv struct Peer {
+    cert: str = "valid"
+    host: str = "local.test"
+    chain: str = ""
+    version: str = "-tls1_3"
+    cipher: str = "DEFAULT"
+    alpn: str = "http/1.1"
+    eof: str = "-no_ign_eof"
+}
+
+priv struct Pair {
+    label: str
+    bad: Peer
+    good: Peer = Peer {}
+    expected: network.Failure = .Certificate
+}
+
+/// Vary one server setting or certificate property per control.
+priv fn pairs() -> Vec<Pair> {
+    let rows: Vec<Pair> = []
+    for name in ["expired", "future", "wrong", "cn", "noeku", "client", "unknown",
+        "self", "broken", "weak", "sha1"] {
+        rows.push(Pair { label: name.clone(), bad: Peer { cert: name.clone() } })
+    }
+    rows.push(Pair {
+        label: "IP encoded as DNS", bad: Peer { host: "127.0.0.1", cert: "ipdns" },
+        good: Peer { host: "127.0.0.1", cert: "ip" }
+    })
+    let wild = Peer { host: "abc.local.test", cert: "wild" }
+    for host in ["local.test", "x.abc.local.test"] {
+        rows.push(Pair {
+            label: "wildcard $host", bad: Peer { host: host.clone(), cert: "wild" },
+            good: wild.clone()
+        })
+    }
+    rows.push(Pair {
+        label: "partial wildcard", bad: Peer { host: "abc.local.test", cert: "partial" },
+        good: wild
+    })
+    for ca in ["missing", "nonca", "constrained"] {
+        let chain = if ca == "missing" { "" } else { "$ca-bad" }
+        rows.push(Pair {
+            label: ca.clone(), bad: Peer { cert: "$ca-leaf", chain },
+            good: Peer { cert: "$ca-leaf", chain: ca.clone() }
+        })
+    }
+    for tls in ["-tls1", "-tls1_1"] {
+        rows.push(Pair {
+            label: tls.clone(), bad: Peer { version: tls.clone() },
+            good: Peer { version: "-tls1_2" }, expected: .Handshake
+        })
+    }
+    rows.push(Pair {
+        label: "TLS1.2 RSA CBC", bad: Peer { version: "-tls1_2", cipher: "AES128-SHA" },
+        good: Peer { version: "-tls1_2", cipher: "ECDHE-RSA-AES128-GCM-SHA256" },
+        expected: .Handshake
+    })
+    rows.push(Pair { label: "ALPN h2", bad: Peer { alpn: "h2" }, expected: .Handshake })
+    rows
+}
+
+/// Relax only the test server's local algorithm floor, to actually present the bad inputs.
+priv fn listener(root: str, port: u16, peer: Peer) -> std.sys.IoChild
+    needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("openssl")
+    cmd.cwd = root.clone()
+    cmd.timeout_ns = 8_000_000_000
+    let key = if peer.cert == "weak" { "weak" } else { "leaf" }
+    cmd.args = [
+        "s_server", "-quiet", peer.eof.clone(), "-naccept", "1", "-accept", "127.0.0.1:$port",
+        "-cert", "${peer.cert}.pem", "-key", "$key.key", "-alpn", peer.alpn.clone(),
+        peer.version.clone(), "-cipher", "${peer.cipher}:@SECLEVEL=0",
+    ]
+    if !peer.chain.is_empty() { cmd.args.append_move(["-cert_chain", "${peer.chain}.pem"]) }
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+}
+
+/// Wait for one actual HTTP operation (request submission or a response fragment).
+priv fn progress(mut x: network.Exchange)
+    needs { transport.Backend, std.sys.Clock } fails { network.Failure } {
+    for _ in 0..3000 {
+        match try network.advance(mut x) {
+            .Err(.WouldBlock) => std.sys.Clock.sleep(std.time.millis(1))
+            .Err(e) => fail e
+            .Ok(_) => return
+        }
+    }
+    fail .Timeout
+}
+
+/// Require the two-byte control body through the normal decoder.
+priv fn receive_page(move x: network.Exchange)
+    needs { transport.Backend, std.sys.Clock } fails { network.Failure } {
+    for _ in 0..3000 {
+        match try network.advance(mut x) {
+            .Ok(done) => if done {
+                let response = network.complete(move x)?
+                if response.status != 200 || response.body != std.bytes.of_str("ok") {
+                    fail .Invalid
+                }
+                return
+            }
+            .Err(.WouldBlock) => std.sys.Clock.sleep(std.time.millis(1))
+            .Err(e) => {
+                network.cancel(move x)
+                fail e
+            }
+        }
+    }
+    network.cancel(move x)
+    fail .Timeout
+}
+
+priv const PAGE: str = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
+
+/// Read the actual bytes delivered by s_server before providing a response.
+priv fn serve(mut child: std.sys.IoChild, url: address.Address, mut count: u64, response: str)
+    needs { transport.Backend, std.sys.Clock, std.sys.Process } fails { network.Failure } {
+    let wire = network.request(url)?
+    let x = network.begin(url)?
+    if (try progress(mut x)) is .Err(e) {
+        network.cancel(move x)
+        fail e
+    }
+    let data = std.bytes.Bytes.new()
+    for _ in 0..wire.len() {
+        let n = child.read_stdout_within(mut data, 1_000_000_000) ?? 0
+        count += n
+        if n == 0 || count >= wire.len() { break }
+    }
+    if !std.bytes.eq(data.view_of(), wire) {
+        network.cancel(move x)
+        fail .Invalid
+    }
+    if (try child.write_all(response)) is .Err(_) {
+        network.cancel(move x)
+        fail .Reset
+    }
+    child.close_stdin()
+    receive_page(move x)?
+}
+
+@derive(Copy)
+priv struct Outcome { result: Option<network.Failure>, bytes: u64 }
+
+/// Count both the consumed prefix and any remaining stdout after the peer exits.
+priv fn scenario(root: str, peer: Peer, response: str) -> Outcome
+    needs { transport.Backend, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Stdio }
+    fails { transport.Failure, std.sys.IoError } {
+    let port = free_port()?
+    let url = address.parse("https://${peer.host}:$port/") ?? fail transport.Failure.Invalid
+    let child = listener(root, port, peer)?
+    std.sys.Clock.sleep(std.time.millis(100))
+    let count: u64 = 0
+    let result = try serve(mut child, url, mut count, response)
+    let output = child.close()?
+    count += output.stdout.len()
+    if result is .Err(reason) {
+        if reason == .Refused { std.sys.Stdio.eprintln(output.stderr) }
+        return Outcome { result: .Some(reason), bytes: count }
+    }
+    Outcome { result: .None, bytes: count }
+}
+
+/// Isolate TLS EOF before the first request, comparing a killed peer with normal shutdown.
+priv fn shutdown_case(root: str, cut: bool) -> Result<transport.Input, transport.Failure>
+    needs { transport.Backend, std.sys.Clock, std.sys.Process, std.sys.Net }
+    fails { transport.Failure, std.sys.IoError } {
+    let port = free_port()?
+    let eof = if cut { "-ign_eof" } else { "-no_ign_eof" }
+    let child = listener(root, port, Peer { eof })?
+    std.sys.Clock.sleep(std.time.millis(100))
+    let s = transport.open("local.test", port, true, "http/1.1") ?? {
+        child.abort()
+        fail transport.Failure.Io
+    }
+    defer transport.close(move s)
+    if (try wait_ready(mut s)) is .Err(reason) {
+        child.abort()
+        fail reason
+    }
+    let data = std.bytes.Bytes.new()
+    let first = try transport.read(mut s, 1)
+    let read = try child.read_stdout_within(mut data, 50_000_000)
+    if cut { child.abort() } else { let _ = child.close()? }
+    if first != .Err(.Busy) || data.len() > 0 || !(read is .Err(e) && e.kind == .TimedOut) {
+        fail transport.Failure.Io
+    }
+    try read_chunk(mut s)
+}
+
+/// Accumulate every failed expectation so one run describes the complete matrix.
+priv fn matrix(root: str)
+    needs { transport.Backend, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Stdio }
+    fails { transport.Failure, std.sys.IoError } {
+    let errors: u64 = 0
+    for row in pairs() {
+        let observed = scenario(root, row.bad, PAGE)?
+        let control = scenario(root, row.good, PAGE)?
+        let repaired = control.result.is_none() && control.bytes > 0
+        let message = "${row.label} expected=${row.expected} observed=${observed.result}"
+        std.sys.Stdio.eprintln("$message server_bytes=${observed.bytes} control=$repaired")
+        if !repaired || observed.result != .Some(row.expected) || observed.bytes != 0 {
+            errors += 1
+        }
+    }
+    let normal = shutdown_case(root, false)? == .Ok(.End)
+    let cut = shutdown_case(root, true)?
+    let observed = if cut is .Err(e) { "$e" } else { "End (OS cannot distinguish)" }
+    let msg = "cut expected=Truncated observed=$observed server_bytes=0"
+    std.sys.Stdio.eprintln("$msg control=$normal")
+    if !normal || (cut != .Err(.Truncated) && cut != .Ok(.End)) {
+        fail transport.Failure.Truncated
+    }
+    let ambiguous = scenario(root, Peer {}, "HTTP/1.1 200 OK\r\n\r\nok")?
+    if ambiguous.result != .Some(.Truncated) { fail transport.Failure.Truncated }
+    if errors > 0 { fail transport.Failure.Certificate }
+}

@@ -1,0 +1,20 @@
+/// Offline pixel comparison over a pinned WPT tree.
+Package {
+    name: "csstests"
+    version: "0.0.1"
+    entry: "csstests.main"
+    caps: [.Env, .Fs, .Stdio]
+    deps: [
+        Dep { name: "compositor", caps: [] }
+        Dep { name: "css", caps: [] }
+        Dep { name: "display", caps: [] }
+        Dep { name: "dom", caps: [] }
+        Dep { name: "font_store", caps: [] }
+        Dep { name: "fonts", caps: [] }
+        Dep { name: "images", caps: [] }
+        Dep { name: "layout", caps: [] }
+        Dep { name: "paint", caps: [] }
+        Dep { name: "style", caps: [] }
+        Dep { name: "web_html", caps: [] }
+    ]
+}

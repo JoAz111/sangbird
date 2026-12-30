@@ -1,0 +1,399 @@
+/// Real host regression cases for the desktop browser.
+namespace desktop
+
+/// Run the same one-connection exchange on host TCP and on the deterministic memory network.
+priv fn loopback_exchange() -> Vec<u8> needs { std.sys.Net, transport.Backend }
+    fails { std.sys.IoError, network.Failure, transport.Failure } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0),
+        std.sys.ListenOptions { backlog: 2 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let client = transport.open("127.0.0.1", port, false, "")?
+    defer transport.close(move client)
+    let server = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move server)
+    for _ in 0..100 {
+        if (try transport.poll(mut client)) != .Err(.Busy) { break }
+        transport.Backend.wait(10000000)
+    }
+    transport.write(mut client, "GET / HTTP/1.0\r\n\r\n")?
+    transport.half_close(mut client)?
+    let request = std.bytes.Bytes.new()
+    assert std.sys.Net.recv_upto(server, mut request, 64)? == 18
+    assert std.sys.Net.recv_upto(server, mut request, 64)? == 0
+    std.sys.Net.send(server, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")?
+    let d = network.decoder()
+    for _ in 0..256 {
+        match try transport.read(mut client, 1) {
+            .Ok(.Bytes(b)) => if network.feed(mut d, b)? { break }
+            .Err(.Busy) => continue
+            _ => fail network.Failure.Reset
+        }
+    }
+    let body = network.finish(move d)?.body
+    assert body == std.bytes.of_str("ok")
+    body
+}
+
+test "plain loopback adapter on a real socket and the in-memory network" {
+    provide { std.sys.Host, network.Plain, std.Unsafe, sandbox_macos.Host } {
+        let body = loopback_exchange()?
+        let route = channel.Route { renderer: 1, document: 1 }
+        let child = renderers.launch("./out/renderer", route, body, 320, 240)?
+        defer { let _ = renderers.dispose(move child) }
+        let start = std.sys.Clock.now()
+        let painted = false
+        // Ends: the actual HTTP response paints or the parent deadline expires.
+        while std.sys.Clock.now() - start < 6000000000 {
+            let event = renderers.supervised(mut child, std.sys.Clock.now())?
+            if event is .Painted(p) {
+                assert p.frame.text_runs[0].text == "ok"
+                painted = true
+                break
+            }
+        }
+        assert painted
+    }
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        provide { std.sys.Poll.Test, network.Plain } { let _ = loopback_exchange()? }
+    }
+}
+
+test "only literal HTTP loopback may reach the local test server" {
+    assert destination("http://127.0.0.1:8080/page", "").is_some()
+    for text in ["https://127.0.0.1/", "http://127.evil.test/", "http://example.org/",
+        "http://127.0.0.1@evil.test/", "http://192.0.2.1/"] {
+        assert destination(text, "").is_none()
+    }
+}
+
+test "desktop restart restores split, selection, pins and history; private window skips writes" {
+    provide { std.sys.Host, ui.WindowHost, std.Unsafe, sandbox_macos.Host } {
+        provide { std.sys.MemFs } {
+        let pool = Vec.new_linear<renderers.Live>()
+        defer shutdown(move pool)
+        let ids = navigation.Routes.open()
+        defer navigation.Routes.dispose(move ids)
+        let r = ui.app.Runner.open_headless<ui.app.Main, Msg>(.Scale1x)
+        defer r.close()
+        let s = start(.None)
+        assert settle(mut s, mut r, mut ids, mut pool)
+        act(mut s, .Navigate { url: ORDER })
+        assert settle(mut s, mut r, mut ids, mut pool)
+        split(mut s)
+        assert settle(mut s, mut r, mut ids, mut pool)
+        assert save_window(s, "/session", false)
+        let restored = reopen("/session", mut ids) ?? fail navigation.Exhausted {}
+        assert restored.snap == s.snap
+        assert restored.snap.space.panes.len() == 2
+        assert settle(mut restored, mut r, mut ids, mut pool)
+        act(mut restored, .Back)
+        assert settle(mut restored, mut r, mut ids, mut pool)
+        assert address(restored.snap.space) == WELCOME
+        assert save_window(restored, "/private-window", true)
+        assert !std.sys.Fs.exists("/private-window")?
+        }
+    }
+}
+
+test "image bytes keep their resolved URL and missing images dispatch error" {
+    provide { std.sys.Host, ui.WindowHost, std.Unsafe, sandbox_macos.Host } {
+        provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/fixture/img")?
+        let html = "<title>start</title><img src='img/a.png'><img id='b' src='missing.png'>"
+        html.push("<script>document.getElementById('b').addEventListener('error',")
+        html.push("()=>{document.title='handled'})</script><p>tail")
+        std.sys.write_text("/fixture/main.html", html)?
+        std.sys.write_text("/fixture/img/a.png", "opaque bytes")?
+        let card = fixture("/fixture/main.html")?
+        assert card.title == "handled"
+        let grant = card.grant ?? fail navigation.Exhausted {}
+        assert grant.remaining == resources.DOCUMENT_BYTES_MAX - 12
+        let d = resources.Demand { slot: 0, kind: .Image, reference: "img/a.png" }
+        let asset = read_asset(grant.base, d, mut grant.remaining) ?? fail navigation.Exhausted {}
+        assert asset.url == "file:///fixture/img/a.png"
+        assert asset.bytes.to_str()? == "opaque bytes"
+        d.reference = "missing.png"
+        assert read_asset(grant.base, d, mut grant.remaining).is_none()
+        }
+    }
+}
+
+test "local stylesheet and scripts run through the desktop loader across parser suspension" {
+    provide { std.sys.Host, ui.WindowHost, std.Unsafe, sandbox_macos.Host } {
+        provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/fixture")?
+        let html = "<title>start</title><link rel=stylesheet href='theme.css'>"
+        html.push("<script src='first.js'></script><script defer src='last.js'></script>")
+        html.push("<script>mark+='I'</script><div id='tail'></div>")
+        std.sys.write_text("/fixture/main.html", html)?
+        std.sys.write_text("/fixture/theme.css", "html{background:#abcdef}")?
+        let first = "var mark=document.getElementById('tail')===null?'B':'!'"
+        let last = "if(document.getElementById('tail'))document.title=mark+'D'"
+        std.sys.write_text("/fixture/first.js", first)?
+        std.sys.write_text("/fixture/last.js", last)?
+        let doc = fixture("/fixture/main.html")?
+        assert doc.title == "BID"
+        let image = doc.surface ?? fail navigation.Exhausted {}
+        assert image.pixels.contains(0xabcdefff)
+        }
+    }
+}
+
+test "file link commits after render, traversal reloads, and a failed load preserves history" {
+    provide { std.sys.Host, ui.WindowHost, std.Unsafe, sandbox_macos.Host } {
+        provide { std.sys.MemFs } {
+        let pool = Vec.new_linear<renderers.Live>()
+        defer shutdown(move pool)
+        let ids = navigation.Routes.open()
+        defer navigation.Routes.dispose(move ids)
+        let r = ui.app.Runner.open_headless<ui.app.Main, Msg>(.Scale1x)
+        defer r.close()
+        std.sys.Fs.make_dir_all("/local")?
+        let css = "<style>a{display:block;width:200px;height:100px}</style>"
+        std.sys.write_text("/local/a.html", "<title>A</title>$css<a href='b.html'>B</a>")?
+        std.sys.write_text("/local/b.html", "<title>B</title><p>Second")?
+        let s = start(.Some("/local/a.html"))
+        assert settle(mut s, mut r, mut ids, mut pool)
+        assert s.snap.space.items[0].title == "A"
+        let rect = shell.panes(s.view, s.snap)[0]
+        follow_click(mut s, 0, 30.0, 30.0, rect)
+        assert renderers.queued(s.cards[0].queue)
+        let start = std.sys.Clock.now()
+        // Ends: the click returns a link or its deadline expires.
+        while s.request.is_none() && std.sys.Clock.now() - start < 5000000000 {
+            let _ = pump(mut s, mut ids, mut pool, "./out/renderer")
+        }
+        assert s.request.is_some()
+        assert address(s.snap.space) == "file:///local/a.html"
+        assert settle(mut s, mut r, mut ids, mut pool)
+        assert address(s.snap.space) == "file:///local/b.html"
+        assert s.snap.space.items[0].title == "B"
+        act(mut s, .Back)
+        assert settle(mut s, mut r, mut ids, mut pool)
+        assert s.snap.space.items[0].title == "A"
+        std.sys.write_text("/local/a.html", "<title>Changed</title>")?
+        act(mut s, .Reload)
+        assert settle(mut s, mut r, mut ids, mut pool)
+        assert s.snap.space.items[0].title == "Changed"
+        assert s.tracks[0].writer.history.len() == 2
+        act(mut s, .Forward)
+        assert settle(mut s, mut r, mut ids, mut pool)
+        assert s.snap.space.items[0].title == "B"
+        let original = s.cards[0].document
+        for url in ["file:///missing.html", "https://example.org", "http://127.0.0.1"] {
+            act(mut s, .Navigate { url: url.clone() })
+            assert settle(mut s, mut r, mut ids, mut pool)
+            assert s.cards[0].document == original
+            assert s.tracks[0].writer.history.len() == 2
+        }
+        }
+    }
+}
+
+test "The initial Work space has a live welcome page" {
+    let s = start(.None)
+    assert s.snap.space.name == "Work"
+    assert address(s.snap.space) == "blood://welcome"
+}
+
+test "Clicking a live tile inside the Metal card fires guest JS and repaints gold" {
+    provide { std.sys.Host, ui.WindowHost, std.Unsafe, sandbox_macos.Host } {
+        let pool = Vec.new_linear<renderers.Live>()
+        defer shutdown(move pool)
+        let r = ui.app.Runner.open_headless<ui.app.Main, Msg>(.Scale1x)
+        defer r.close()
+        let s = start(.None)
+        let ids = navigation.Routes.open()
+        defer navigation.Routes.dispose(move ids)
+        assert settle(mut s, mut r, mut ids, mut pool)
+        let before = pixels(mut r)
+        // Card origin is (328, 10); tile #three sits in the right card column around (1100, 210).
+        assert pixel(before, 1100, 210) == 0xf27360ff
+        assert inject(mut r, mut s, .Down { x: 1100.0, y: 210.0 })
+        assert inject(mut r, mut s, .Up { x: 1100.0, y: 210.0 })
+        assert settle(mut s, mut r, mut ids, mut pool)
+        let after = pixels(mut r)
+        assert pixel(after, 1100, 210) == 0xf5b841ff
+    }
+}
+
+test "wheel through card input scrolls the live document and repaints below the fold" {
+    provide { std.sys.Host, ui.WindowHost, std.Unsafe, sandbox_macos.Host } {
+        provide { std.sys.MemFs } {
+        let pool = Vec.new_linear<renderers.Live>()
+        defer shutdown(move pool)
+        let ids = navigation.Routes.open()
+        defer navigation.Routes.dispose(move ids)
+        let r = ui.app.Runner.open_headless<ui.app.Main, Msg>(.Scale1x)
+        defer r.close()
+        let html = "<style>body{margin:0}div{height:800px;background:red}"
+        html.push("a{display:block;height:800px;background:blue}</style><div></div>")
+        html.push("<a href='next.html'>Next</a>")
+        std.sys.Fs.make_dir_all("/local")?
+        std.sys.write_text("/local/scroll.html", html)?
+        std.sys.write_text("/local/next.html", "<title>Next</title>")?
+        let s = start(.Some("/local/scroll.html"))
+        assert settle(mut s, mut r, mut ids, mut pool)
+        assert inject(mut r, mut s, .Wheel { x: 500.0, y: 250.0, dy: 800.0 })
+        assert renderers.queued(s.cards[0].queue)
+        assert settle(mut s, mut r, mut ids, mut pool)
+        assert pixel(pixels(mut r), 500, 250) == 0x0000ffff
+        follow_click(mut s, 0, 30.0, 100.0, shell.panes(s.view, s.snap)[0])
+        assert settle(mut s, mut r, mut ids, mut pool)
+        assert address(s.snap.space) == "file:///local/next.html"
+        }
+    }
+}
+
+test "Metal presents welcome and replaces it with the green order checkpoint" {
+    provide { std.sys.Host, ui.WindowHost, std.Unsafe, sandbox_macos.Host } {
+        let pool = Vec.new_linear<renderers.Live>()
+        defer shutdown(move pool)
+        let r = ui.app.Runner.open_headless<ui.app.Main, Msg>(.Scale1x)
+        defer r.close()
+        let s = start(.None)
+        let ids = navigation.Routes.open()
+        defer navigation.Routes.dispose(move ids)
+        assert settle(mut s, mut r, mut ids, mut pool)
+        let first = pixels(mut r)
+        assert pixel(first, 400, 80) == 0x32385fff
+        assert pixel(first, 400, 770) == 0xf3f4fcff
+        assert lavender_pixel(first, 360, 4)
+        let shortcut = ui.Input.Key { key: .Char { ch: 't' }, mods: ui.Mods { cmd: true } }
+        assert inject(mut r, mut s, shortcut)
+        assert s.view.bar != .None
+        assert turn(mut s, mut r, mut ids)
+        assert inject(mut r, mut s, .Preedit { text: "blood", cursor_end: 5 })
+        assert s.field.marked_line == "blood"
+        assert turn(mut s, mut r, mut ids)
+        assert inject(mut r, mut s, .Key { key: .Enter })
+        assert s.view.bar != .None
+        assert inject(mut r, mut s, .Commit { text: ORDER, composed: true })
+        assert s.field.value == ORDER
+        assert turn(mut s, mut r, mut ids)
+        assert inject(mut r, mut s, .Key { key: .Enter })
+        assert address(s.snap.space) == ORDER
+        assert settle(mut s, mut r, mut ids, mut pool)
+        let second = pixels(mut r)
+        assert pixel(second, 335, 12) == 0x00ff00ff
+        assert pixel(second, 340, 12) == 0xffffffff
+        assert pixel(second, 335, 14) == 0xffffffff
+    }
+}
+
+test "Sidebar visibility, composition, archive and Space actions use the native update loop" {
+    let s = start(.None)
+    let cmds = ui.Cmds.new<Msg>()
+    on(mut s, .Key(.CmdS), mut cmds)
+    assert shell.presentation(s.view.side, true).mode == .Hidden
+    on(mut s, .Key(.CmdT), mut cmds)
+    assert s.view.bar != .None
+    on(mut s, .Preedit { text: "x", caret: 1 }, mut cmds)
+    on(mut s, .Key(.Return), mut cmds)
+    assert s.view.bar != .None
+    on(mut s, .Key(.Escape), mut cmds)
+    assert s.view.bar == .None
+    on(mut s, .Key(.CmdL), mut cmds)
+    assert s.field.value == WELCOME
+    on(mut s, .Key(.Escape), mut cmds)
+    on(mut s, .Key(.CmdShiftK), mut cmds)
+    assert !s.snap.space.batches.is_empty()
+    on(mut s, .Key(.CmdZ), mut cmds)
+    assert address(s.snap.space) == WELCOME
+    on(mut s, .Key(.CmdW), mut cmds)
+    assert address(s.snap.space) != WELCOME
+    on(mut s, .Key(.CmdShiftT), mut cmds)
+    assert address(s.snap.space) == WELCOME
+    on(mut s, .Key(.CtrlSpace { number: 2 }), mut cmds)
+    assert s.snap.space.name == "Research"
+    assert !s.snap.space.theme.dark
+    on(mut s, .Key(.CtrlSpace { number: 1 }), mut cmds)
+    assert s.snap.space.name == "Work"
+    on(mut s, .Split, mut cmds)
+    assert shell.panes(s.view, s.snap).len() == 2
+    for _ in 0..s.snap.space.items.len() {
+        if s.snap.space.selected == .None { break }
+        on(mut s, .Key(.CmdW), mut cmds)
+    }
+    assert s.snap.space.selected == .None
+    assert shell.presentation(s.view.side, false).mode == .HeldOpen
+}
+
+test "A horizontal split keeps the backdrop gap and pointer focus follows the clicked pane" {
+    provide { std.sys.Host, ui.WindowHost, std.Unsafe, sandbox_macos.Host } {
+        let pool = Vec.new_linear<renderers.Live>()
+        defer shutdown(move pool)
+        let r = ui.app.Runner.open_headless<ui.app.Main, Msg>(.Scale1x)
+        defer r.close()
+        let s = start(.None)
+        let ids = navigation.Routes.open()
+        defer navigation.Routes.dispose(move ids)
+        assert settle(mut s, mut r, mut ids, mut pool)
+        assert r.send(mut s, ui.app.MAIN, Msg.Split, on)
+        assert settle(mut s, mut r, mut ids, mut pool)
+        let frame = pixels(mut r)
+        // Both original page probes move down by the 32-point split toolbar.
+        assert pixel(frame, 400, 112) == 0x32385fff
+        assert lavender_pixel(frame, 798, 150)
+        assert pixel(frame, 816, 182) == 0xfcf4e6ff
+        assert inject(mut r, mut s, .Down { x: 900.0, y: 160.0 })
+        assert inject(mut r, mut s, .Up { x: 900.0, y: 160.0 })
+        assert address(s.snap.space) == FLEX
+        assert s.snap.space.focused_pane == .Some(s.snap.space.panes[1].id)
+    }
+}
+
+test "page timers use card age, coalesce ticks and mark only changed documents" {
+    provide { std.sys.Host, std.Unsafe, sandbox_macos.Host } {
+    let ids = navigation.Routes.open()
+    defer navigation.Routes.dispose(move ids)
+    let pool = Vec.new_linear<renderers.Live>()
+    defer shutdown(move pool)
+    let s = start(.None)
+    assert next_wake(s) == .None
+    let set = "document.body.setAttribute('a','b')"
+    s.page_ms = 100
+    split(mut s)
+    live_card(mut s, mut ids, "<body><script>setTimeout(()=>{$set},20)</script>")
+    live_card(mut s, mut ids, "<body><script>setTimeout(()=>{throw 1},10)</script>")
+    assert drained(mut s, mut ids, mut pool)
+    s.cards[0].dirty = false
+    s.cards[1].dirty = false
+    assert next_wake(s) == .Some(110)
+    run_timers(mut s, 110)
+    assert drained(mut s, mut ids, mut pool)
+    assert !s.cards[0].dirty
+    assert !s.cards[1].dirty
+    assert next_wake(s) == .Some(120)
+    run_timers(mut s, 113)
+    assert s.page_ms == 110
+    run_timers(mut s, 125)
+    assert drained(mut s, mut ids, mut pool)
+    assert s.cards[0].dirty
+    assert next_wake(s) == .None
+    }
+}
+
+test "a page click repaints only when its listener changed the document" {
+    provide { std.sys.Host, std.Unsafe, sandbox_macos.Host } {
+    let rect = shell.Rect { width: 16.0, height: 16.0 }
+    let style = "<style>html,body{margin:0;height:8px}</style>"
+    for (body, dirty) in [("var x=1", false), ("document.body.className='on'", true)] {
+        let script = "document.body.addEventListener('click',()=>{$body})"
+        let ids = navigation.Routes.open()
+        defer navigation.Routes.dispose(move ids)
+        let pool = Vec.new_linear<renderers.Live>()
+        defer shutdown(move pool)
+        let s = start(.None)
+        live_card(mut s, mut ids, "$style<body><script>$script</script>")
+        assert drained(mut s, mut ids, mut pool)
+        s.cards[0].dirty = false
+        click_card(mut s.cards[0], 15.0, 15.0, rect)
+        assert drained(mut s, mut ids, mut pool)
+        assert s.cards[0].dirty == dirty
+        assert s.cards[0].problem.is_empty()
+        assert s.cards[0].document.is_some()
+    }
+    }
+}

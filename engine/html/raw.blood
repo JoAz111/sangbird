@@ -1,0 +1,157 @@
+/// HTML §13.2.5.8–33: speculative delimiters stay in the character buffer until matched.
+namespace web_html
+
+/// The fallback differs for escaped script data even though end-tag matching is identical.
+priv fn escaped_end(s: State) -> bool {
+    s == .ScriptDataEscapedEndTagOpen || s == .ScriptDataEscapedEndTagName
+}
+
+/// Probe only ASCII letters. On mismatch the original case is still in the text buffer.
+priv fn candidate(mut p: Parser, mut doc: dom.Document, b: u8) -> Event fails {
+    Invalid, dom.Invalid
+} {
+    let escaped = escaped_end(p.state)
+    assert !p.raw.is_empty()
+    assert p.data.len() >= 2
+    if std.text.is_ascii_alpha(b) && p.probe.len() < p.raw.len() {
+        p.probe.push_byte(std.text.ascii_lower(b))
+        p.data.push_byte(b)
+        if escaped { p.state = .ScriptDataEscapedEndTagName }
+        else if p.raw == "script" { p.state = .ScriptDataEndTagName }
+        else if p.raw == "title" || p.raw == "textarea" { p.state = .RcdataEndTagName }
+        else { p.state = .RawtextEndTagName }
+        return .More
+    }
+    if p.probe == p.raw && (space(b) || b == '/' || b == '>') {
+        let end = p.data.len() - p.raw.len() - 2
+        assert p.data.byte(end) == '<'
+        p.data.truncate(end)
+        p.token = Tag { closing: true }
+        p.token.name.push_str(p.raw)
+        p.state = .TagName
+        p.start = p.bytes
+        return tag_byte(mut p, mut doc, b)?
+    }
+    if escaped { p.state = .ScriptDataEscaped }
+    else if p.raw == "script" { p.state = .ScriptData }
+    else if p.raw == "title" || p.raw == "textarea" { p.state = .Rcdata }
+    else { p.state = .Rawtext }
+    raw_transition(mut p, b)
+    p.data.push_byte(b)
+    .More
+}
+
+/// Double escapes change only on a delimited script word; keep one overflow letter.
+priv fn script_word(mut p: Parser, b: u8) -> bool {
+    let entering = p.state == .ScriptDataDoubleEscapeStart
+    if !entering && p.state != .ScriptDataDoubleEscapeEnd { return false }
+    if std.text.is_ascii_alpha(b) {
+        if p.probe.len() <= 6 { p.probe.push_byte(std.text.ascii_lower(b)) }
+        return true
+    }
+    let delimiter = space(b) || b == '/' || b == '>'
+    let toggle = delimiter && p.probe == "script"
+    p.state = if toggle == entering { .ScriptDataDoubleEscaped } else { .ScriptDataEscaped }
+    delimiter
+}
+
+/// Handle dash runs symmetrically, including the return to normal script data on -->.
+priv fn script_transition(mut p: Parser, b: u8) {
+    assert p.raw == "script"
+    assert p.mode == .Text
+    if p.state == .ScriptDataLessThan {
+        if b == '!' {
+            p.state = .ScriptDataEscapeStart
+            return
+        }
+        p.state = .ScriptData
+    } else if p.state == .ScriptDataEscapeStart {
+        if b == '-' {
+            p.state = .ScriptDataEscapeStartDash
+            return
+        }
+        p.state = .ScriptData
+    } else if p.state == .ScriptDataEscapeStartDash {
+        if b == '-' {
+            p.state = .ScriptDataEscapedDashDash
+            return
+        }
+        p.state = .ScriptData
+    } else if p.state == .ScriptDataEscapedLessThan {
+        p.probe = ""
+        p.state = .ScriptDataDoubleEscapeStart
+    } else if p.state == .ScriptDataDoubleEscapedLessThan {
+        if b == '/' {
+            p.probe = ""
+            p.state = .ScriptDataDoubleEscapeEnd
+            return
+        }
+        p.state = .ScriptDataDoubleEscaped
+    }
+    if script_word(mut p, b) { return }
+    if p.state == .ScriptData {
+        if b == '<' { p.state = .ScriptDataLessThan }
+        return
+    }
+    let double = p.state == .ScriptDataDoubleEscaped ||
+        p.state == .ScriptDataDoubleEscapedDash || p.state == .ScriptDataDoubleEscapedDashDash
+    let pair = p.state == .ScriptDataEscapedDashDash ||
+        p.state == .ScriptDataDoubleEscapedDashDash
+    let dash = pair || p.state == .ScriptDataEscapedDash || p.state == .ScriptDataDoubleEscapedDash
+    if b == '>' && pair { p.state = .ScriptData }
+    else if b == '<' {
+        p.state = if double { .ScriptDataDoubleEscapedLessThan } else { .ScriptDataEscapedLessThan }
+    } else if b == '-' && dash {
+        p.state = if double { .ScriptDataDoubleEscapedDashDash } else { .ScriptDataEscapedDashDash }
+    } else if b == '-' {
+        p.state = if double { .ScriptDataDoubleEscapedDash } else { .ScriptDataEscapedDash }
+    } else { p.state = if double { .ScriptDataDoubleEscaped } else { .ScriptDataEscaped } }
+}
+
+/// Start a probe only in states where an end tag can actually close the element.
+priv fn raw_transition(mut p: Parser, b: u8) {
+    assert p.mode == .Text
+    assert !p.open.is_empty()
+    if p.state == .Plaintext { return }
+    if b == '/' && p.state != .ScriptDataDoubleEscapeStart &&
+        p.state != .ScriptDataDoubleEscapeEnd {
+        p.probe = ""
+        if p.state == .RcdataLessThan {
+            p.state = .RcdataEndTagOpen
+            return
+        }
+        if p.state == .RawtextLessThan {
+            p.state = .RawtextEndTagOpen
+            return
+        }
+        if p.state == .ScriptDataLessThan {
+            p.state = .ScriptDataEndTagOpen
+            return
+        }
+        if p.state == .ScriptDataEscapedLessThan {
+            p.state = .ScriptDataEscapedEndTagOpen
+            return
+        }
+    }
+    if p.raw == "script" { script_transition(mut p, b) }
+    else if p.raw == "title" || p.raw == "textarea" {
+        p.state = if b == '<' { .RcdataLessThan } else { .Rcdata }
+    } else { p.state = if b == '<' { .RawtextLessThan } else { .Rawtext } }
+}
+
+/// Keep source intact across calls, including failed end-tag probes and EOF.
+priv fn raw_byte(mut p: Parser, mut doc: dom.Document, b: u8) -> Event fails {
+    Invalid, dom.Invalid
+} {
+    let s = p.state
+    assert p.mode == .Text
+    assert !p.raw.is_empty()
+    if escaped_end(s) || s == .RcdataEndTagOpen || s == .RcdataEndTagName ||
+        s == .RawtextEndTagOpen || s == .RawtextEndTagName ||
+        s == .ScriptDataEndTagOpen || s == .ScriptDataEndTagName {
+        return candidate(mut p, mut doc, b)?
+    }
+    raw_transition(mut p, b)
+    p.data.push_byte(b)
+    .More
+}

@@ -1,0 +1,29 @@
+/// Untrusted frames can request only an installed identity.
+namespace compositor
+
+test "markers retain partial coverage and hollow centers at both densities" {
+    let cache = FontCache {}
+    for double in [false,true] {
+        for kind in 1..4 {
+            let frame = display.Frame { width: 6,height: 6,fills: [display.Fill {
+                x: 0,y: 0,width: 6,height: 6,color: 0,marker: kind.to_u32(),diameter: 6
+            }] }
+            let s = render(frame,mut cache,double)?
+            let center = s.width/2
+            let edge = s.pixels[center]
+            assert edge > 255
+            assert edge < 0xffffffff
+            assert (s.pixels[center*s.width+center] == 0xffffffff) == (kind == 2)
+            assert (s.pixels[0] == 0xffffffff) == (kind != 3)
+        }
+    }
+}
+
+test "unknown face and invalid fractional position fail closed" {
+    let frame = display.Frame { width: 20, height: 20, text_runs: [
+        display.TextRun { x: 0,y: 0,face_id: 7,font_size: 16,color: 0,text: "Hi" }
+    ] }
+    assert (try raster(frame)) is .Err(display.Invalid { reason: "unknown font" })
+    frame.text_runs[0].fraction = 65536
+    assert (try raster(frame)) is .Err(display.Invalid { reason: "font geometry" })
+}

@@ -1,0 +1,317 @@
+/// Structured control flow lowers to patched branches and bounded lexical scope changes.
+namespace js
+
+priv enum Action {
+    Close
+    Next { kind: str }
+    Test
+    End
+    DoTest
+    DoEnd
+    ForTest
+    ForUpdate
+    ForBody
+    Cases
+    CaseBody { skip: u64 }
+    Handler { index: u64 }
+    Cleanup { index: u64 }
+    Finish { index: u64 }
+}
+
+/// Each open statement owns its unresolved transfers. Nested functions cannot target them.
+priv struct Control {
+    body: u64
+    kind: str
+    label: str
+    levels: u64
+    start: u64
+    next: u64 = 0
+    exit: Option<u64> = .None
+    fallback: Option<u64> = .None
+    transfers: Vec<(u64, bool)> = []
+}
+
+/// Count only scopes belonging to the current function.
+priv fn level(p: Parser) -> u64 {
+    let n: u64 = 0
+    for (body, _) in p.blocks { if body == p.active { n += 1 } }
+    assert n <= p.blocks.len()
+    assert n < p.bodies[p.active].blocks.len()
+    n
+}
+
+/// Hoist lexical names into metadata for the block entry instruction.
+priv fn open_block(mut p: Parser) {
+    let f = p.active
+    let block = p.bodies[f].blocks.len()
+    assert block > 0
+    p.bodies[f].blocks.push([])
+    p.blocks.push((f, block))
+    p.bodies[f].ops.push(.Enter { block })
+    assert level(p) > 0
+}
+
+/// Initialization is distinct from assignment so that const and TDZ checks survive lowering.
+priv fn declaration(mut p: Parser, kind: str) fails { Fault } {
+    let f = p.active
+    let name = identifier(mut p)?
+    let block: u64 = 0
+    for (owner, index) in p.blocks { if owner == f { block = index } }
+    assert block < p.bodies[f].blocks.len()
+    assert !name.is_empty()
+    p.work.push(.Flow { action: .Next { kind: kind.clone() } })
+    let init = eat(mut p, "=")
+    if kind == "var" {
+        p.bodies[f].vars.push(name.clone())
+        if !init { return }
+        p.work.push(.Emit { op: .Store { name } })
+    } else {
+        if !init && kind == "const" { fail syntax(p) }
+        for (old, _) in p.bodies[f].blocks[block] { if old == name { fail syntax(p) } }
+        p.bodies[f].blocks[block].push((name.clone(), kind == "const"))
+        p.work.push(.Emit { op: .Initialize { name } })
+    }
+    if init { p.work.push(.Expression { floor: 2 }) }
+    else { p.bodies[f].ops.push(.Push { value: .Undefined }) }
+}
+
+/// Resolve break/continue to their innermost eligible target before emitting a transfer.
+priv fn transfer(mut p: Parser, again: bool) fails { Fault } {
+    let f = p.active
+    let label = if !p.tokens[p.at].newline && p.tokens[p.at].kind == .Word {
+        identifier(mut p)?
+    } else { "" }
+    let pc = p.bodies[f].ops.len()
+    for offset in 0..p.controls.len() {
+        let i = p.controls.len() - 1 - offset
+        let c = p.controls[i]
+        if c.body != f { break }
+        if !label.is_empty() && c.label != label { continue }
+        if c.kind == "label" && (again || label.is_empty()) { continue }
+        if c.kind == "switch" && again { continue }
+        assert c.levels <= level(p)
+        assert c.start <= pc
+        p.controls[i].transfers.push((pc, again))
+        p.bodies[f].ops.push(.Jump { target: 0 })
+        p.work.push(.EndStatement)
+        return
+    }
+    fail syntax(p)
+}
+
+/// Dispatch structured statements before falling back to an expression statement.
+priv fn control(mut p: Parser) -> bool fails { Fault } {
+    let f = p.active
+    assert f < p.bodies.len()
+    assert p.at < p.tokens.len()
+    if eat(mut p, "try") {
+        begin_try(mut p)?
+        return true
+    }
+    if eat(mut p, "break") {
+        transfer(mut p, false)?
+        return true
+    }
+    if eat(mut p, "continue") {
+        transfer(mut p, true)?
+        return true
+    }
+    let label = ""
+    if p.tokens[p.at].kind == .Word && p.tokens[p.at + 1].spelling == ":" {
+        label = identifier(mut p)?
+        p.at += 1
+    }
+    let kind = p.tokens[p.at].spelling.clone()
+    if kind != "while" && kind != "do" && kind != "for" && kind != "switch" {
+        if label.is_empty() { return false }
+        kind = "label"
+    } else { p.at += 1 }
+    if kind == "for" || kind == "switch" {
+        open_block(mut p)
+        p.work.push(.Flow { action: .Close })
+    }
+    let start = p.bodies[f].ops.len()
+    p.controls.push(Control { body: f, kind: kind.clone(), label, levels: level(p), start })
+    p.work.push(.Flow { action: .End })
+    if kind == "label" || kind == "do" {
+        if kind == "do" { p.work.push(.Flow { action: .DoTest }) }
+        p.work.push(.Statement)
+        return true
+    }
+    if !eat(mut p, "(") { fail syntax(p) }
+    if kind == "for" {
+        p.work.push(.Flow { action: .ForTest })
+        if eat(mut p, "var") || eat(mut p, "let") || eat(mut p, "const") {
+            let keyword = p.tokens[p.at - 1].spelling.clone()
+            declaration(mut p, keyword)?
+        } else if p.tokens[p.at].spelling != ";" {
+            p.work.push(.Emit { op: .Drop })
+            p.work.push(.Expression { floor: 0 })
+        }
+    } else {
+        p.work.push(.Flow { action: .Test })
+        p.work.push(.Expression { floor: 0 })
+    }
+    true
+}
+
+/// Patch all exits only after the update expression and loop body have known locations.
+priv fn end_control(mut p: Parser) fails { Fault } {
+    let c = p.controls.pop() ?? fail syntax(p)
+    let f = p.active
+    assert f == c.body
+    assert level(p) == c.levels
+    if c.kind == "while" || c.kind == "for" {
+        p.bodies[f].ops.push(.Jump { target: c.next })
+    }
+    let end = p.bodies[f].ops.len()
+    if c.exit is .Some(pc) {
+        let target = c.fallback ?? end
+        p.bodies[f].ops[pc] = .Branch { target }
+    }
+    for (pc, again) in c.transfers {
+        let target = if again { c.next } else { end }
+        p.bodies[f].ops[pc] = .Transfer { target, levels: c.levels }
+    }
+}
+
+/// For loops place update code before the body, jumping over it on first entry.
+priv fn loop_step(mut p: Parser, action: Action) fails { Fault } {
+    let f = p.active
+    let i = p.controls.len() - 1
+    let pc = p.bodies[f].ops.len()
+    assert p.controls[i].body == f
+    assert pc >= p.controls[i].start
+    match action {
+        .Test => {
+            if !eat(mut p, ")") { fail syntax(p) }
+            if p.controls[i].kind == "switch" {
+                if !eat(mut p, "{") { fail syntax(p) }
+                p.bodies[f].blocks[p.blocks[p.blocks.len() - 1].1].push(("#switch", true))
+                p.bodies[f].ops.push(.Initialize { name: "#switch" })
+                p.work.push(.Flow { action: .Cases })
+                return
+            }
+            p.controls[i].next = p.controls[i].start
+            p.controls[i].exit = .Some(pc)
+            p.bodies[f].ops.push(.Branch { target: 0 })
+            p.work.push(.Statement)
+        }
+        .DoTest => {
+            if !eat(mut p, "while") || !eat(mut p, "(") { fail syntax(p) }
+            p.controls[i].next = pc
+            p.work.push(.Flow { action: .DoEnd })
+            p.work.push(.Expression { floor: 0 })
+        }
+        .DoEnd => {
+            if !eat(mut p, ")") { fail syntax(p) }
+            let _ = eat(mut p, ";")
+            p.bodies[f].ops.push(.Branch { target: pc + 2 })
+            p.bodies[f].ops.push(.Jump { target: p.controls[i].start })
+        }
+        .ForTest => {
+            if !eat(mut p, ";") { fail syntax(p) }
+            p.controls[i].start = pc
+            p.work.push(.Flow { action: .ForUpdate })
+            if p.tokens[p.at].spelling == ";" {
+                p.bodies[f].ops.push(.Push { value: .Boolean { value: true } })
+            } else { p.work.push(.Expression { floor: 0 }) }
+        }
+        .ForUpdate => {
+            if !eat(mut p, ";") { fail syntax(p) }
+            p.controls[i].exit = .Some(pc)
+            p.controls[i].next = pc + 2
+            p.bodies[f].ops.push(.Branch { target: 0 })
+            p.bodies[f].ops.push(.Jump { target: 0 })
+            let (_, block) = p.blocks[p.blocks.len() - 1]
+            if !p.bodies[f].blocks[block].is_empty() { p.bodies[f].ops.push(.Renew) }
+            p.work.push(.Flow { action: .ForBody })
+            if p.tokens[p.at].spelling != ")" {
+                p.work.push(.Emit { op: .Drop })
+                p.work.push(.Expression { floor: 0 })
+            }
+        }
+        _ => fail syntax(p)
+    }
+}
+
+/// Fallthrough skips each successive test. Failed tests jump to the following test.
+priv fn cases(mut p: Parser) fails { Fault } {
+    let i = p.controls.len() - 1
+    let f = p.active
+    let pc = p.bodies[f].ops.len()
+    assert p.controls[i].kind == "switch"
+    assert p.controls[i].body == f
+    if eat(mut p, "}") {
+        if p.controls[i].fallback.is_some() && p.controls[i].exit.is_none() {
+            fail syntax(p)
+        }
+        return
+    }
+    p.work.push(.Flow { action: .Cases })
+    if eat(mut p, "case") || eat(mut p, "default") {
+        let default_arm = p.tokens[p.at - 1].spelling == "default"
+        let skip = if p.controls[i].exit.is_some() || p.controls[i].fallback.is_some() {
+            p.bodies[f].ops.push(.Jump { target: 0 })
+            pc
+        } else { 0 }
+        let check_pc = p.bodies[f].ops.len()
+        if p.controls[i].exit is .Some(old) {
+            p.bodies[f].ops[old] = .Branch { target: check_pc }
+        }
+        if default_arm {
+            if p.controls[i].fallback.is_some() || !eat(mut p, ":") { fail syntax(p) }
+            p.bodies[f].ops.push(.Push { value: .Boolean { value: false } })
+            p.bodies[f].ops.push(.Branch { target: 0 })
+            p.controls[i].exit = .Some(check_pc + 1)
+            p.controls[i].fallback = .Some(check_pc + 2)
+            if skip != 0 { p.bodies[f].ops[skip] = .Jump { target: check_pc + 2 } }
+        } else {
+            p.bodies[f].ops.push(.Load { name: "#switch" })
+            p.work.push(.Flow { action: .CaseBody { skip } })
+            p.work.push(.Expression { floor: 0 })
+        }
+    } else {
+        if p.controls[i].exit.is_none() { fail syntax(p) }
+        p.work.push(.Statement)
+    }
+}
+
+/// Grammar continuations execute one bounded lowering action per parser step.
+priv fn flow_step(mut p: Parser, action: Action) fails { Fault } {
+    let f = p.active
+    let pc = p.bodies[f].ops.len()
+    assert f < p.bodies.len()
+    assert p.at < p.tokens.len()
+    match action {
+        .Close => {
+            let (body, _) = p.blocks.pop() ?? fail syntax(p)
+            assert body == f
+            p.bodies[f].ops.push(.Leave)
+        }
+        .Next { kind } => { if eat(mut p, ",") { declaration(mut p, kind)? } }
+        .End => end_control(mut p)?
+        .ForBody => {
+            if !eat(mut p, ")") { fail syntax(p) }
+            let c = p.controls[p.controls.len() - 1]
+            p.bodies[f].ops.push(.Jump { target: c.start })
+            p.bodies[f].ops[c.next - 1] = .Jump { target: pc + 1 }
+            p.work.push(.Statement)
+        }
+        .Cases => cases(mut p)?
+        .CaseBody { skip } => {
+            if !eat(mut p, ":") { fail syntax(p) }
+            if skip != 0 { p.bodies[f].ops[skip] = .Jump { target: pc + 2 } }
+            p.bodies[f].ops.push(.Binary { operator: .Strict })
+            p.controls[p.controls.len() - 1].exit = .Some(pc + 1)
+            p.bodies[f].ops.push(.Branch { target: 0 })
+        }
+        .Handler { index } => handler(mut p, index)?
+        .Cleanup { index } => cleanup(mut p, index)?
+        .Finish { index } => {
+            p.bodies[f].ops.push(.Finally)
+            p.bodies[f].handlers[index].end = pc + 1
+        }
+        _ => loop_step(mut p, action)?
+    }
+}

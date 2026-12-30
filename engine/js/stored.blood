@@ -1,0 +1,200 @@
+/// Fixed-size guest slots. Public Value owns data for host calls and intrinsic operations.
+namespace js
+
+@derive(Copy)
+priv enum Stored {
+    Undefined
+    Null
+    Boolean { value: bool }
+    Number { value: f64 }
+    Host { id: u64 }
+    Object { handle: u64 }
+    Function { serial: u64 }
+    Text { handle: u64 }
+    Native { handle: u64 }
+    Builtin { handle: u64 }
+}
+
+/// Slots never hold a view into this pool. A renewed lexical environment shares its strings.
+priv struct Payload {
+    units: Vec<u16> = []
+    label: str = ""
+    shared: bool = false
+}
+
+/// Account for the payload, generation table and geometrically growing buffer.
+priv fn payload_bytes(p: Payload) -> u64 {
+    assert p.units.is_empty() || p.label.is_empty()
+    assert p.units.len() <= STRING_UNITS_MAX
+    128 + p.label.len() + 4 * p.units.len()
+}
+
+/// Allocate only after reserving the payload under the same ceiling as object cells.
+priv fn retain(mut vm: Realm, move data: Payload) -> u64 fails { Fault } {
+    let size = payload_bytes(data)
+    if vm.bytes + size > HEAP_BYTES_MAX || vm.data.len() >= CELLS_MAX * 4 {
+        fail Fault { reason: "heap capacity" }
+    }
+    vm.bytes += size
+    let raw = vm.data.insert(move data).raw()
+    assert vm.bytes <= HEAP_BYTES_MAX
+    assert raw != 0
+    raw
+}
+
+/// Convert owned values at descriptor writes. No dynamic fields remain in the resulting slot.
+priv fn pack(mut vm: Realm, v: Value) -> Stored fails { Fault } {
+    charge(mut vm, v)?
+    assert vm.copied <= COPIED_UNITS_MAX
+    assert vm.steps <= vm.task_limit
+    match v {
+        .Undefined => .Undefined
+        .Null => .Null
+        .Boolean { value } => .Boolean { value }
+        .Number { value } => .Number { value }
+        .Host { id } => .Host { id }
+        .Object { handle } => .Object { handle }
+        .Function { serial, .. } => .Function { serial }
+        .Text { units } => .Text { handle: retain(mut vm, Payload { units: units.clone() })? }
+        .Native { name } => .Native { handle: retain(mut vm, Payload { label: name.clone() })? }
+        .Builtin { name } => .Builtin { handle: retain(mut vm, Payload { label: name.clone() })? }
+    }
+}
+
+/// Generation validation happens before every pool access, including tracing.
+priv fn payload_slot(vm: Realm, raw: u64) -> Option<u64> {
+    let key = std.SlotMap.Key.from_raw<Payload>(raw) ?? return .None
+    let i = vm.data.index_of(key) ?? return .None
+    assert i < vm.data.len()
+    assert vm.data.keys_view()[i].raw() == raw
+    .Some(i)
+}
+
+/// Expand for APIs using owned operands. Functions recover their body and scope from identity.
+priv fn unpack(vm: Realm, stored: Stored) -> Value {
+    match stored {
+        .Undefined => .Undefined
+        .Null => .Null
+        .Boolean { value } => .Boolean { value }
+        .Number { value } => .Number { value }
+        .Host { id } => .Host { id }
+        .Object { handle } => .Object { handle }
+        .Function { serial } => {
+            let i = locate(vm, serial) ?? return .Undefined
+            let cell = vm.heap.values_view()[i]
+            let scope = cell.parent ?? return .Undefined
+            assert scope != serial
+            assert cell.function_body < vm.code.len()
+            .Function { serial, body: cell.function_body, scope }
+        }
+        .Text { handle } => {
+            let i = payload_slot(vm, handle) ?? return .Undefined
+            .Text { units: vm.data.values_view()[i].units.clone() }
+        }
+        .Native { handle } => {
+            let i = payload_slot(vm, handle) ?? return .Undefined
+            .Native { name: vm.data.values_view()[i].label.clone() }
+        }
+        .Builtin { handle } => {
+            let i = payload_slot(vm, handle) ?? return .Undefined
+            .Builtin { name: vm.data.values_view()[i].label.clone() }
+        }
+    }
+}
+
+/// Only array length descriptors take this path. They are always numeric.
+priv fn stored_length(value: Stored) -> f64 {
+    let .Number { value: length } = value else { return 0.0 }
+    assert length >= 0.0
+    assert length <= 4294967295.0
+    length
+}
+
+/// Mark pool entries directly, avoiding materialization of a string during collection.
+priv fn trace_stored(vm: Realm, mut trace: Trace, value: Stored) {
+    assert trace.data.len() == vm.data.len()
+    assert trace.live.len() == vm.heap.len()
+    match value {
+        .Text { handle } | .Native { handle } | .Builtin { handle } => {
+            if payload_slot(vm, handle) is .Some(i) { trace.data[i] = true }
+        }
+        .Function { serial } => mark(vm, mut trace, serial)
+        .Object { handle } => mark(vm, mut trace, handle)
+        .Host { id } => trace.hosts.push(id)
+        _ => {}
+    }
+}
+
+/// Reverse removal preserves the dense positions of all entries still awaiting inspection.
+priv fn sweep_data(mut vm: Realm, live: Vec<bool>) {
+    assert live.len() == vm.data.len()
+    for offset in 0..live.len() {
+        let i = live.len() - offset - 1
+        if live[i] { continue }
+        let key = vm.data.keys_view()[i]
+        let removed = vm.data.remove(key)
+        assert removed.is_some()
+    }
+    for payload in vm.data.values_view() { vm.bytes += payload_bytes(payload) }
+}
+
+/// Recognize a straight-line, discarded assignment after Load. No operand can invoke guest
+/// code: the binding is a writable string, and the suffix is a primitive text constant.
+priv fn append_literal(mut vm: Realm, owner: u64, index: u64, name: str) -> bool fails { Fault } {
+    let top = vm.frames.len() - 1
+    let pc = vm.frames[top].pc
+    let body = vm.frames[top].body
+    let binding = vm.heap.values_view()[owner].names[index]
+    let .Text { handle } = binding.value else { return false }
+    if !binding.writable || pc + 5 > vm.code[body].ops.len() { return false }
+    let .Constant { index: literal } = vm.code[body].ops[pc] else { return false }
+    let .Text { handle: suffix } = vm.code[body].constants[literal] else { return false }
+    if !(vm.code[body].ops[pc + 1] is .Binary { operator: .Add }) { return false }
+    if !(vm.code[body].ops[pc + 2] is .Dup) { return false }
+    let .Store { name: target } = vm.code[body].ops[pc + 3] else { return false }
+    if name != target || !(vm.code[body].ops[pc + 4] is .Drop) { return false }
+    let i = payload_slot(vm, handle) ?? return false
+    let j = payload_slot(vm, suffix) ?? return false
+    let units = vm.data.values_view()[j].units.clone()
+    let n = units.len()
+    let old = vm.data.values_view()[i].units.len()
+    if old + n > STRING_UNITS_MAX { fail Fault { reason: "string units" } }
+    if vm.bytes + 4 * n > HEAP_BYTES_MAX { fail Fault { reason: "heap capacity" } }
+    if vm.task_limit - vm.steps < 5 + n { return false }
+    assert binding.initialized
+    if vm.data.values_view()[i].shared {
+        let prefix = vm.data.values_view()[i].units.clone()
+        let fresh = retain(mut vm, Payload { units: prefix })?
+        let cells = vm.heap.values_mut()
+        cells[owner].names[index].value = .Text { handle: fresh }
+        i = payload_slot(vm, fresh) ?? fail Fault { reason: "expired text" }
+        if vm.bytes + 4 * n > HEAP_BYTES_MAX { fail Fault { reason: "heap capacity" } }
+    }
+    let data = vm.data.values_mut()
+    data[i].units.append_copy(units)
+    assert data[i].units.len() == old + n
+    vm.bytes += 4 * n
+    spend(mut vm, 5 + n)
+    vm.frames[top].pc += 5
+    true
+}
+
+/// Exercise the real descriptor representation under the compiler's allocation budget.
+@budget(max_heap_allocs: 0)
+priv fn copy_descriptor(source: Stored) -> (Stored, Stored) {
+    (source, source)
+}
+
+test "guest slots copy in two words and stale string slots cannot alias reuse" {
+    assert std.mem.size_of<Stored>() == 16
+    let vm = realm()
+    let stored = pack(mut vm, .Text { units: [120u16] })?
+    vm.stack.push(stored)
+    let (copy, other) = copy_descriptor(vm.stack.pop() ?? fail Fault { reason: "stack" })
+    assert unpack(vm, copy) == .Text { units: [120u16] }
+    assert unpack(vm, other) == .Text { units: [120u16] }
+    let _ = collect(mut vm, [])
+    let replacement = pack(mut vm, .Text { units: [121u16] })?
+    assert unpack(vm, stored) is .Undefined
+    assert unpack(vm, replacement) == .Text { units: [121u16] }
+}

@@ -1,0 +1,82 @@
+/// Generate paired certificates in the test process's private directory.
+namespace transport_tests
+
+/// Each intermediate has a distinct key to keep cached paths out of other cases.
+priv fn intermediate(root: str, name: str, ca: bool, constraint: str)
+    needs { std.sys.Process, std.sys.Fs, std.sys.Stdio }
+    fails { std.sys.IoError, transport.Failure } {
+    let base = name.split("-")[0]
+    if !name.contains("-") {
+        issue(root, [
+            "req", "-new", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=$base",
+            "-keyout", "$base.key", "-out", "$base.csr",
+        ])?
+    }
+    let flag = if ca { "TRUE" } else { "FALSE" }
+    let ext = "basicConstraints=critical,CA:$flag\n"
+    if !constraint.is_empty() {
+        ext.push("nameConstraints=critical,permitted;DNS:$constraint\n")
+    }
+    std.sys.Fs.write("$root/ext.cnf", std.bytes.of_str(ext))?
+    issue(root, [
+        "x509", "-req", "-in", "$base.csr", "-CA", "root.pem", "-CAkey", "root.key",
+        "-set_serial", "5", "-extfile", "ext.cnf", "-out", "$name.pem", "-days", "1",
+    ])?
+}
+
+/// Omit EKU and constrain it to the wrong purpose in separate cases.
+priv fn signed_leaf(root: str, name: str, identity: (str, str))
+    needs { std.sys.Process, std.sys.Fs, std.sys.Stdio }
+    fails { std.sys.IoError, transport.Failure } {
+    let (issuer, san) = identity
+    let config = "basicConstraints=CA:FALSE\n"
+    if !san.is_empty() { config.push("subjectAltName=$san\n") }
+    let usage = if name == "client" { "clientAuth" } else { "serverAuth" }
+    if name != "noeku" { config.push("extendedKeyUsage=$usage\n") }
+    std.sys.Fs.write("$root/ext.cnf", std.bytes.of_str(config))?
+    let csr = if name == "weak" { "weak" } else { "leaf" }
+    let args: Vec<str> = [
+        "x509", "-req", "-in", "$csr.csr", "-out", "$name.pem", "-set_serial", "3",
+        "-extfile", "ext.cnf",
+    ]
+    if name == "self" { args.append_move(["-key", "leaf.key"]) }
+    else { args.append_move(["-CA", "$issuer.pem", "-CAkey", "$issuer.key"]) }
+    if name == "sha1" { args.push("-sha1") }
+    if name == "broken" { args.push("-badsig") }
+    if name == "expired" {
+        args.append_move(["-not_before", "200101000000Z", "-not_after", "200102000000Z"])
+    } else if name == "future" {
+        args.append_move(["-not_before", "480101000000Z", "-not_after", "480102000000Z"])
+    } else { args.append_move(["-days", "1"]) }
+    issue(root, args)?
+}
+
+priv fn matrix_certs(root: str) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { std.sys.IoError, transport.Failure } {
+    issue(root, [
+        "req", "-new", "-x509", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=Other Root",
+        "-keyout", "other.key", "-out", "other.pem", "-days", "2",
+        "-addext", "basicConstraints=critical,CA:TRUE",
+    ])?
+    issue(root, [
+        "req", "-new", "-nodes", "-newkey", "rsa:1024", "-subj", "/CN=local.test",
+        "-keyout", "weak.key", "-out", "weak.csr",
+    ])?
+    for name in ["expired", "future", "client", "noeku", "self", "broken", "weak", "sha1"] {
+        signed_leaf(root, name, ("root", "DNS:local.test"))?
+    }
+    signed_leaf(root, "unknown", ("other", "DNS:local.test"))?
+    signed_leaf(root, "wrong", ("root", "DNS:other.test"))?
+    signed_leaf(root, "cn", ("root", ""))?
+    signed_leaf(root, "ip", ("root", "IP:127.0.0.1"))?
+    signed_leaf(root, "ipdns", ("root", "DNS:127.0.0.1"))?
+    signed_leaf(root, "wild", ("root", "DNS:*.local.test"))?
+    signed_leaf(root, "partial", ("root", "DNS:a*.local.test"))?
+    for name in ["missing", "nonca", "constrained"] {
+        let constraint = if name == "constrained" { "local.test" } else { "" }
+        intermediate(root, name, true, constraint)?
+        signed_leaf(root, "$name-leaf", (name.clone(), "DNS:local.test"))?
+    }
+    intermediate(root, "nonca-bad", false, "")?
+    intermediate(root, "constrained-bad", true, "other.test")?
+}

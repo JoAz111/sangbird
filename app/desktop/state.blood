@@ -1,0 +1,386 @@
+/// Single-window session adapter. Host resources are reconciled between runner turns.
+namespace desktop
+
+/// The disk format carries URLs only. A previous renderer can never regain its lease.
+@derive(std.Json)
+priv struct SavedTrack { tab: session.TabId, urls: Vec<str>, cursor: u64 }
+@derive(std.Json)
+priv struct SavedWindow {
+    model: session.Session
+    histories: Vec<SavedTrack>
+    frame: Option<WindowFrame> = .None
+}
+
+/// Serialize only a regular window. Empty tracks are failed first loads.
+priv fn save_window(s: State, path: str, private_window: bool) -> bool needs { std.sys.Fs } {
+    if private_window || !session.persistable(s.model) { return true }
+    let histories: Vec<SavedTrack> = []
+    for track in s.tracks {
+        if track.writer.history.is_empty() { continue }
+        let urls = [entry.url.href() for entry in track.writer.history]
+        histories.push(SavedTrack { tab: track.tab, urls, cursor: track.writer.cursor })
+    }
+    let saved = SavedWindow { model: s.model.clone(), histories, frame: s.frame }
+    (try storage.save(path, std.json.encode(saved))) is .Ok(_)
+}
+
+/// Mint fresh, inert history identities. No scripts run while reading a saved session.
+priv fn cold_track(saved: SavedTrack, mut ids: navigation.Routes) -> Option<Track> {
+    if saved.urls.len() > browser_navigation.HISTORY_MAX || saved.cursor >= saved.urls.len() {
+        return .None
+    }
+    let raw = saved.tab.value
+    let (frame, sender) = navigation.bind(raw, raw) ?? return .None
+    let writer = browser_navigation.State.new(frame)
+    for text in saved.urls {
+        let url = destination(text, "") ?? return .None
+        if url.href() != text { return .None }
+        let commands = browser_navigation.start_navigation(mut writer, mut ids, sender,
+            url, true, .None) ?? return .None
+        if commands.len() != 1 { return .None }
+        let .Start(load) = commands[0] else { return .None }
+        if ready(mut writer, mut ids, load, sender).is_none() { return .None }
+    }
+    let delta = saved.cursor.to_i64() - writer.cursor.to_i64()
+    let _ = browser_navigation.traverse_history(mut writer, mut ids, delta)
+    let _ = browser_navigation.handle_renderer_crash(mut writer, sender)
+    .Some(Track { tab: saved.tab, writer })
+}
+
+/// Reject the entire snapshot before publishing any projection or opening documents.
+priv fn reopen(path: str, mut ids: navigation.Routes) -> Option<State> needs { std.sys.Fs } {
+    let data = storage.read(path) ?? return .None
+    let saved = std.json.decode<SavedWindow>(data) ?? return .None
+    if !session.restorable(saved.model, WINDOW) || saved.histories.len() > 32 * 512 {
+        return .None
+    }
+    for text in session.destinations(saved.model) {
+        let url = destination(text, "") ?? return .None
+        if url.href() != text { return .None }
+    }
+    let seen = std.BTreeSet.new<u64>()
+    let tracks: Vec<Track> = []
+    for history in saved.histories {
+        if !seen.insert(history.tab.value) || !session.loaded(saved.model, history.tab) {
+            return .None
+        }
+        let restored = cold_track(history, mut ids) ?? return .None
+        tracks.push(move restored)
+    }
+    let snap = session.snapshot(saved.model, WINDOW)
+    if !session.valid_colors(saved.model) { return .None }
+    let frame = checked_frame(saved.frame)
+    .Some(State { model: saved.model, snap, tracks, frame })
+}
+
+priv const WINDOW: session.WindowId = session.WindowId { value: 1 }
+priv const INITIAL: shell.Rect = shell.Rect { width: 1280.0, height: 800.0 }
+
+priv struct State {
+    installed: Option<font_store.Catalog> = .None
+    model: session.Session
+    snap: session.Snapshot
+    view: shell.State = shell.start(INITIAL)
+    field: ui.TextField = ui.TextField {}
+    title: ui.TextField = ui.TextField {}
+    renaming: Option<session.ItemId> = .None
+    menu: Option<RowPoint> = .None
+    tip: Option<RowPoint> = .None
+    press: Option<RowPress> = .None
+    resize_from: Option<f64> = .None
+    index: Option<shell.Catalog> = .None
+    results: Vec<shell.ResultRow> = []
+    return_focus: ui.Id = ui.Id.none()
+    notice: Option<str> = .None
+    opaque: bool = false
+    frame: Option<WindowFrame> = .None
+    system_dark: bool = false
+    refresh: bool = false
+    focused: bool = false
+    fullscreen: bool = false
+    polling: bool = false
+    animate: bool = false
+    slide: Option<Slide> = .None
+    swipe: f32 = 0.0
+    swipe_ms: u64 = 0
+    cards: Vec<Card> = []
+    colors: Vec<Option<BarSample>> = []
+    icons: Vec<IconTexture> = []
+    tracks: Vec<Track> = []
+    cwd: str = ""
+    request: Option<Visit> = .None
+    now_ms: u64 = 0
+    page_ms: u64 = 0
+}
+
+/// One frame writer per live tab, independent of which pane shows it.
+priv struct Track { tab: session.TabId, writer: browser_navigation.State }
+priv struct Visit { tab: session.TabId, action: session.Action }
+
+/// Address-bar paths are native filenames. Link references always use URL resolution.
+priv fn destination(input: str, cwd: str) -> Option<address.Address> {
+    if input.is_empty() || input.len() > 4096 { return .None }
+    let url = if input.contains("://") || input.starts_with("file:") {
+        address.parse(input) ?? return .None
+    } else {
+        let path = if input.starts_with("/") { input.clone() } else { "$cwd/$input" }
+        address.from_path(path) ?? return .None
+    }
+    if url.href().len() > 4096 || !(policy.offline(url) || policy.loopback(url)) { return .None }
+    .Some(move url)
+}
+
+/// Resolve against the actual clicked document, rejecting a click from an obsolete card.
+priv fn follow_click(mut s: State, pane: u64, x: f64, y: f64, rect: shell.Rect) {
+    let key = source(s.snap.space, rect, pane) ?? return
+    if s.cards[pane].source != .Some(key.clone()) { return }
+    click_card(mut s.cards[pane], x, y, rect)
+    let href = s.cards[pane].link.take() ?? return
+    let base = address.parse(key.url) ?? return
+    let next = address.resolve(base, href) ?? return
+    if policy.loopback(base) {
+        if !policy.loopback(next) { return }
+    } else if !policy.offline(next) || next.href().len() > 4096 { return }
+    route(mut s, .LinkClick { link: shell.Link { url: next.href() } })
+}
+
+priv enum Msg {
+    Key(shell.Key)
+    Pane { pane: u64, key: shell.Key }
+    Swipe(f32)
+    Fullscreen
+    Drag(session.ItemId, ui.DragEvent)
+    Edge(ui.DragEvent)
+    Menu(RowPoint)
+    Hover(RowPoint)
+    Tip(session.ItemId)
+    Rename(session.ItemId)
+    Title(ui.FieldChange)
+    Edit(ui.FieldChange)
+    Preedit { text: str, caret: u64 }
+    Act(session.Action)
+    Choose(u64)
+    Resize(ui.WindowInfo)
+    Motion { x: f64, y: f64 }
+    PageClick { pane: u64, x: f64, y: f64 }
+    PageWheel { pane: u64, dy: f64 }
+    Dwell
+    Split
+    Wake
+}
+
+/// Resolve a committed address from the projected space, including blank windows.
+priv fn address(p: session.Space) -> str {
+    let .Some(id) = p.selected else { return "" }
+    let .Some(i) = session.find(p, id) else { return "" }
+    p.items[i].live_url.clone()
+}
+
+/// Publish a new projection only after session validates the entire request.
+priv fn apply(mut s: State, intent: session.Intent) {
+    if intent.window != WINDOW || intent.revision != s.snap.revision { return }
+    s.notice = .None
+    let request = intent.clone()
+    match intent.action {
+        .Open { kind, url, title, source, little } => {
+            if kind != .Folder {
+                let target = destination(url, s.cwd) ?? return
+                request.action = .Open { kind, url: target.href(), title: title.clone(),
+                    source, little }
+            }
+        }
+        .Navigate { .. } | .Reload | .Back | .Forward => {
+            let id = s.snap.space.selected ?? return
+            let i = session.find(s.snap.space, id) ?? return
+            let tab = s.snap.space.items[i].tab
+            s.request = .Some(Visit { tab, action: intent.action.clone() })
+            return
+        }
+        _ => {}
+    }
+    if session.apply(mut s.model, request) == .Applied {
+        project(mut s)
+        match intent.action {
+            .Close { .. } | .RowClose { .. } | .ClearToday | .AutoArchive => prune(mut s)
+            _ => {}
+        }
+        if s.snap.space.selected != .None { s.view.side.hidden_by_toggle = false }
+    }
+}
+
+/// Walk backwards so retiring a writer cannot change the unvisited indices.
+priv fn prune(mut s: State) {
+    let count = s.tracks.len()
+    for n in 0..count {
+        let i = count - n - 1
+        if session.loaded(s.model, s.tracks[i].tab) { continue }
+        let _ = browser_navigation.close_frame(mut s.tracks[i].writer)
+        let _ = s.tracks.remove(i) ?? return
+    }
+}
+
+/// Direct button actions share the keyboard path's revision and clock.
+priv fn act(mut s: State, action: session.Action) {
+    let request = session.Intent {
+        window: WINDOW, now_ms: s.now_ms, revision: s.snap.revision, action: action.clone()
+    }
+    apply(mut s, request)
+}
+
+/// Create a local destination with separate saved and live identities.
+priv fn open(mut s: State, kind: session.Kind, url: str, title: str) {
+    act(mut s, .Open {
+        kind, url: url.clone(), title: title.clone(), source: .None, little: false
+    })
+}
+
+/// The initial Home belongs to a separate profile so it never leaks into the two-space dock.
+priv fn start(input: Option<str>) -> State {
+    let home = session.Profile { id: session.ProfileId { value: 0 } }
+    let profile = session.Profile { id: session.ProfileId { value: 1 } }
+    let model = session.start(WINDOW, home, false)
+    let snap = session.snapshot(model, WINDOW)
+    let s = State { model, snap }
+    let work = session.Theme { base_rgb: 0xc7caff, end_rgb: .Some(0xffe5e5), accent_rgb: 0xc8caff }
+    let research = session.Theme { base_rgb: 0xf6e9d9, accent_rgb: 0xe4c9ad }
+    act(mut s, .AddSpace { profile, name: "Work", theme: work })
+    let first = session.SpaceId { value: s.snap.revision }
+    act(mut s, .AddSpace { profile, name: "Research", theme: research })
+    let second = session.SpaceId { value: s.snap.revision }
+    act(mut s, .Switch { space: second })
+    open(mut s, .Favorite, WELCOME, "Home")
+    open(mut s, .Favorite, ORDER, "Order")
+    open(mut s, .Pinned, ORDER, "Microtask order")
+    open(mut s, .Today, FLEX, "Flexbox")
+    act(mut s, .Switch { space: first })
+    open(mut s, .Favorite, WELCOME, "Home")
+    open(mut s, .Favorite, FLEX, "Layout")
+    open(mut s, .Folder, "", "Examples")
+    let folder = session.ItemId { value: s.snap.revision }
+    open(mut s, .Pinned, FLEX, "Flexbox & positioning")
+    if s.snap.space.selected is .Some(item) {
+        act(mut s, .Move { item, space: first, parent: .Some(folder), index: 3 })
+    }
+    open(mut s, .Today, FLEX, "Flexbox")
+    open(mut s, .Today, WELCOME, "Welcome")
+    if input is .Some(path) { open(mut s, .Today, path, "") }
+    s
+}
+
+/// Route keyboard, composition and pointer samples through the shared shell.
+priv fn route(mut s: State, input: shell.Input) {
+    if input is .KeyPress { key } && palette_key(mut s, key) { return }
+    let before = s.snap.space.id
+    let selected = s.snap.space.selected
+    let event = shell.Event { now_ms: s.now_ms, input: input.clone() }
+    let requests = shell.handle(mut s.view, s.snap, event)
+    for request in requests { apply(mut s, request) }
+    if s.view.bar.is_some() && before != s.snap.space.id {
+        let text = shell.Input.Text { query: s.field.value.clone(), composing: false }
+        let _ = shell.handle(mut s.view, s.snap, shell.Event { now_ms: s.now_ms, input: text })
+        index_window(mut s)
+    } else if selected != s.snap.space.selected {
+        clear_palette(mut s)
+    } else if input is .KeyPress { key } && (key == .CmdT || key == .CmdL) && s.view.bar.is_some() {
+        index_window(mut s)
+    }
+    if s.view.bar is .Some(bar) {
+        if !bar.composing && s.index is .Some(index) { s.results = shell.rank(index, bar.query) }
+    } else if s.index.is_some() { clear_palette(mut s) }
+}
+
+/// Add the first available loaded tab that isn't already in this horizontal group.
+priv fn split(mut s: State) {
+    if shell.split_action(s.snap.space) is .Some(action) { act(mut s, action) }
+}
+
+/// Preserve the field's edit history during selection changes and IME preedit.
+priv fn edit(mut s: State, change: ui.FieldChange) {
+    if s.view.bar == .None { return }
+    let old = s.field.clone()
+    if !old.marked_line.is_empty() && change.operation is .Commit {
+        let _ = s.field.commit_ime(change.text, change.time_ns)
+    } else {
+        let _ = s.field.apply_change(change)
+    }
+    if s.field.value.len() > 4096 {
+        s.field = old
+        return
+    }
+    if old.value == s.field.value && old.marked_line == s.field.marked_line { return }
+    let input = shell.Input.Text {
+        query: s.field.value.clone(), composing: !s.field.marked_line.is_empty()
+    }
+    route(mut s, input)
+}
+
+/// Dispatch runner messages and restore field focus on each explicit bar opening.
+priv fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    let editing = s.view.bar.is_some()
+    let visible = s.view.side.visible
+    let space = s.snap.space.id
+    match move msg {
+        .Fullscreen => {
+            cmds.fullscreen()
+            s.fullscreen = !s.fullscreen
+        }
+        .Key(key) => {
+            if local_key(mut s, key) { return }
+            command_key(mut s, key, mut cmds)
+        }
+        .Drag(id, e) => row_drag(mut s, id, e)
+        .Edge(e) => resize_drag(mut s, e)
+        .Menu(at) => s.menu = .Some(at)
+        .Hover(at) => hover_row(mut s, at, mut cmds)
+        .Tip(id) => show_tip(mut s, id)
+        .Rename(id) => begin_title(mut s, id, mut cmds)
+        .Title(change) => {
+            if s.renaming.is_some() { let _ = s.title.apply_change(change) }
+        }
+        .Pane { pane, key } => pane_command(mut s, pane, key, mut cmds)
+        .Swipe(dx) => swipe(mut s, dx)
+        .Choose(i) => {
+            if s.view.bar is .Some(bar) {
+                let next = bar.clone()
+                next.selected = i
+                s.view.bar = .Some(next)
+                route(mut s, .KeyPress { key: .Return })
+            }
+        }
+        .Edit(change) => edit(mut s, change)
+        .Preedit { text, caret } => {
+            if text.len() > 4096 { return }
+            s.field.preedit(text, caret, caret)
+            let input = shell.Input.Text {
+                query: s.field.value.clone(), composing: !text.is_empty()
+            }
+            route(mut s, input)
+        }
+        .Act(action) => {
+            s.menu = .None
+            act(mut s, action)
+        }
+        .Split => split(mut s)
+        .Wake => {}
+        .Resize(info) => resize_window(mut s, info)
+        .Motion { x, y } => dwell(mut s, x, y, mut cmds)
+        .PageWheel { pane, dy } => wheel(mut s, pane, dy)
+        .PageClick { pane, x, y } => page_press(mut s, pane, x, y)
+        .Dwell => {
+            if s.view.side.since_ms != .None {
+                route(mut s, .Pointer { phase: .Move, x: 0.0, y: 0.0 })
+            }
+        }
+    }
+    if editing && s.view.bar.is_none() {
+        s.field.blur()
+        if s.return_focus != ui.Id.none() { cmds.focus(s.return_focus) }
+    }
+    begin_slide(mut s, visible, space)
+    if s.press is .Some(p) && p.revision != s.snap.revision { s.press = .None }
+    if space != s.snap.space.id || s.view.bar.is_some() {
+        s.renaming = .None
+        s.menu = .None
+        s.tip = .None
+    }
+}

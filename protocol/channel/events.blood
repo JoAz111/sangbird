@@ -1,0 +1,68 @@
+/// Resource exchanges and atomic publication of a frame with the events it produced.
+namespace channel
+
+/// Bound the event prefix independently of the validated display payload.
+priv fn write_paint(mut out: Vec<u8>, frame: display.Frame, title: str, link: Option<str>,
+    deadline: u64) -> Option<u8> {
+    if (try display.validate(frame)) is .Err(_) { return .None }
+    assert out.len() == 32
+    out.push_u64_be(deadline)
+    if !put(mut out, title, 1024) { return .None }
+    out.push(if link.is_some() { 1 } else { 0 })
+    if link is .Some(url) && !put(mut out, url, 4096) { return .None }
+    assert out.len() <= 32 + 13 + 1024 + 4 + 4096
+    write_frame(mut out, frame)
+    .Some(15)
+}
+
+/// A refusal carries no bytes. Requests never carry an origin or document address.
+priv fn resource(kind: u8, data: [u8]) -> Option<Message> {
+    if data.len < 13 { return .None }
+    let request = std.bytes.load_u64_be(data, 0)
+    if request == 0 || request > resources.REQUESTS_MAX { return .None }
+    assert request - 1 < resources.REQUESTS_MAX
+    if kind == 14 {
+        let raw = tail(data[9..], resources.BODY_BYTES_MAX) ?? return .None
+        if data[8] > 1 || (data[8] == 0 && raw.len != 0) { return .None }
+        return .Some(.Answer { request, accepted: data[8] == 1, bytes: std.slice.to_vec(raw) })
+    }
+    let dest: resources.Destination = match data[8] {
+        1 => .Style
+        2 => .Script
+        3 => .Image
+        _ => return .None
+    }
+    let raw = tail(data[9..], 4096) ?? return .None
+    let .Ok(url) = try std.text.from_utf8_slice(raw) else { return .None }
+    assert url.len() <= 4096
+    .Some(.Resource { request, url, kind: dest })
+}
+
+/// Own bounded UTF-8 before advancing the reader into the next field.
+priv fn string_field(mut r: std.bytes.Reader, maximum: u64) -> Option<str> {
+    let n = (r.u32_be() ?? return .None).to_u64()
+    if n > maximum { return .None }
+    let raw = r.take(n) ?? return .None
+    let .Ok(text) = try std.text.from_utf8_slice(raw) else { return .None }
+    assert text.len() == n
+    assert n <= maximum
+    .Some(text)
+}
+
+/// Discard all events if any field or the trailing frame fails validation.
+priv fn paint(data: [u8]) -> Option<Message> {
+    let r = std.bytes.Reader.new(data)
+    let deadline = r.u64_be() ?? return .None
+    let title = string_field(mut r, 1024) ?? return .None
+    let flag = r.u8() ?? return .None
+    if flag > 1 { return .None }
+    let link: Option<str> = .None
+    if flag == 1 { link = .Some(string_field(mut r, 4096) ?? return .None) }
+    let rest = data[r.pos()..]
+    assert r.pos() >= 13
+    assert link.is_some() == (flag == 1)
+    let _ = read_frame(rest, false) ?? return .None
+    let frame = read_frame(rest, true) ?? return .None
+    if (try display.validate(frame)) is .Err(_) { return .None }
+    .Some(.Paint { frame, title, link, deadline })
+}

@@ -1,0 +1,36 @@
+/// Invalid receivers and stale indices cannot reach a document write.
+namespace bindings
+
+test "recycled node refuses the old wrapper even when its slot matches" {
+    let d = dom.document()
+    let first = dom.create_element(mut d, "a")?
+    let stale = wrapper(d, .Some(first))
+    dom.sweep(mut d, [false])
+    let next = dom.create_element(mut d, "a")?
+    assert first == next
+    assert stale != wrapper(d, .Some(next))
+    let call = js.Call { receiver: stale, name: "setAttribute", args: [.Null, .Null] }
+    let rejected = try {
+        let _ = dispatch(mut d, call)?
+        false
+    } catch {
+        Rejected { .. } => true
+        _ => ?
+    }
+    assert rejected
+    assert dom.attributes(d, next).is_empty()
+}
+
+test "attribute operations require a live element wrapper" {
+    let doc = dom.document()
+    let call = js.Call { receiver: .Host { id: 1 }, name: "setAttribute", args: [.Null, .Null] }
+    let rejected = try {
+        let _ = dispatch(mut doc, call)?
+        false
+    } catch {
+        Rejected { .. } => true
+        _ => ?
+    }
+    assert rejected
+    assert doc.revision == 0
+}

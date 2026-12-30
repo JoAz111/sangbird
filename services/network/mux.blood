@@ -1,0 +1,283 @@
+/// RFC 9113 §§3–6. Each connection owns its compression context and resource counters.
+namespace network
+
+priv struct Lane {
+    remaining: u64 = 0
+    id: u32
+    response: Decoder = Decoder {}
+    content: Content = Content {}
+    input: Vec<u8> = []
+    paused: bool = false
+    end: bool = false
+    reset: bool = false
+    error: Option<Failure> = .None
+    times: Timeouts = Timeouts {}
+    rx: u64 = 65535
+    tx: i64 = 65535
+    credit: u64 = 0
+    deadline: u64 = 0
+}
+
+priv struct Mux {
+    rx_limit: u64 = 65535
+    lanes: Vec<Lane> = []
+    next: u32 = 1
+    last: u32 = 2147483647
+    draining: bool = false
+    configured: bool = false
+    acknowledged: bool = false
+    maximum: u64 = 128
+    initial: i64 = 65535
+    tx: i64 = 65535
+    rx: u64 = 65535
+    output: Vec<u8> = []
+    pack: Pack = Pack {}
+    header: Vec<u8> = []
+    continuation: u32 = 0
+    fragments: u64 = 0
+    ending: bool = false
+    resets: u64 = 0
+    settings: u64 = 0
+    pings: u64 = 0
+    count: u64 = 0
+    cursor: u64 = 0
+}
+
+/// RFC 9113 §6.5. Bound both frames and parameters, then acknowledge in wire order.
+priv fn settings(mut m: Mux, f: Frame) fails { Failure } {
+    if f.id != 0 || f.data.len() % 6 != 0 { fail .Invalid }
+    if (f.flags & 1) != 0 {
+        if !f.data.is_empty() || m.acknowledged || !m.configured { fail .Invalid }
+        m.acknowledged = true
+        return
+    }
+    m.settings += 1
+    if m.settings > 16 || f.data.len() > 192 { fail .Limit }
+    for i in 0..f.data.len()/6 {
+        let key = std.bytes.load_u16_be(f.data, i*6)
+        let n = std.bytes.load_u32_be(f.data, i*6+2).to_u64()
+        match key {
+            2 => if n > 1 { fail .Invalid }
+            3 => m.maximum = std.num.min(n, 128)
+            4 => {
+                if n > 2147483647 { fail .Invalid }
+                for j in 0..m.lanes.len() {
+                    m.lanes[j].tx += n.to_i64() - m.initial
+                    if m.lanes[j].tx > 2147483647 { fail .Invalid }
+                }
+                m.initial = n.to_i64()
+            }
+            5 => if n < 16384 || n > 16777215 { fail .Invalid }
+            _ => {}
+        }
+    }
+    m.configured = true
+    emit(mut m.output, 4, 1, 0, [])?
+}
+
+/// No stream id is recycled. A missing previously opened lane is already closed.
+priv fn lane(m: Mux, id: u32) -> Option<u64> {
+    for i in 0..m.lanes.len() { if m.lanes[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// RFC 9113 §6.9: the reserved bit is ignored and a zero increment is invalid.
+priv fn window(mut m: Mux, f: Frame) fails { Failure } {
+    if f.data.len() != 4 { fail .Invalid }
+    let n = (std.bytes.load_u32_be(f.data, 0) & 0x7fffffff).to_i64()
+    if n == 0 { fail .Invalid }
+    if f.id == 0 {
+        m.tx += n
+        if m.tx > 2147483647 { fail .Invalid }
+    } else {
+        if f.id >= m.next || f.id % 2 == 0 { fail .Invalid }
+        let i = lane(m, f.id) ?? return
+        m.lanes[i].tx += n
+        if m.lanes[i].tx > 2147483647 { fail .Invalid }
+    }
+}
+
+/// RFC 9113 §§6.1–6.2: padding counts against flow control, never the HTTP length.
+priv fn payload(f: Frame) -> (u64, u64) fails { Failure } {
+    let start: u64 = 0
+    let end = f.data.len()
+    if (f.flags & 8) != 0 {
+        if end == 0 || f.data[0].to_u64() >= end { fail .Invalid }
+        start = 1
+        end -= f.data[0].to_u64()
+    }
+    if f.kind == 1 && (f.flags & 32) != 0 {
+        if start + 5 > end { fail .Invalid }
+        if (std.bytes.load_u32_be(f.data, start) & 0x7fffffff) == f.id { fail .Invalid }
+        start += 5
+    }
+    (start, end)
+}
+
+/// Return connection credit independently of consumers. Each lane's own receive window
+/// still bounds the data it can hold while paused.
+priv fn credit(mut dst: Vec<u8>, id: u32, n: u64) fails { Failure } {
+    if n == 0 { return }
+    let data: Vec<u8> = []
+    data.push_u32_be(n.to_u32())
+    emit(mut dst, 8, 0, id, data)?
+}
+
+/// Reject DATA before final headers or after END_STREAM, including padded empty frames.
+priv fn data_frame(mut m: Mux, f: Frame) fails { Failure } {
+    let (a, b) = payload(f)?
+    let n = f.data.len()
+    if n > m.rx { fail .Limit }
+    m.rx -= n
+    if m.rx <= m.rx_limit/2 {
+        credit(mut m.output, 0, m.rx_limit - m.rx)?
+        m.rx = m.rx_limit
+    }
+    let i = lane(m, f.id) ?? return
+    if m.lanes[i].reset || m.lanes[i].error.is_some() { return }
+    let status = m.lanes[i].response.status
+    let empty = m.lanes[i].response.head || status == 204 || status == 304
+    if m.lanes[i].end || status < 200 || (empty && b != a) {
+        m.lanes[i].error = .Some(.Invalid)
+        return
+    }
+    if n > m.lanes[i].rx { fail .Limit }
+    m.lanes[i].rx -= n
+    m.lanes[i].credit += n
+    if b-a > m.lanes[i].response.body_limit-m.lanes[i].response.wire_bytes {
+        m.lanes[i].error = .Some(.Limit)
+        return
+    }
+    m.lanes[i].response.wire_bytes += b - a
+    if b > a { m.count = 0 }
+    m.lanes[i].input.push_bytes(f.data[a..b])
+    m.lanes[i].end = (f.flags & 1) != 0
+}
+
+/// RFC 9113 §§8.2–8.3. Reject connection-specific fields and misplaced pseudo-fields.
+priv fn headers(mut s: Lane, list: Vec<Field>, end: bool) fails { Failure } {
+    let trailer = s.response.status >= 200
+    if s.end || (trailer && !end) { fail .Invalid }
+    if trailer { s.response.phase = .Trailers }
+    for i in 0..list.len() {
+        let f = list[i]
+        s.response.meta += 32 + octets(f.name) + octets(f.value)
+        if s.response.meta > s.response.meta_limit { fail .Limit }
+        if f.name == ":status" {
+            if i != 0 || trailer || f.value.len() != 3 { fail .Invalid }
+            let status = number(f.value, 10)?
+            if status < 100 || status > 599 || status == 101 { fail .Invalid }
+            s.response.status = status.to_u16()
+            continue
+        }
+        if f.name != std.text.ascii_lower_str(f.name) || ows(f.value) != f.value ||
+            !resources.valid_header(f.name, "") { fail .Invalid }
+        match f.name {
+            "connection" | "keep-alive" | "proxy-connection" | "upgrade" |
+            "transfer-encoding" | "te" => fail .Invalid
+            _ => {
+                s.response.fields += 1
+                if s.response.fields > 128 { fail .Limit }
+                record(mut s.response, f.name, f.value)?
+            }
+        }
+    }
+    if s.response.status == 0 { fail .Invalid }
+    if s.response.status < 200 {
+        if end || s.response.length.is_some() { fail .Invalid }
+        interim(mut s.response)?
+    }
+    if s.response.status == 204 && s.response.length.is_some() { fail .Invalid }
+    if s.response.head || s.response.status == 204 || s.response.status == 304 {
+        s.response.encoding = ""
+    } else if s.response.length is .Some(n) && n > s.response.body_limit {
+        fail .Limit
+    }
+    s.end = end
+}
+
+/// RFC 9113 §4.3. Even cancelled streams must advance the compression context.
+priv fn fragment(mut m: Mux, f: Frame) fails { Failure } {
+    let a: u64 = 0
+    let b = f.data.len()
+    if f.kind == 1 {
+        let (start, end) = payload(f)?
+        a = start
+        b = end
+        m.ending = (f.flags & 1) != 0
+        m.continuation = f.id
+        m.fragments = 0
+    } else if m.continuation == 0 { fail .Invalid }
+    m.fragments += 1
+    if m.fragments > 16 || m.header.len() + b - a > 32768 { fail .Limit }
+    m.header.push_bytes(f.data[a..b])
+    if (f.flags & 4) == 0 { return }
+    m.continuation = 0
+    let list = unpack(mut m.pack, m.header)?
+    m.header.clear()
+    let i = lane(m, f.id) ?? return
+    if m.lanes[i].reset || m.lanes[i].error.is_some() { return }
+    if (try headers(mut m.lanes[i], list, m.ending)) is .Err(e) {
+        m.lanes[i].error = .Some(e)
+    }
+}
+
+/// Only the addressed stream's response bytes count as progress, never peer PINGs.
+priv fn incoming_frame(mut m: Mux, f: Frame, now: u64) fails { Failure } {
+    accept_frame(mut m, f)?
+    if f.kind == 1 || f.kind == 9 || (f.kind == 0 && !f.data.is_empty()) {
+        if lane(m, f.id) is .Some(i) {
+            m.lanes[i].deadline = now.saturating_add(m.lanes[i].times.idle_ns)
+        }
+    }
+}
+
+/// RFC 9113 §§6.3–6.10. Flood counters belong to this connection alone.
+priv fn accept_frame(mut m: Mux, f: Frame) fails { Failure } {
+    m.count += 1
+    if m.count > 65536 { fail .Limit }
+    if !m.configured && f.kind != 4 { fail .Invalid }
+    if m.continuation != 0 && (f.kind != 9 || f.id != m.continuation) { fail .Invalid }
+    if f.kind == 0 || f.kind == 1 || f.kind == 3 || f.kind == 9 {
+        if f.id % 2 == 0 || f.id >= m.next { fail .Invalid }
+    }
+    match f.kind {
+        0 => data_frame(mut m, f)?
+        1 | 9 => fragment(mut m, f)?
+        2 => {
+            if f.id == 0 || f.data.len() != 5 { fail .Invalid }
+            if (std.bytes.load_u32_be(f.data, 0) & 0x7fffffff) == f.id { fail .Invalid }
+        }
+        3 => {
+            if f.data.len() != 4 { fail .Invalid }
+            m.resets += 1
+            if m.resets > 32 { fail .Limit }
+            if lane(m, f.id) is .Some(i) {
+                // RFC 9113 §8.1: NO_ERROR after a complete response preserves that response.
+                if !m.lanes[i].end || std.bytes.load_u32_be(f.data, 0) != 0 {
+                    m.lanes[i].reset = true
+                }
+            }
+        }
+        4 => settings(mut m, f)?
+        5 => fail .Invalid
+        6 => {
+            if f.id != 0 || f.data.len() != 8 { fail .Invalid }
+            m.pings += 1
+            if m.pings > 32 { fail .Limit }
+            if (f.flags & 1) == 0 { emit(mut m.output, 6, 1, 0, f.data)? }
+        }
+        7 => {
+            if f.id != 0 || f.data.len() < 8 { fail .Invalid }
+            let last = std.bytes.load_u32_be(f.data, 0) & 0x7fffffff
+            if last > m.last { fail .Invalid }
+            m.last = last
+            m.draining = true
+            for i in 0..m.lanes.len() {
+                if m.lanes[i].id > last { m.lanes[i].reset = true }
+            }
+        }
+        8 => window(mut m, f)?
+        _ => {}
+    }
+}

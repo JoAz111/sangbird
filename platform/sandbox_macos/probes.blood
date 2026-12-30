@@ -1,0 +1,79 @@
+/// Native controls wired exclusively by tools/isolation. No arbitrary signal or target.
+namespace sandbox_macos
+
+pub extern service Controls {
+    @target(os: "macos")
+    priv fn change(addr: u64, n: u64, prot: i32) -> i32 = "mprotect";
+    @target(os: "macos")
+    priv fn map(h: u64, n: u64, prot: i32, flags: i32, fd: i32, off: u64) -> u64 = "mmap";
+    @target(os: "macos")
+    priv fn unmap(addr: u64, n: u64) -> i32 = "munmap";
+    @target(os: "macos")
+    priv fn duplicate(fd: i32) -> i32 = "dup";
+    @target(os: "macos")
+    priv fn release_fd(fd: i32) -> i32 = "close";
+    @target(os: "macos")
+    priv fn read(fd: i32, mut data: [u8]) -> i64 = "read";
+    @target(os: "macos")
+    priv fn parent() -> i32 = "getppid";
+    @target(os: "macos")
+    priv fn check(pid: i32, signal: i32) -> i32 = "kill";
+}
+
+/// Development control: attempt a shared write mapping and a permission upgrade.
+pub fn writable(fd: i32, view: FontView) -> Option<(bool, bool)> needs { Controls } {
+    if std.os.target() is .MacOs {
+        let address = Controls.map(0, view.length, 3, 1, fd, 0)
+        let direct = address != std.u64.MAX
+        if direct && Controls.unmap(address, view.length) != 0 { return .None }
+        let upgraded = Controls.change(view.base, view.length, 3) == 0
+        if upgraded && Controls.change(view.base, view.length, 1) != 0 { return .None }
+        return .Some((direct, upgraded))
+    }
+    .None
+}
+
+/// Probe anonymous MAP_PRIVATE | MAP_ANON | MAP_JIT without executing or writing code.
+pub fn jit_mapping() -> Option<bool> needs { Controls } {
+    if std.os.target() is .MacOs {
+        let address = Controls.map(0, 16384, 7, 0x1802, -1, 0)
+        if address == std.u64.MAX { return .Some(false) }
+        if Controls.unmap(address, 16384) == 0 { return .Some(true) }
+    }
+    .None
+}
+
+/// dup clears close-on-exec, deliberately handing the child a synthetic fixture.
+pub fn inherit(file: std.os.Fd) -> i32 needs { Controls } {
+    if std.os.target() is .MacOs { return Controls.duplicate(file.borrow().raw_fd()) }
+    -1
+}
+
+/// Release the test parent's extra copy after both children finish.
+pub fn release(fd: i32) -> bool needs { Controls } {
+    if std.os.target() is .MacOs { return Controls.release_fd(fd) == 0 }
+    false
+}
+
+/// Recover just the single sentinel byte, never a path.
+pub fn inherited(fd: i32) -> bool needs { Controls } {
+    if std.os.target() is .MacOs {
+        let data: [u8; 1] = [0]
+        return Controls.read(fd, mut data) == 1 && data[0] == 42
+    }
+    false
+}
+
+/// Signal zero checks permission without delivering a signal.
+pub fn can_signal_parent() -> bool needs { Controls } {
+    if std.os.target() is .MacOs { return Controls.check(Controls.parent(), 0) == 0 }
+    false
+}
+
+/// Signal zero observes a synthetic test child after its owned handle was consumed.
+pub fn exists(pid: u32) -> bool needs { Controls } {
+    if std.os.target() is .MacOs && pid > 1 && pid <= 2147483647 {
+        return Controls.check(pid.to_i32(), 0) == 0
+    }
+    false
+}

@@ -1,0 +1,112 @@
+/// Test262 INTERPRETING.md §Test Execution and §Test Results, revision 3bdf15a6.
+namespace test262
+
+priv struct Suite {
+    root: str
+    harness: Vec<str> = []
+    stress: bool = false
+}
+
+/// Only regular, bounded UTF-8 source files from the local checkout enter the VM.
+priv fn read(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let stat = std.sys.Fs.lstat(path)?
+    if stat.kind != .File || stat.len > 1048576 { fail std.sys.io(.Invalid, path) }
+    std.sys.Fs.read_text(path)?
+}
+
+/// A parse negative must never evaluate. Exclude unsupported tokens and all resource faults.
+priv fn begin(mut vm: js.Realm, source: str, meta: Metadata) -> str {
+    if (try js.start(mut vm, source)) is .Err(err) {
+        let syntax: Vec<str> = [
+            "syntax", "unterminated string", "comment", "numeric suffix", "string escape",
+        ]
+        if !syntax.contains(err.reason) {
+            if err.reason == "unsupported token" { return "unsupported-token" }
+            return "compile-fault"
+        }
+        if meta.phase == "parse" && meta.expected == "SyntaxError" { return "pass" }
+        return "syntax"
+    }
+    if meta.phase == "parse" { return "missing-parse-error" }
+    "ready"
+}
+
+/// VM credit survives yields. Match constructor data independently of the diagnostic text.
+priv fn script(mut vm: js.Realm, source: str, meta: Metadata, stress: bool) -> str {
+    let initial = begin(mut vm, source, meta)
+    if initial != "ready" { return initial }
+    let slice: u64 = if stress { 1 } else { 4096 }
+    for _ in 0..1000001 {
+        let result = try js.run(mut vm, slice)
+        if result is .Err(err) {
+            if err.reason == "instruction count" { return "timeout" }
+            if !err.reason.starts_with("uncaught ") { return "engine-fault" }
+            if meta.phase != "runtime" { return "throw" }
+            if err.constructor == meta.expected && !err.constructor.is_empty() { return "pass" }
+            return "wrong-type"
+        }
+        if result is .Ok(.Request { .. }) { return "unsupported-host" }
+        if stress || js.pressed(vm) { let _ = js.collect(mut vm, []) }
+        if result is .Ok(.Done) {
+            if !meta.phase.is_empty() { return "missing-throw" }
+            return "pass"
+        }
+    }
+    "timeout"
+}
+
+/// A harness failure belongs to setup and cannot satisfy the test's negative metadata.
+priv fn variant(suite: Suite, source: str, meta: Metadata, mode: str) -> str needs { std.sys.Fs } {
+    if mode == "module" || meta.phase == "resolution" { return "skip-module" }
+    if meta.flags.contains("async") { return "skip-async" }
+    if meta.flags.contains("CanBlockIsTrue") { return "skip-blocking" }
+    if meta.features.contains("cross-realm") || source.contains("$$262.") { return "skip-host" }
+    let vm = js.realm()
+    if mode != "raw" {
+        for library in suite.harness {
+            let status = script(mut vm, library, Metadata {}, suite.stress)
+            if status != "pass" { return "harness-$status" }
+        }
+        for name in meta.includes {
+            let library = read("${suite.root}/harness/$name") ?? return "missing-include"
+            let status = script(mut vm, library, Metadata {}, suite.stress)
+            if status != "pass" { return "include-$status" }
+        }
+    }
+    if mode == "strict" { return script(mut vm, "\"use strict\";\n$source", meta, suite.stress) }
+    script(mut vm, source, meta, suite.stress)
+}
+
+/// Exercise both verdict directions with the actual checkout harness before measuring it.
+priv fn controls(suite: Suite) -> bool needs { std.sys.Fs } {
+    let normal = Metadata {}
+    let runtime = Metadata { phase: "runtime", expected: "TypeError" }
+    let parse = Metadata { phase: "parse", expected: "SyntaxError" }
+    let missing = Metadata { includes: ["absent-test262-control.js"] }
+    for (code, meta, expected) in [
+        ("assert.sameValue(2, 2);", normal.clone(), "pass"),
+        ("throw 42;", normal.clone(), "throw"),
+        ("assert.sameValue(1, 2);", normal.clone(), "throw"),
+        ("throw new RangeError();", runtime.clone(), "wrong-type"),
+        ("throw 'TypeError';", runtime.clone(), "wrong-type"),
+        ("throw new TypeError();", runtime.clone(), "pass"),
+        ("throw new SyntaxError();", parse.clone(), "missing-parse-error"),
+        ("var x = ;", parse, "pass"),
+        ("var x = ;", runtime, "syntax"),
+        ("", missing, "missing-include"),
+        ("if (typeof leaked !== 'undefined') throw 1; var leaked = 2;", normal, "pass"),
+    ] {
+        for mode in variants([]) {
+            if variant(suite, code, meta, mode) != expected { return false }
+        }
+    }
+    true
+}
+
+test "timeouts and resource failures cannot satisfy negative expectations" {
+    let meta = Metadata { phase: "runtime", expected: "RangeError" }
+    let vm = js.realm()
+    assert script(mut vm, "while(true){}", meta, false) == "timeout"
+    js.abort(mut vm)
+    assert script(mut vm, "function f(){f()} f()", meta, false) == "engine-fault"
+}

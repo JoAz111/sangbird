@@ -1,0 +1,202 @@
+/// Fixed-width big-endian route fields followed by bounded UTF-8 strings.
+namespace navigation
+
+priv const TEXT_BYTES_MAX: u64 = 65536
+priv const PAYLOAD_BYTES_MAX: u64 = address.URL_BYTES_MAX * 2 + TEXT_BYTES_MAX + 64
+priv const REASONS: [CancelReason; 6] = [
+    .Superseded, .PolicyDenied, .RedirectLoop, .NetworkFailed, .RendererCrashed, .FrameClosed
+]
+
+/// Prefix byte lengths so the receiver can reject an oversized field before copying it.
+priv fn write_text(mut out: Vec<u8>, text: str, limit: u64)
+    fails { identity.WireError }
+    requires limit <= PAYLOAD_BYTES_MAX
+{
+    if text.len() > limit { fail identity.WireError.Limit }
+    let start = out.len()
+    out.push_u32_be(text.len().to_u32())
+    for byte in std.bytes.of_str(text) { out.push(byte) }
+    assert std.bytes.load_u32_be(out, start).to_u64() == text.len()
+    assert out.len() - start == text.len() + 4
+}
+
+/// Commit and ready must agree on the entire authenticated route.
+priv fn write_ack(mut out: Vec<u8>, ack: ReadyAck)
+    fails { identity.WireError }
+    requires out.is_empty()
+{
+    out.push_u64_be(ack.sender.endpoint.raw())
+    out.push_u64_be(ack.frame.raw())
+    out.push_u64_be(ack.nav_id.raw())
+    out.push_u64_be(ack.doc_id.raw())
+    assert out.len() == 32
+    assert std.bytes.load_u64_be(out, 0) == ack.sender.endpoint.raw()
+    assert std.bytes.load_u64_be(out, 8) == ack.frame.raw()
+    assert std.bytes.load_u64_be(out, 16) == ack.nav_id.raw()
+    assert std.bytes.load_u64_be(out, 24) == ack.doc_id.raw()
+    write_text(mut out, ack.final_url.href(), address.URL_BYTES_MAX)?
+}
+
+/// Assign stable frame kinds independently of enum layout.
+pub fn encode(message: Message) -> Vec<u8> fails { identity.WireError } {
+    let out: Vec<u8> = []
+    let kind: u16 = match message {
+        .NavigationRequest(r) => {
+            out.push_u64_be(r.frame.raw())
+            out.push_u64_be(r.nav_id.raw())
+            out.push(if r.user_initiated { 1 } else { 0 })
+            out.push(if r.replace { 1 } else { 0 })
+            assert out.len() == 18
+            write_text(mut out, r.url.href(), address.URL_BYTES_MAX)?
+            1
+        }
+        .Redirect(r) => {
+            out.push_u64_be(r.frame.raw())
+            out.push_u64_be(r.nav_id.raw())
+            out.push_u64_be(r.request_id.raw())
+            assert out.len() == 24
+            write_text(mut out, r.next_url.href(), address.URL_BYTES_MAX)?
+            2
+        }
+        .Ready(r) => {
+            write_ack(mut out, r)?
+            3
+        }
+        .Commit(c) => {
+            write_ack(mut out, c.ready)?
+            let raw = match c.opaque_id { .Some(id) => id.raw(), .None => 0 }
+            out.push_u64_be(raw)
+            write_text(mut out, c.origin_serialized, address.URL_BYTES_MAX)?
+            4
+        }
+        .History(h) => {
+            out.push_u64_be(h.doc_id.raw())
+            write_text(mut out, h.url.href(), address.URL_BYTES_MAX)?
+            write_text(mut out, h.origin_serialized, address.URL_BYTES_MAX)?
+            write_text(mut out, h.title, TEXT_BYTES_MAX)?
+            5
+        }
+        .Cancel { nav_id, reason } => {
+            out.push_u64_be(nav_id.raw())
+            for i in 0..6 { if REASONS[i] == reason { out.push(i.to_u8()) } }
+            assert out.len() == 9
+            6
+        }
+    }
+    assert out.len() <= PAYLOAD_BYTES_MAX
+    identity.encode(identity.Frame { kind, payload: move out }, PAYLOAD_BYTES_MAX)?
+}
+
+/// No parser receives a view extending beyond the declared string.
+priv fn text(mut r: std.bytes.Reader, limit: u64) -> str
+    fails { identity.WireError }
+    ensures { result => result.len() <= limit }
+{
+    let count = r.u32_be() ?? fail identity.WireError.Truncated
+    if count.to_u64() > limit { fail identity.WireError.Limit }
+    let data = r.take(count.to_u64()) ?? fail identity.WireError.Truncated
+    let .Ok(value) = try std.text.from_utf8_slice(data) else { fail identity.WireError.Kind }
+    assert value.len() == count.to_u64()
+    assert std.bytes.eq(data, std.bytes.of_str(value))
+    value
+}
+
+/// Reject alternate spellings rather than changing the meaning of a signed-off URL.
+priv fn url(mut r: std.bytes.Reader) -> address.Address fails { identity.WireError } {
+    let input = text(mut r, address.URL_BYTES_MAX)?
+    let .Ok(value) = try address.parse(input) else { fail identity.WireError.Kind }
+    if value.href() != input { fail identity.WireError.Kind }
+    assert input.starts_with(value.scheme())
+    assert input.len() > value.scheme().len()
+    value
+}
+
+/// All route fields except the optional opaque generation reserve zero.
+priv fn generation(mut r: std.bytes.Reader) -> u64
+    fails { identity.WireError }
+    ensures { result => result != 0 }
+{
+    let before = r.pos()
+    let raw = r.u64_be() ?? fail identity.WireError.Truncated
+    if raw == 0 { fail identity.WireError.Kind }
+    assert r.pos() == before + 8
+    raw
+}
+
+/// The outer frame and the message must both consume their entire input.
+pub fn decode(bytes: [u8]) -> Message fails { identity.WireError } {
+    // Refuse an oversized URL even before identity.decode copies the bounded payload.
+    // Offsets include the eight-byte identity header and the kind-specific route.
+    if bytes.len >= 8 {
+        let offset: u64 = match std.bytes.load_u16_be(bytes, 2) {
+            1 => 26
+            2 => 32
+            3 | 4 => 40
+            5 => 16
+            6 => 0
+            _ => fail identity.WireError.Kind
+        }
+        if offset != 0 && bytes.len >= offset + 4 {
+            let declared = std.bytes.load_u32_be(bytes, offset)
+            if declared.to_u64() > address.URL_BYTES_MAX { fail identity.WireError.Limit }
+        }
+    }
+    let f = identity.decode(bytes, PAYLOAD_BYTES_MAX)?
+    let r = std.bytes.Reader.new(f.payload)
+    assert r.remaining() == f.payload.len()
+    let value = read_message(f.kind, mut r)?
+    if !r.is_empty() { fail identity.WireError.Trailing }
+    assert r.pos() == f.payload.len()
+    assert r.pos() + 8 == bytes.len
+    value
+}
+
+/// Dispatch only defined tags and validate discriminants before indexing.
+priv fn read_message(kind: u16, mut r: std.bytes.Reader) -> Message
+    fails { identity.WireError }
+    requires r.pos() == 0
+    requires kind != 0
+{
+    if kind > 6 { fail identity.WireError.Kind }
+    let raw = generation(mut r)?
+    if kind == 6 {
+        let nav_id = identity.NavigationId.from_raw(raw) ?? fail identity.WireError.Kind
+        let tag = r.u8() ?? fail identity.WireError.Truncated
+        if tag >= 6 { fail identity.WireError.Kind }
+        return .Cancel { nav_id, reason: REASONS[tag.to_u64()] }
+    }
+    if kind == 5 {
+        let doc_id = identity.DocumentId.from_raw(raw) ?? fail identity.WireError.Kind
+        let target = url(mut r)?
+        let origin_serialized = text(mut r, address.URL_BYTES_MAX)?
+        let title = text(mut r, TEXT_BYTES_MAX)?
+        return .History(HistoryEntry { url: target, doc_id, origin_serialized, title })
+    }
+    let first = identity.FrameId.from_raw(raw) ?? fail identity.WireError.Kind
+    let frame = first
+    if kind >= 3 {
+        frame = identity.FrameId.from_raw(generation(mut r)?) ?? fail identity.WireError.Kind
+    }
+    let nav_id = identity.NavigationId.from_raw(generation(mut r)?) ?? fail identity.WireError.Kind
+    if kind == 1 {
+        let user = r.u8() ?? fail identity.WireError.Truncated
+        let replace = r.u8() ?? fail identity.WireError.Truncated
+        if user > 1 || replace > 1 { fail identity.WireError.Kind }
+        return .NavigationRequest(Request {
+            frame, nav_id, url: url(mut r)?, user_initiated: user == 1, replace: replace == 1
+        })
+    }
+    if kind == 2 {
+        let request_id = identity.RequestId.from_raw(generation(mut r)?) ??
+            fail identity.WireError.Kind
+        return .Redirect(RedirectHop { frame, nav_id, request_id, next_url: url(mut r)? })
+    }
+    let doc_id = identity.DocumentId.from_raw(generation(mut r)?) ?? fail identity.WireError.Kind
+    let ready = ReadyAck {
+        sender: SenderId { endpoint: first }, frame, nav_id, doc_id, final_url: url(mut r)?
+    }
+    if kind == 3 { return .Ready(ready) }
+    let opaque_id = identity.OriginId.from_raw(r.u64_be() ?? fail identity.WireError.Truncated)
+    let origin_serialized = text(mut r, address.URL_BYTES_MAX)?
+    .Commit(CommitEvent { ready, opaque_id, origin_serialized })
+}

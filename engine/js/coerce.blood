@@ -1,0 +1,165 @@
+/// Primitive conversions and comparisons from ECMA-262 sections 7.1 and 7.2.
+namespace js
+
+/// Trim the WhiteSpace and LineTerminator set before interpreting a numeric string.
+priv fn space(unit: u16) -> bool {
+    (unit >= 9 && unit <= 13) || unit == 32 || unit == 160 || unit == 0x1680 ||
+        (unit >= 0x2000 && unit <= 0x200a) || unit == 0x2028 || unit == 0x2029 ||
+        unit == 0x202f || unit == 0x205f || unit == 0x3000 || unit == 0xfeff
+}
+
+/// Keep empty strings distinct from malformed numeric strings.
+priv fn trimmed(units: Vec<u16>) -> Vec<u16> {
+    let first: u64 = 0
+    let end = units.len()
+    // Ends: first increases up to end.
+    while first < end && space(units[first]) { first += 1 }
+    // Ends: end decreases down to first.
+    while first < end && space(units[end - 1]) { end -= 1 }
+    assert first <= end
+    assert end <= units.len()
+    units.slice(first, end)
+}
+
+/// Only unsigned non-decimal prefixes are permitted; invalid conversions yield NaN.
+priv fn string_number(units: Vec<u16>) -> f64 {
+    let s = std.utf16.utf16_to_utf8_lossy(trimmed(units))
+    if s.is_empty() { return 0.0 }
+    if s.contains("_") { return std.f64.NAN }
+    let minus = s.starts_with("-")
+    let at: u64 = if minus || s.starts_with("+") { 1 } else { 0 }
+    assert at <= s.len()
+    assert s.is_char_boundary(at)
+    let n: f64 = if s[at..] == "Infinity" { std.f64.INFINITY } else {
+        if at == 1 && peek(s, at) == '0' && initial(peek(s, at + 1)) {
+            if !s[at..].starts_with("0e") && !s[at..].starts_with("0E") { return std.f64.NAN }
+        }
+        let x = numeric(s, mut at, false) ?? return std.f64.NAN
+        if at != s.len() { return std.f64.NAN }
+        x
+    }
+    if minus { -n } else { n }
+}
+
+/// ToNumber after the interpreter has completed any guest primitive conversion.
+priv fn number(v: Value) -> f64 {
+    if v is .Number { value } { return value }
+    if v is .Null { return 0.0 }
+    if v is .Boolean { value } { return if value { 1.0 } else { 0.0 } }
+    if v is .Text { units } { return string_number(units) }
+    std.f64.NAN
+}
+
+/// ToUint32 performs modulo after truncation, before any narrowing cast.
+priv fn uint32(x: f64) -> u64 {
+    if !x.is_finite() { return 0 }
+    let reduced = x.trunc().rem_euclid(4294967296.0)
+    assert reduced >= 0.0
+    assert reduced < 4294967296.0
+    reduced.to_u64()
+}
+
+/// Interpret the low word as a two's complement integer without overflowing i32.
+priv fn signed(bits: u64) -> f64 {
+    let low = bits & 0xffffffff
+    if low >= 2147483648 { low.to_f64() - 4294967296.0 } else { low.to_f64() }
+}
+
+/// SameValueZero and SameValue agree on NaNs but differ on the sign of zero.
+priv fn same(a: Value, b: Value, zero: bool) -> bool {
+    if a is .Number { value: x } {
+        let .Number { value: y } = b else { return false }
+        if x.is_nan() { return y.is_nan() }
+        if !zero && x == 0.0 { return x.to_bits() == y.to_bits() }
+        return x == y
+    }
+    a == b
+}
+
+/// Null and undefined form a separate equivalence class for abstract equality.
+priv fn equal(a: Value, b: Value, strict: bool) -> bool {
+    if a is .Number { value: x } {
+        if b is .Number { value: y } { return x == y }
+        if x.is_nan() { return false }
+    }
+    if a == b { return true }
+    if strict { return false }
+    if a is .Null || a is .Undefined { return b is .Null || b is .Undefined }
+    if b is .Null || b is .Undefined { return false }
+    if a is .Text { .. } && b is .Text { .. } { return false }
+    number(a) == number(b)
+}
+
+/// JS compares strings by UTF-16 code units, including unpaired surrogates.
+priv fn compare(a: Value, b: Value, op: Binary) -> bool {
+    if a is .Text { units: left } {
+        if b is .Text { units: right } {
+            let x = left.len()
+            let y = right.len()
+            for i in 0..x {
+                if i == y { break }
+                if left[i] != right[i] {
+                    x = left[i].to_u64()
+                    y = right[i].to_u64()
+                    break
+                }
+            }
+            return match op { .Lt => x < y, .Gt => x > y, .Le => x <= y, _ => x >= y }
+        }
+    }
+    let x = number(a)
+    let y = number(b)
+    if x.is_nan() || y.is_nan() { return false }
+    match op { .Lt => x < y, .Gt => x > y, .Le => x <= y, _ => x >= y }
+}
+
+/// Evaluate numeric operators only after both operand expressions have completed.
+priv fn arithmetic(x: f64, y: f64, op: Binary) -> f64 {
+    match op {
+        .Add => return x + y
+        .Sub => return x - y
+        .Mul => return x * y
+        .Div => return x / y
+        .Rem => return x % y
+        .Pow => return if x.abs() == 1.0 && !y.is_finite() { std.f64.NAN } else { x.pow(y) }
+        _ => {}
+    }
+    let a = uint32(x)
+    let b = uint32(y)
+    let shift = b & 31
+    assert shift < 32
+    assert a <= 0xffffffff
+    match op {
+        .And => signed(a & b)
+        .Or => signed(a | b)
+        .Xor => signed(a ^ b)
+        .Shl => signed(a << shift)
+        .Ushr => (a >> shift).to_f64()
+        _ => (signed(a).to_i64() >> shift.to_i64()).to_f64()
+    }
+}
+
+/// Typeof returns stable language names, including the historical null result.
+priv fn category(v: Value) -> str {
+    match v {
+        .Undefined => "undefined"
+        .Boolean { .. } => "boolean"
+        .Text { .. } => "string"
+        .Number { .. } => "number"
+        .Function { .. } | .Native { .. } | .Builtin { .. } => "function"
+        _ => "object"
+    }
+}
+
+/// Unary operations on evaluated values. Reference operations have separate bytecodes.
+priv fn unary(v: Value, op: Unary) -> Value {
+    match op {
+        .Type => .Text { units: std.utf16.utf8_to_utf16(category(v)) }
+        .Not => .Boolean { value: !truthy(v) }
+        .Void => .Undefined
+        .Delete => .Boolean { value: true }
+        .Negative => .Number { value: -number(v) }
+        .Invert => .Number { value: signed(uint32(number(v)) ^ 0xffffffff) }
+        .Positive => .Number { value: number(v) }
+    }
+}

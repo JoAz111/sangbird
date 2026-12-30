@@ -1,0 +1,243 @@
+/// Cra d0fc6914 SpaceGradientTests.swift and ArcThreeColourTests.swift (MIT, see NOTICE.md).
+namespace shell
+
+test "gradient starts at top left and flattens at the measured reach" {
+    let w = 1728.0
+    let h = 1084.0
+    assert position(0.0, 0.0, w, h) == 0.0
+    assert position(w, h, w, h) == 1.0
+    let a = position(600.0, 200.0, w, h)
+    let b = position(200.0, 600.0, w, h)
+    assert (a - b).abs() < 1e-12
+    assert (position(w, 0.0, w, h) - 0.809).abs() < 0.01
+    assert (position(0.0, h, w, h) - 0.507).abs() < 0.01
+    let end = 0.76 * (w + h) / 2.0
+    assert position(end, end, w, h) == 1.0
+    assert position(end - 50.0, end - 50.0, w, h) < 1.0
+    let big = position(400.0, 300.0, 1600.0, 1000.0)
+    let small = position(200.0, 150.0, 800.0, 500.0)
+    assert (big - small).abs() < 1e-12
+    let line = axis(927.0, 531.0)
+    assert line.start.x == 0.0
+    assert line.start.y == 0.0
+    assert (line.end.x - line.end.y).abs() < 1e-12
+}
+
+test "unit space projection preserves the point space angle across aspect ratios" {
+    let frames: Vec<(f64, f64)> = [
+        (1728.0, 1084.0), (927.0, 1069.0), (500.0, 500.0), (300.0, 900.0)
+    ]
+    for (w, h) in frames {
+        let e = unit_end(w, h)
+        let n = e.x * e.x + e.y * e.y
+        for (x, y) in [(0.0f64, 0.0f64), (w, 0.0), (0.0, h), (w * 0.3, h * 0.6), (w, h)] {
+            let layer = ((x / w * e.x + y / h * e.y) / n).max(0.0).min(1.0)
+            assert (layer - position(x, y, w, h)).abs() < 1e-9
+        }
+    }
+}
+
+/// Compare bits so signed zero also survives the endpoint bypass.
+priv fn exact_stop(got: Rgba, want: Rgba) {
+    assert got.r.to_bits() == want.r.to_bits()
+    assert got.g.to_bits() == want.g.to_bits()
+    assert got.b.to_bits() == want.b.to_bits()
+    assert got.a.to_bits() == want.a.to_bits()
+}
+
+/// Keep Cra's tolerance for the measured end colors.
+priv fn near_stop(got: Rgba, want: Rgba) {
+    assert (got.r - want.r).abs() < 1e-6
+    assert (got.g - want.g).abs() < 1e-6
+    assert (got.b - want.b).abs() < 1e-6
+}
+
+/// Test all channels, including the separately interpolated alpha.
+priv fn check_finite(c: Rgba) {
+    assert c.r.is_finite()
+    assert c.g.is_finite()
+    assert c.b.is_finite()
+    assert c.a.is_finite()
+}
+
+test "Oklab keeps red longer and raises green early on the way to teal" {
+    let red = Rgba { r: 242.0 / 255.0, g: 144.0 / 255.0, b: 149.0 / 255.0 }
+    let teal = Rgba { r: 127.0 / 255.0, g: 223.0 / 255.0, b: 217.0 / 255.0 }
+    let mid = mix(red, teal, 0.5)
+    assert mid.r * 255.0 > (242.0 + 127.0) / 2.0 + 2.0
+    assert mid.g * 255.0 > (144.0 + 223.0) / 2.0 + 1.0
+    let q1 = mix(red, teal, 0.25).r
+    let q3 = mix(red, teal, 0.75).r
+    assert red.r - q1 < q3 - teal.r
+    exact_stop(mix(red, teal, 0.0), red)
+    near_stop(mix(red, teal, 1.0), teal)
+}
+
+test "five samples across three stops interpolate alpha directly" {
+    let a = Rgba { r: 1.0, g: 0.0, b: 0.0, a: 0.4 }
+    let b = Rgba { r: 0.0, g: 1.0, b: 0.0, a: 0.6 }
+    let c = Rgba { r: 0.0, g: 0.0, b: 1.0, a: 0.8 }
+    let s = samples([a, b, c], 5)
+    assert s.len() == 5
+    exact_stop(s[0], a)
+    assert (s[2].g - 1.0).abs() < 1e-6
+    assert (s[4].b - 1.0).abs() < 1e-6
+    assert (s[1].a - 0.5).abs() < 1e-9
+    assert (s[3].a - 0.7).abs() < 1e-9
+    exact_stop(color([a], 0.7), a)
+    assert samples([a], 0).len() == 2
+    assert color([], 0.5).a == 0.0
+}
+
+test "extended sRGB channels survive Oklab mixing" {
+    let a = Rgba { r: 1.09, g: -0.06, b: 0.12 }
+    let b = Rgba { r: 0.92, g: -0.08, b: 0.35 }
+    let mid = mix(a, b, 0.5)
+    check_finite(mid)
+    assert mid.r > 1.0
+    assert mid.g < 0.0
+    near_stop(mix(a, b, 1.0), b)
+    for sample in samples([a, b], 5) {
+        check_finite(sample)
+        assert sample.g < 0.0
+    }
+}
+
+/// All finite bit patterns remain reachable; replace special exponents with a finite extreme.
+priv fn finite_draw(mut t: std.Tape) -> f64 {
+    let value = std.f64.from_bits(t.pick_any())
+    if value.is_finite() { value } else { std.f64.MAX.copysign(value) }
+}
+
+/// Draw alpha independently to exercise opposite signs and overflow in differences.
+priv fn random_stop(mut t: std.Tape) -> Rgba {
+    Rgba {
+        r: finite_draw(mut t), g: finite_draw(mut t)
+        b: finite_draw(mut t), a: finite_draw(mut t)
+    }
+}
+
+test "finite stop interpolation and exact endpoints" (seed: u64, mut t: std.Tape) {
+    let a = random_stop(mut t)
+    let b = random_stop(mut t)
+    let stops: Vec<Rgba> = [a, random_stop(mut t), b]
+    for k in [finite_draw(mut t), t.pick(65536).to_f64() / 65536.0, 0.5] {
+        check_finite(mix(a, b, k))
+        check_finite(color(stops, k))
+    }
+    exact_stop(mix(a, b, 0.0), a)
+    exact_stop(mix(a, b, 1.0), b)
+    exact_stop(color(stops, 0.0), a)
+    exact_stop(color(stops, 1.0), b)
+}
+
+test "largest finite channels and opposite alpha extremes" {
+    let high = std.f64.MAX
+    let a = Rgba { r: high, g: -high, b: high, a: high }
+    let b = Rgba { r: -high, g: high, b: -high, a: -high }
+    check_finite(mix(a, b, 0.25))
+    check_finite(color([a, b], 0.75))
+    assert mix(a, b, 0.5).a == 0.0
+}
+
+test "nine vertical stops follow the fitted third color curve" {
+    assert overlay_opacity(0.0) == 0.0
+    assert (overlay_opacity(1.0) - 0.92).abs() < 1e-9
+    let ramp = overlay_opacities(9)
+    assert ramp.len() == 9
+    assert ramp[0] == 0.0
+    for i in 1..9 { assert ramp[i - 1] < ramp[i] }
+    for i in 0..64 {
+        let t = i.to_f64() / 63.0
+        let p = t * 8.0
+        let k = if p >= 7.0 { 7u64 } else { p.to_u64() }
+        let straight = ramp[k] + (ramp[k + 1] - ramp[k]) * (p - k.to_f64())
+        assert (straight - overlay_opacity(t)).abs() < 0.015 || t < 1.0 / 8.0
+    }
+}
+
+test "translucent bases keep the relative overlay contribution" {
+    for t in [0.25f64, 0.5, 1.0] {
+        let r = overlay_opacity(t)
+        assert (overlay_layer_opacity(t, 1.0) - r).abs() < 1e-12
+        for a in [0.3f64, 0.5, 0.8] {
+            let b = overlay_layer_opacity(t, a)
+            assert (b / (a * (1.0 - b)) - r / (1.0 - r)).abs() < 1e-9
+            assert b <= r
+        }
+    }
+    assert overlay_layer_opacity(0.0, 0.5) == 0.0
+}
+
+test "only the third editor color becomes an overlay" {
+    let three = layers(["#F5A3C7", "#8EE07A", "#4FD1C5"])
+    assert three.base == ["#F5A3C7", "#8EE07A"]
+    assert three.overlay == .Some("#4FD1C5")
+    let two = layers(["#F5A3C7", "#4FD1C5"])
+    assert two.base == ["#F5A3C7", "#4FD1C5"]
+    assert two.overlay == .None
+    let one = layers(["#F5A3C7"])
+    assert one.base == ["#F5A3C7"]
+    assert one.overlay == .None
+}
+
+/// Decode the capture's three bytes without involving a theme parser.
+priv fn pixel_rgb(rgb: u64) -> Rgba {
+    Rgba {
+        r: (rgb >> 16).to_f64() / 255.0
+        g: ((rgb >> 8) & 255).to_f64() / 255.0
+        b: (rgb & 255).to_f64() / 255.0
+    }
+}
+
+test "green overlay fits 64 Arc pixels outside the command bar shadow" {
+    // Cra Fixtures/arc-three-colours-samples.txt: y, duo, tri excluding y=360 and 740.
+    let points: Vec<(u64, u64, u64)> = [
+        (40, 0xcc8b98, 0xcb9397), (40, 0xc18fa5, 0xc096a3),
+        (40, 0xb68faf, 0xb596ae), (40, 0xab8fb9, 0xaa96b7),
+        (40, 0x9f8ec3, 0x9e95c1), (40, 0x938bcc, 0x9393ca),
+        (40, 0x8b88d2, 0x8b90d0), (120, 0xc78d9e, 0xc3a09b),
+        (120, 0xbc8faa, 0xb8a2a6), (120, 0xb08fb4, 0xaea2b0),
+        (120, 0xa58fbe, 0xa3a2ba), (120, 0x998dc7, 0x98a0c3),
+        (120, 0x8d88d0, 0x8c9fcc), (120, 0x8485d6, 0x869dd1),
+        (200, 0xc18fa4, 0xbcab9e), (200, 0xb78faf, 0xb1aba8),
+        (200, 0xab8fb9, 0xa7abb2), (200, 0x9f8ec3, 0x9dabbb),
+        (200, 0x938bcc, 0x93a9c4), (200, 0x8586d5, 0x88a7cd),
+        (200, 0x7d81db, 0x82a6d2), (280, 0xbb8fa9, 0xb4b3a0),
+        (280, 0xb08fb4, 0xaab3aa), (280, 0xa58fbd, 0xa1b3b3),
+        (280, 0x998dc7, 0x97b2bc), (280, 0x8d88d0, 0x8eb1c5),
+        (280, 0x7f83d9, 0x84afce), (280, 0x757ddf, 0x7faed3),
+        (440, 0x737ad6, 0x7eb6c2), (440, 0x6e78e2, 0x81bcce),
+        (440, 0x616ee7, 0x7dbbd2), (520, 0x6a73d8, 0x7cbac0),
+        (520, 0x636fe6, 0x80c2cd), (520, 0x535eeb, 0x7ec1d1),
+        (600, 0x606bdc, 0x7cbfbf), (600, 0x545eeb, 0x81c7cc),
+        (600, 0x525deb, 0x81c7cc), (680, 0x535ee1, 0x7ec5bf),
+        (680, 0x535deb, 0x82cdc7), (680, 0x525deb, 0x82cdc7),
+        (760, 0x515be8, 0x83d1bf), (760, 0x535deb, 0x84d3c1),
+        (760, 0x525deb, 0x84d3c1), (840, 0x525ceb, 0x86d8bb),
+        (840, 0x535deb, 0x86d8bb), (840, 0x525deb, 0x86d7bb),
+        (920, 0x525ceb, 0x88dcb5), (920, 0x535deb, 0x88dcb5),
+        (920, 0x525deb, 0x88dcb5), (980, 0x525ceb, 0x89e0af),
+        (980, 0x525deb, 0x89e0af), (980, 0x535ceb, 0x89e0af),
+        (820, 0x938ac9, 0x91d7a3), (820, 0x8786d2, 0x8dd6a9),
+        (820, 0x797edb, 0x89d6b0), (820, 0x6672e3, 0x87d5b6),
+        (900, 0x8f89cf, 0x90dda2), (900, 0x8184d8, 0x8ddca8),
+        (900, 0x717be0, 0x8adcaf), (900, 0x5a67e9, 0x88dbb5),
+        (980, 0x8887d3, 0x8fe19f), (980, 0x7a80dc, 0x8ce1a5),
+        (980, 0x6874e5, 0x8ae0ab), (980, 0x525ceb, 0x89e0af)
+    ]
+    assert points.len() == 64
+    let green = pixel_rgb(0x94f9a8)
+    let squares = 0.0
+    let worst: f64 = 0.0
+    for (y, duo, tri) in points {
+        let c = composite(pixel_rgb(duo), green, y.to_f64() / 1084.0)
+        let p = pixel_rgb(tri)
+        for d in [c.r - p.r, c.g - p.g, c.b - p.b] {
+            squares += d * d
+            worst = worst.max(d.abs())
+        }
+    }
+    assert (squares / (points.len() * 3).to_f64()).sqrt() * 255.0 < 5.0
+    assert worst * 255.0 < 16.0
+}

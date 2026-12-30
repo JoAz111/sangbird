@@ -1,0 +1,355 @@
+/// CSS2 §9.4.2, §10.8 and CSS Text 3 §4 (csswg-drafts a4b56897).
+/// Flatten transparent inline ancestors for line construction, retaining DOM style owners.
+namespace layout
+
+/// All descendants of a flattened span participate directly in its block's line builder.
+priv fn grouping(mut items: Vec<Item>, n: u64) -> Vec<Vec<u64>> {
+    let children: Vec<Vec<u64>> = Vec.filled(n + 1, [])
+    for i in 0..n {
+        if items[i].skip || items[i].absolute { continue }
+        let p = items[i].parent
+        assert p == n || p < i
+        if items[p].flatten { items[i].parent = items[p].parent }
+        if items[i].floating {
+            let owner = items[i].parent
+            items[owner].has_floats = true
+        }
+        assert !items[items[i].parent].flatten
+        children[items[i].parent].push(i)
+    }
+    children
+}
+
+/// One item per contiguous style run on a line, or one atomic inline box.
+priv struct Piece {
+    face: u64 = 0, bold: bool = false, angle: i64 = 0
+    join: i64 = 0
+    units: i64 = 0, joined: i64 = 0
+    ink_baseline: i64 = 0
+    align_top: bool = false
+    align_bottom: bool = false
+    id: u64
+    x: i64 = 0
+    width: i64
+    ascent: i64
+    height: i64
+    text: str = ""
+}
+
+priv struct Row {
+    strut_ascent: i64 = 0, strut_descent: i64 = 0
+    parent_size: i64 = 0
+    baseline: Option<i64> = .None
+    floats: Floats = Floats {}
+    origin: i64 = 0
+    full: i64 = 0
+    inset: i64 = 0
+    remaining: u64
+    limit: i64
+    align: str
+    used: i64 = 0
+    top: i64 = 0
+    widest: i64 = 0
+    gap: i64 = 0
+    wrap: bool = true
+    pieces: Vec<Piece> = []
+    word: Vec<Piece> = []
+    word_width: i64 = 0
+}
+
+/// The bitmap face has seven ink rows and one bearing row. Normal adds two leading rows.
+priv fn metrics(s: style.Computed, id: u64) -> Piece {
+    let value = style.get(s, "line-height")
+    let size = s.font_size.to_i64()
+    let height = web_text.line_height_px(s.font_size).to_i64()
+    if value.unit == "" { height = std.num.min(LIMIT, value.amount * size / 1000) }
+    if value.unit == "px" { height = value.amount / 1000 }
+    assert size <= 2048
+    assert height >= 0
+    Piece { id, width: 0, height, ascent: std.num.min(height, (size * 7 + 7) / 8) }
+}
+
+/// CSS2 §10.8.1. Resolve baseline-relative shifts now; line-relative alignments
+/// require the final extent of all the other participants.
+priv fn align_piece(mut piece: Piece, s: style.Computed, parent_size: i64) {
+    let v = style.get(s, "vertical-align")
+    let u = v.unit
+    let parent_ascent = (parent_size * 7 + 7) / 8
+    assert parent_size <= style.FONT_PX_MAX.to_i64()
+    assert piece.height >= 0
+    if u == "top" { piece.align_top = true }
+    else if u == "bottom" { piece.align_bottom = true }
+    else if u == "middle" { piece.ascent = piece.height / 2 + parent_size / 4 }
+    else if u == "text-top" { piece.ascent = parent_ascent }
+    else if u == "text-bottom" { piece.ascent = piece.height - parent_size + parent_ascent }
+    else if u == "sub" { piece.ascent -= parent_size / 5 }
+    else if u == "super" { piece.ascent += parent_size / 3 }
+    else if u == "px" { piece.ascent += v.amount / 1000 }
+    else if u == "%" { piece.ascent += metrics(s, piece.id).height * v.amount / 100000 }
+}
+
+/// Align the completed line around its shared baseline, then commit immutable run origins.
+priv fn finish_row(mut row: Row, mut items: Vec<Item>, mut text: Vec<Vec<web_text.Line>>,
+    strut: Piece) {
+    let ascent = std.num.max(row.strut_ascent,strut.ascent)
+    let descent = std.num.max(row.strut_descent,strut.height - strut.ascent)
+    let aligned: i64 = 0
+    for piece in row.pieces {
+        if piece.align_top || piece.align_bottom {
+            aligned = std.num.max(aligned, piece.height)
+            continue
+        }
+        ascent = std.num.max(ascent, piece.ascent)
+        descent = std.num.max(descent, piece.height - piece.ascent)
+    }
+    descent = std.num.max(descent, aligned - ascent)
+    let shift: i64 = 0
+    if row.align == "center" { shift = (row.limit - row.used) / 2 }
+    if row.align == "right" || row.align == "end" { shift = row.limit - row.used }
+    for piece in row.pieces {
+        let i = piece.id
+        let fixed = row.inset*UNIT + shift + piece.x
+        let left = (fixed.to_f64()/65536.0).floor().to_i64()
+        assert fixed >= left*UNIT
+        assert fixed-left*UNIT < UNIT
+        let width = (piece.width+65535)/UNIT
+        let top = row.top + ascent - piece.ascent
+        if piece.align_top { top = row.top }
+        if piece.align_bottom { top = row.top + ascent + descent - piece.height }
+        assert top >= row.top
+        if items[i].anonymous {
+            if row.remaining == 0 { continue }
+            row.remaining -= 1
+            assert piece.width >= 0
+            text[i].push(web_text.Line {
+                left, top: .Some(top), width: width.to_u64(), height: piece.height.to_u64(),
+                face_id: piece.face, fraction: (fixed-left*UNIT).to_u64(),
+                baseline: piece.ink_baseline,
+                synthetic_bold: piece.bold, synthetic_angle: piece.angle,
+                text: piece.text.clone(),
+            })
+            let x = items[i].axes[0]
+            let y = items[i].axes[1]
+            items[i].axes[0].size = std.num.max(x.size, left + width)
+            items[i].axes[1].size = std.num.max(y.size, row.top + ascent + descent)
+        } else {
+            items[i].local_x = left + items[i].axes[0].before
+            items[i].local_y = top + items[i].axes[1].before
+        }
+    }
+    row.baseline = .Some(row.top + ascent)
+    row.top += ascent + descent
+    row.widest = std.num.max(row.widest, (row.used+65535)/UNIT)
+    row.pieces.clear()
+    row.used = 0
+    row.gap = 0
+}
+
+/// Defer a word until its last style run is known. A change of color never creates
+/// a break opportunity, even when the word spans multiple DOM text nodes.
+priv fn commit_word(mut row: Row, mut items: Vec<Item>, mut text: Vec<Vec<web_text.Line>>) {
+    if row.word.is_empty() { return }
+    let join = row.word[0].join
+    let extent = row.used + row.gap + row.word_width + join
+    if row.wrap && !row.pieces.is_empty() && extent > row.limit {
+        finish_row(mut row, mut items, mut text, Piece { id: 0, width: 0, height: 0, ascent: 0 })
+    }
+    if row.pieces.is_empty() {
+        row.gap = 0
+        join = 0
+        let (left, right, y) = opportunity(mut row.floats, row.origin + row.top,
+            row.full, (row.word_width+UNIT-1)/UNIT)
+        row.inset = left
+        row.limit = (right - left)*UNIT
+        row.top = y - row.origin
+    }
+    for part in row.word {
+        let last = row.pieces.len().saturating_sub(1)
+        if !row.pieces.is_empty() && row.pieces[last].id == part.id && items[part.id].anonymous
+            && row.pieces[last].face == part.face && (part.face == 0 ||
+            row.pieces[last].text.len()+part.text.len()+1 <= 4096) {
+            if row.gap > 0 { row.pieces[last].text.push(" ") }
+            row.pieces[last].text.push(part.text)
+            row.pieces[last].width += row.gap + part.width + join
+            row.pieces[last].units = part.joined
+        } else {
+            let piece = part.clone()
+            piece.x = row.used + row.gap + join
+            row.pieces.push(piece)
+        }
+        row.used += row.gap + part.width + join
+        join = 0
+        row.gap = 0
+    }
+    assert !row.pieces.is_empty()
+    row.word.clear()
+    row.word_width = 0
+}
+
+/// Collapse separators across DOM boundaries, suppress them at line edges, and preserve
+/// explicit breaks and spaces in preformatted modes. Scalar iteration keeps UTF-8 intact.
+priv fn words(mut row: Row, mut items: Vec<Item>, mut text: Vec<Vec<web_text.Line>>,
+    i: u64, source: str, s: style.Computed) {
+    let mode = style.get(s, "white-space").unit
+    let preserve = mode == "pre" || mode == "pre-wrap" || mode == "break-spaces"
+    let newline = preserve || mode == "pre-line"
+    let wrap = mode != "pre" && mode != "nowrap"
+    let step = web_text.advance_px(32, s.font_size).to_i64()*UNIT
+    let part = metrics(s, i)
+    align_piece(mut part, s, row.parent_size)
+    let at: u64 = 0
+    // Ends: consume one UTF-8 scalar per iteration, optionally folding CRLF into one break.
+    while at < source.len() {
+        let c = source.byte(at)
+        let d = std.text.decode_char(source, at)
+        at += d.len
+        if c == 13 && at < source.len() && source.byte(at) == 10 { at += 1 }
+        let hard = newline && (c == 10 || c == 13 || c == 12)
+        if hard || (!preserve && separator(c)) {
+            if !part.text.is_empty() { row.word.push(part.clone()) }
+            part.text = ""
+            part.width = 0
+            commit_word(mut row, mut items, mut text)
+            if hard { finish_row(mut row, mut items, mut text, part) }
+            else if row.gap == 0 { row.gap = step }
+            row.wrap = wrap
+            continue
+        }
+        if row.word.is_empty() && part.width == 0 { row.wrap = wrap }
+        let cells: i64 = if c == 9 { 8 } else { 1 }
+        if c == 9 { part.text.push("        ") }
+        else { std.text.push_scalar(mut part.text, d.c) }
+        part.width += step * cells
+        row.word_width += step * cells
+        if wrap && (c == 45 || separator(c)) {
+            row.word.push(part.clone())
+            part.text = ""
+            part.width = 0
+            commit_word(mut row, mut items, mut text)
+        }
+    }
+    assert at == source.len()
+    assert part.width >= 0
+    if !part.text.is_empty() { row.word.push(part) }
+}
+
+/// A replaced box or inline-block is an indivisible participant with its own margins.
+priv fn atomic(mut row: Row, mut items: Vec<Item>, mut text: Vec<Vec<web_text.Line>>, i: u64,
+    s: style.Computed) {
+    commit_word(mut row, mut items, mut text)
+    let x = items[i].axes[0]
+    let y = items[i].axes[1]
+    let width = (x.before + x.size + x.after)*UNIT
+    let height = std.num.max(0, y.before + y.size + y.after)
+    assert y.size >= 0
+    assert x.size >= 0
+    // CSS2 §10.8.1: visible inline-blocks use the last in-flow line box.
+    let ascent = height
+    if !items[i].clipped && items[i].baseline is .Some(last) {
+        ascent = y.before + y.start + last
+    }
+    let piece = Piece { id: i, width, height, ascent }
+    align_piece(mut piece, s, row.parent_size)
+    row.word.push(piece)
+    row.word_width = width
+    commit_word(mut row, mut items, mut text)
+}
+
+/// A span's hit rectangle encloses its laid-out children. Fold nested spans inside-out.
+priv fn bounds(mut items: Vec<Item>, ids: Vec<u64>, start: u64, end: u64,
+    text: Vec<Vec<web_text.Line>>) {
+    for k in start..end {
+        let i = ids[end - 1 - (k - start)]
+        let p = items[i].owner
+        if !items[p].flatten { continue }
+        let l = items[i].local_x
+        let t = items[i].local_y
+        let r = l + items[i].axes[0].size
+        let b = t + items[i].axes[1].size
+        if items[i].anonymous {
+            if text[i].is_empty() { continue }
+            l = text[i][0].left
+            t = text[i][0].top ?? 0
+            for line in text[i] { l = std.num.min(l, line.left) }
+        }
+        if items[p].axes[0].size > 0 {
+            r = std.num.max(r, items[p].local_x + items[p].axes[0].size)
+            b = std.num.max(b, items[p].local_y + items[p].axes[1].size)
+            l = std.num.min(l, items[p].local_x)
+            t = std.num.min(t, items[p].local_y)
+        }
+        assert p < i
+        items[p].local_x = l
+        items[p].local_y = t
+        items[p].axes[0].size = std.num.min(LIMIT, std.num.max(0, r - l))
+        items[p].axes[1].size = std.num.min(LIMIT, std.num.max(0, b - t))
+    }
+}
+
+/// A contiguous inline sequence advances the block cursor once, at its first member.
+priv fn compose(mut items: Vec<Item>, ids: Vec<u64>, doc: dom.Document,
+    styles: Vec<style.Computed>, mut text: Vec<Vec<web_text.Line>>, parent: u64,
+    mut remaining: u64, mut book: fonts.Book) {
+    let start: u64 = 0
+    let cursor = Cursor {}
+    let exclusions = items[parent].has_floats
+    let width = inner(items[parent].axes[0])
+    for end in 0..ids.len() + 1 {
+        if end < ids.len() && items[ids[end]].inline_level { continue }
+        if end > start {
+            let row = Row {
+                remaining,
+                parent_size: styles[parent].font_size.to_i64(),
+                limit: width*UNIT, full: width, floats: cursor.floats,
+                origin: cursor.y + cursor.line + cursor.previous.positive
+                    + cursor.previous.negative,
+                align: style.get(styles[parent], "text-align").unit,
+            }
+            if !book.faces.is_empty() {
+                let p = font_strut(mut book,styles[parent],parent)
+                if p.face != 0 {
+                    row.strut_ascent = p.ascent
+                    row.strut_descent = p.height-p.ascent
+                }
+            }
+            if items[parent].rtl {
+                if row.align == "start" { row.align = "right" }
+                else if row.align == "end" { row.align = "left" }
+            }
+            for k in start..end {
+                let i = ids[k]
+                items[i].shared = true
+                let owner = items[i].owner
+                if items[i].flatten {
+                    items[i].axes[0].size = 0
+                } else if items[i].hard_break {
+                    commit_word(mut row, mut items, mut text)
+                    finish_row(mut row, mut items, mut text, font_strut(mut book,styles[i],i))
+                    items[i].axes[0].size = 0
+                } else if items[i].anonymous {
+                    typeset(mut row,mut items,mut text,i,dom.data(doc,i),styles[owner],mut book)
+                } else { atomic(mut row, mut items, mut text, i, styles[i]) }
+            }
+            commit_word(mut row, mut items, mut text)
+            if !row.pieces.is_empty() {
+                let empty = Piece { id: 0, width: 0, height: 0, ascent: 0 }
+                finish_row(mut row, mut items, mut text, empty)
+            }
+            let first = ids[start]
+            remaining = row.remaining
+            items[first].first = true
+            items[first].group_width = row.widest
+            items[first].group_height = row.top
+            if row.baseline is .Some(last) {
+                items[first].baseline = .Some(last)
+            }
+            bounds(mut items, ids, start, end, text)
+            cursor.floats = row.floats
+            if exclusions { let _ = advance(mut cursor, items[first], width) }
+            assert row.top >= 0
+            assert row.widest >= 0
+        }
+        if exclusions && end < ids.len() { let _ = advance(mut cursor, items[ids[end]], width) }
+        start = end + 1
+    }
+}

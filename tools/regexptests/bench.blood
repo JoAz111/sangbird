@@ -1,0 +1,53 @@
+/// Offline execution benchmarks. Prepare both UTF-16 and bytecode before starting the clock.
+namespace regexptests
+
+/// Time one execution; report the outcome so a cutoff cannot masquerade as a miss.
+priv fn measure(label: str, pattern: str, text: str, steps: u64, threshold: u64)
+    needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, regexp.Error } {
+    let p = regexp.compile(std.utf16.utf8_to_utf16(pattern), "")?
+    let input = std.utf16.utf8_to_utf16(text)
+    let b = regexp.Budget { steps, bytes: 33554432, threshold }
+    let then = std.sys.Clock.now()
+    let result = regexp.exec(p, input, 0, mut b)
+    let ns = std.sys.Clock.now() - then
+    let rate = text.len() * 1000000 / std.num.max(1u64, ns)
+    let status = match result {
+        .Hit(r) => "${r[0].0}:${r[0].1}"
+        .Miss => "miss"
+        .Exhausted => "exhausted"
+    }
+    let msg = "$label ${text.len()} $status $ns ns $rate kB/s ${steps - b.steps} steps"
+    std.sys.Stdio.write_out("$msg switched=${b.switched}\n")?
+}
+
+/// Produce exactly n ASCII bytes with a known suffix.
+priv fn fixture(n: u64, c: str, end: str) -> str {
+    let text = ""
+    let block = ""
+    for _ in 0..1000 { block.push(c) }
+    for _ in 0..((n - end.len()) / 1000) { text.push(block) }
+    for _ in 0..((n - end.len()) % 1000) { text.push(c) }
+    text.push(end)
+    assert text.len() == n
+    text
+}
+
+/// Compare a fixed search workload and adversarial repeated prefixes with a failing suffix.
+priv fn bench() needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, regexp.Error } {
+    let words =
+        "ant|bat|cat|dog|elk|fox|gnu|hen|ibis|jay|kite|lion|mole|newt|owl|pig|rat|seal|yak|zebra"
+    for (label, src, c, end) in [("literal", "zebra", "~", "zebra"),
+        ("class", "[a-z]+", "a", ""), ("email", "[a-z]+@[a-z]+\\.[a-z]+", "~", "a@b.co"),
+        ("words", words, "~", "zebra"), ("absent", "zebra", "~", "")] {
+        let text = fixture(10000000, c, end)
+        for _ in 0..3 { measure(label, src, text, 100000000, 1024)? }
+    }
+    for src in ["(a+)+$", "(a|aa)+$", "(.*)*x", "(?=(a+)+$)a+"] {
+        for n in [250000u64, 500000, 1000000] {
+            measure(src, src, fixture(n, "a", "!"), 200000, 1024)?
+        }
+        for threshold in [1024u64, regexp.NONE] {
+            measure(src, src, fixture(200, "a", "!"), 200000, threshold)?
+        }
+    }
+}

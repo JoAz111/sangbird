@@ -1,0 +1,203 @@
+/// Static WPT reftests. Each row identifies one test, regardless of reference count.
+namespace csstests
+
+priv struct Results {
+    passed: u64 = 0
+    failed: u64 = 0
+    blank: u64 = 0
+    skipped: u64 = 0
+    rows: str = ""
+    passes: str = ""
+    counts: str = ""
+}
+
+/// Only descend through directories; the root argument is trusted, the tree is not.
+priv fn files(root: str, folder: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let paths: Vec<str> = []
+    let pending: Vec<str> = [folder.clone()]
+    let bad = std.sys.io(.Invalid, folder)
+    let parent = root.clone()
+    for part in folder.split("/") {
+        if part == ".." || part == "." || part.is_empty() { fail bad }
+        parent.push("/$part")
+        if std.sys.Fs.lstat(parent)?.kind != .Dir { fail bad }
+    }
+    for _ in 0..8192 {
+        let dir = pending.pop() ?? break
+        if std.sys.Fs.lstat("$root/$dir")?.kind != .Dir { fail bad }
+        for e in std.sys.Fs.list("$root/$dir")? {
+            let path = "$dir/${e.name}"
+            if path.len() > 1024 || path.contains("\n") || path.contains("\t") { fail bad }
+            if e.kind == .Dir { pending.push(path) }
+            else if e.kind == .File && (path.ends_with(".xht") || path.ends_with(".html")
+                || path.ends_with(".htm") || path.ends_with(".xhtml")) { paths.push(path) }
+            if paths.len() > 50000 || pending.len() > 8192 { fail bad }
+        }
+    }
+    if !pending.is_empty() || paths.is_empty() { fail bad }
+    paths.sort()
+    paths
+}
+
+/// A URL-qualified tolerance overrides the unqualified one.
+priv fn tolerance(specs: Vec<str>, href: str) -> str {
+    let fallback = ""
+    for spec in specs {
+        if spec.starts_with("$href:") { return spec[href.len() + 1..].trim().clone() }
+        if !spec.contains(":") { fallback = spec.clone() }
+    }
+    fallback
+}
+
+/// WPT: any positive reference and every negative reference must succeed.
+priv fn compare(root: str, path: str, mut sample: Input) -> str needs { std.sys.Fs } {
+    if sample.links.is_empty() && sample.skip != "testharness" &&
+        sample.skip != "interaction" && sample.skip != "print" { return "" }
+    if !sample.skip.is_empty() { return "skip:${sample.skip}" }
+    if sample.links.len() > 32 { return "skip:reference-limit" }
+    resources(root, path, mut sample)
+    if !sample.skip.is_empty() { return "skip:${sample.skip}" }
+    let actual = render(root,sample) ?? return "fail:render"
+    let positive = false
+    let matched = false
+    let blank = false
+    let violated = false
+    for link in sample.links {
+        let target = local(path, link.href) ?? return "skip:reference-url"
+        let reference = document(root, target) ?? return "skip:reference-input"
+        resources(root, target, mut reference)
+        if !reference.skip.is_empty() { return "skip:${reference.skip}" }
+        for key in reference.unsupported {
+            if sample.unsupported.len() >= 128 { break }
+            if !sample.unsupported.contains(key) { sample.unsupported.push(key.clone()) }
+        }
+        let expected = render(root,reference) ?? return "fail:reference-render"
+        let d = difference(actual, expected)
+        let spec = tolerance(sample.fuzzy, link.href)
+        let same = equivalent(d, spec) ?? return "skip:fuzzy"
+        if !link.mismatch { positive = true }
+        if d.blank { blank = true }
+        else if link.mismatch && same { violated = true }
+        else if !link.mismatch && same { matched = true }
+    }
+    if blank { return "both-blank" }
+    if !sample.unsupported.is_empty() { return "fail:unsupported" }
+    if violated || (positive && !matched) { return "fail:pixels" }
+    "pass"
+}
+
+/// Keep explicit reasons in the detail report. Reference-only pages are not tests.
+priv fn cohort(root: str, folder: str, mut out: Results)
+    needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let n = Results {}
+    for path in files(root, folder)? {
+        let status = "skip:input"
+        let ignored = ""
+        if document(root, path) is .Some(input) {
+            status = compare(root, path, mut input)
+            ignored = std.text.join(input.unsupported, ",").replace("\n", " ").replace("\t", " ")
+        }
+        if status.is_empty() { continue }
+        if status == "pass" {
+            n.passed += 1
+            out.passes.push("$path\n")
+        }
+        else if status == "both-blank" { n.blank += 1 }
+        else if status.starts_with("skip:") { n.skipped += 1 }
+        else { n.failed += 1 }
+        out.rows.push("$path\t$status\t$ignored\n")
+    }
+    out.passed += n.passed
+    out.failed += n.failed
+    out.skipped += n.skipped
+    out.blank += n.blank
+    let row = "$folder ${n.passed} ${n.failed} ${n.blank} ${n.skipped}\n"
+    out.counts.push(row)
+    std.sys.Stdio.write_out(row)?
+}
+
+/// Check identities, so unrelated improvements cannot conceal a regression.
+priv fn losses(old: str, current: str) -> Vec<str> {
+    let passed = current.lines()
+    let missing: Vec<str> = []
+    for path in old.lines() {
+        if !path.is_empty() && !passed.contains(path) { missing.push(path.clone()) }
+    }
+    missing
+}
+
+test "a new pass cannot compensate for a missing baseline test" {
+    assert losses("a\nb\n", "b\nc\n") == ["a"]
+    assert losses("a\nb\n", "a\nb\nc\n").is_empty()
+}
+
+/// Optional directory arguments select focused runs while diagnosing a mismatch.
+priv fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails {
+    std.sys.IoError, std.Malformed
+} {
+    if args.is_empty() { fail std.sys.io(.Invalid, "expected WPT root") }
+    let dirs: Vec<str> = ["css/CSS2", "css/css-flexbox", "css/css-cascade", "css/selectors",
+        "css/css-display", "css/css-position", "css/css-sizing", "css/css-values",
+        "css/css-color", "css/css-backgrounds", "css/css-lists", "css/css-variables",
+        "css/css-box", "css/css-tables", "css/css-overflow", "css/css-inline", "html/rendering"]
+    let check = args.contains("--check")
+    if check && args.len() != 2 { fail std.sys.io(.Invalid, "check requires full inventory") }
+    if args.len() > 1 && !check {
+        dirs = []
+        for i in 1..args.len() { dirs.push(args[i].clone()) }
+    }
+    let out = Results {}
+    std.sys.Stdio.write_out("directory passed failed both-blank skipped\n")?
+    for dir in dirs { cohort(args[0], dir, mut out)? }
+    if !std.sys.Fs.exists("out")? { std.sys.Fs.create_dir_mode("out", 0o700)? }
+    std.sys.write_text("out/css.tsv", out.rows)?
+    std.sys.write_text("out/css-passes.txt", out.passes)?
+    std.sys.write_text("out/css-counts.txt", out.counts)?
+    std.sys.Stdio.write_out("total ${out.passed} ${out.failed} ${out.blank} ${out.skipped}\n")?
+    if check {
+        let before = std.sys.Fs.read_text("tools/csstests/passes.md")?
+        if before.is_empty() { fail std.sys.io(.Invalid, "empty baseline") }
+        let missing = losses(before, out.passes)
+        for path in missing { std.sys.Stdio.eprintln("lost: $path") }
+        if !missing.is_empty() { return 1 }
+    }
+    0
+}
+
+test "local sheets, images, blanks and ignored properties affect verdicts" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/w/css")?
+        let data = "iVBORw0KGgoAAAANSUhEUgAAAAQAAAAECAIAAAAmkwkpAAAAEElEQVR4nGP4z8AARwzEcQCukw"
+        data.push("/x0F8jngAAAABJRU5ErkJggg==")
+        let image = images.embedded("data:image/png;base64,$data", 128)
+        assert image.is_some()
+        let link = "<link rel=match href=ref.html>"
+        std.sys.write_text("/w/css/ref.html", "<body></body>")?
+        std.sys.write_text("/w/css/a.html", link)?
+        let blank = document("/w", "css/a.html") ?? fail std.sys.io(.Invalid, "a.html")
+        assert compare("/w", "css/a.html", mut blank) == "both-blank"
+        std.sys.write_text("/w/css/ref.html", "<style>body{background:red}</style>")?
+        std.sys.write_text("/w/s.css", "body{background:red}")?
+        let source = "$link<link rel=stylesheet href=../s.css>"
+        std.sys.write_text("/w/css/a.html", source)?
+        let page = document("/w", "css/a.html") ?? fail std.sys.io(.Invalid, "a.html")
+        assert compare("/w", "css/a.html", mut page) == "pass"
+        std.sys.write_text("/w/css/a.html", "$source<style>p{unknown-x:5px}</style>")?
+        let bad = document("/w", "css/a.html") ?? fail std.sys.io(.Invalid, "a.html")
+        assert compare("/w", "css/a.html", mut bad) == "fail:unsupported"
+        assert bad.unsupported.contains("unknown-x")
+    }
+}
+
+/// Fail closed on incomplete traversal.
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try { run(std.os.args())? } catch {
+            std.Malformed { .. } => 2
+            std.sys.IoError { path, .. } => {
+                std.sys.Stdio.eprintln("csstests: cannot use $path")
+                2
+            }
+        }
+    }
+}

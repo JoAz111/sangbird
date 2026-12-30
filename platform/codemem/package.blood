@@ -1,0 +1,12 @@
+/// Darwin JIT publication and invocation only.
+Package {
+    name: "codemem"
+    version: "0.0.1"
+    caps: []
+    ffi: Ffi {
+        symbols: [
+            "mmap", "munmap", "memcpy", "pthread_jit_write_protect_supported_np",
+            "pthread_jit_write_protect_np", "sys_icache_invalidate", "@indirect"
+        ]
+    }
+}

@@ -1,0 +1,116 @@
+/// One retained scene per live page. Width zero denotes an uninitialized cache.
+namespace page
+
+/// The page owns one document for its lifetime. Dimensions identify the viewport;
+/// returning to an earlier size before the next paint does not require a reflow.
+@derive(Copy, Eq)
+priv struct LayoutKey {
+    width: u64 = 0
+    height: u64 = 0
+    document: u64 = 0
+    stylesheet: u64 = 0
+    font: u64 = 0
+}
+
+priv struct Viewport {
+    key: LayoutKey = LayoutKey {}
+    y: u64 = 0
+    scene: layout.Scene = layout.Scene { revision: 0 }
+    ids: Vec<u64> = []
+}
+
+/// Revalidate lazily after mutations and resize, before any offset read, hit test or paint.
+priv fn synchronize(mut state: Page) fails { Problem } {
+    if state.failed || !state.loaded { fail Problem { reason: "inactive page" } }
+    let size = state.options
+    let key = LayoutKey {
+        width: size.width, height: size.height, document: state.doc.revision,
+        stylesheet: state.sheet_revision, font: layout.FONT_REVISION,
+    }
+    if state.viewport.key == key { return }
+    let (scene, ids) = arrange(mut state)?
+    assert scene.scroll_height >= size.height
+    assert scene.boxes.len() == ids.len()
+    let y = std.num.min(state.viewport.y, scene.scroll_height - size.height)
+    state.viewport = Viewport { key, y, scene, ids }
+}
+
+/// CSSOM View, scroll a viewport (a4b56897): clamp to the downward scrolling area.
+pub fn scroll(mut state: Page, y: u64) -> u64 fails { Problem } {
+    synchronize(mut state)?
+    let limit = state.viewport.scene.scroll_height - state.options.height
+    state.viewport.y = std.num.min(limit, y)
+    assert state.viewport.y <= y
+    assert state.viewport.y + state.options.height <= state.viewport.scene.scroll_height
+    state.viewport.y
+}
+
+/// Read the current CSS pixel offset after any necessary reflow.
+pub fn scroll_y(mut state: Page) -> u64 fails { Problem } {
+    synchronize(mut state)?
+    assert state.viewport.scene.revision == state.doc.revision
+    assert state.viewport.y <= state.viewport.scene.scroll_height - state.options.height
+    state.viewport.y
+}
+
+/// Return true only when a relative scroll changes the viewport.
+pub fn scroll_by(mut state: Page, delta: i64) -> bool fails { Problem } {
+    let old = scroll_y(mut state)?
+    let next = std.num.max(0, old.to_i64().saturating_add(delta)).to_u64()
+    scroll(mut state, next)? != old
+}
+
+test "clipped overflow, resize, translated click and shrinking by script" {
+    let html = "<style>body{margin:0}div{height:100px;overflow:hidden}"
+    html.push("section{height:500px}aside{display:block;height:10px;background:red}</style>")
+    html.push("<body><div><section></section></div><aside id=x></aside><script>")
+    html.push("document.getElementById('x').addEventListener('click',function(){")
+    html.push("document.body.removeChild(document.body.firstChild)});</script>")
+    let doc = load(html, Options {})?
+    assert scroll(mut doc, std.u64.MAX)? == 102
+    assert !scroll_by(mut doc, 1)?
+    resize(mut doc, 40, 20)?
+    assert scroll_y(mut doc)? == 90
+    assert frame(mut doc)?.fills[0].y == 10
+    assert click(mut doc, 2, 11)?
+    assert scroll_y(mut doc)? == 0
+    assert frame(mut doc)?.fills[0].y == 0
+}
+
+test "cached layout equals fresh style and layout after each input" (seed: u64, mut t: std.Tape) {
+    let html = "<style>body{margin:0}div{height:120px;background:red}</style>"
+    html.push("<body><div id=x>initial text</div><p>more words</p>")
+    let state = load(html, Options { width: 120, height: 40 })?
+    let id = dom.by_id(state.doc, std.utf16.utf8_to_utf16("x")) ?? fail Problem { reason: "id" }
+    let expected_y: u64 = 0
+    for _ in 0..24 {
+        let action = t.pick(6)
+        let n = t.uint_span(1, 256)
+        if action == 0 {
+            dom.set_text_content(mut state.doc, id, std.utf16.utf8_to_utf16("row $n"))?
+        } else if action == 1 {
+            let style = "height:${n}px;background:green"
+            dom.set_attribute(mut state.doc, id, "style", std.utf16.utf8_to_utf16(style))?
+        } else if action == 2 {
+            let source = "p{font-size:${n}px;background:blue}"
+            accept(mut state, .Style { source })?
+        } else if action == 3 {
+            resize(mut state, t.uint_span(1, 240), n)?
+        } else if action == 4 {
+            expected_y = t.pick(600)
+            let _ = scroll(mut state, expected_y)?
+        } else {
+            let child = dom.create_element(mut state.doc, "div")?
+            let _ = dom.append_child(mut state.doc, id, child)?
+        }
+        let actual = frame(mut state)?
+        let (fresh, ids) = arrange(mut state)?
+        let size = state.options
+        expected_y = std.num.min(expected_y, fresh.scroll_height - size.height)
+        assert state.viewport.y == expected_y
+        assert state.viewport.scene == fresh
+        assert state.viewport.ids == ids
+        assert actual == paint.viewport(fresh, size.width, size.height, expected_y)?
+        assert frame(mut state)? == actual
+    }
+}

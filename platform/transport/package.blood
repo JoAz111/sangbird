@@ -1,0 +1,6 @@
+/// Portable bounded stream contract and destination policy.
+Package {
+    name: "transport"
+    version: "0.0.1"
+    caps: []
+}

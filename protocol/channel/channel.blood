@@ -1,0 +1,231 @@
+/// One route per endpoint and direction. The transport supplies the trusted expected route.
+namespace channel
+
+pub const PACKET_BYTES_MAX: u64 = 7340032
+pub const HTML_BYTES_MAX: u64 = 2097152
+priv const TEXT_BYTES_MAX: u64 = 65536
+@derive(Copy, Eq)
+pub enum Direction { Commands, Events }
+@derive(Copy, Eq)
+pub struct Route {
+    pub renderer: u64
+    pub document: u64
+    pub next: u64 = 1
+}
+@derive(Eq)
+pub enum Message {
+    Face(u64), FaceRange { id: u64, offset: u64, length: u64 },
+    Load { width: u64, height: u64, html: Vec<u8> },
+    Resize { width: u64, height: u64 },
+    Input { x: u64, y: u64 },
+    Scroll(i64), Tick(u64), Cancel, Close,
+    Frame(display.Frame), Title(str), Navigation(str),
+    Resource { request: u64, url: str, kind: resources.Destination }, Console(str), Exit(u8),
+    Answer { request: u64, accepted: bool, bytes: Vec<u8> },
+    Paint { frame: display.Frame, title: str, link: Option<str>, deadline: u64 }
+}
+
+/// Zero marks a retired stream. Reserve the last sequence to avoid wraparound.
+priv fn active(route: Route) -> bool {
+    route.renderer != 0 && route.document != 0 && route.next != 0 && route.next < std.u64.MAX
+}
+
+/// Mirror display limits before creating a page or resizing it.
+priv fn viewport(w: u64, h: u64) -> bool {
+    w > 0 && h > 0 && w <= display.SIDE_MAX && h <= display.SIDE_MAX
+        && w * h <= display.PIXELS_MAX
+}
+
+/// Include the final field's length independently of transport framing.
+priv fn put(mut out: Vec<u8>, data: [u8], limit: u64) -> bool {
+    if data.len > limit { return false }
+    let start = out.len()
+    out.push_u32_be(data.len.to_u32())
+    out.push_bytes(data)
+    assert out.len() == start + 4 + data.len
+    assert std.bytes.load_u32_be(out, start).to_u64() == data.len
+    true
+}
+
+/// Stable tags are independent of Blood's enum layout. The caller advances after delivery.
+pub fn encode(route: Route, message: Message) -> Option<Vec<u8>> {
+    if !active(route) { return .None }
+    let out: Vec<u8> = [0xbc, 2, 0, 0]
+    out.push_u32_be(0)
+    out.push_u64_be(route.renderer)
+    out.push_u64_be(route.document)
+    out.push_u64_be(route.next)
+    assert out.len() == 32
+    let kind = write_body(mut out, message) ?? return .None
+    finish(move out, kind, route)
+}
+
+/// Tags describe the payload alone; the envelope is sealed only on success.
+priv fn write_body(mut out: Vec<u8>, message: Message) -> Option<u8> {
+    assert out.len() == 32
+    let kind: u8 = match message {
+        .Face(_) | .FaceRange { .. } => write_font(mut out, message) ?? return .None
+        .Load { width, height, html } => {
+            if !viewport(width, height) { return .None }
+            out.push_u64_be(width)
+            out.push_u64_be(height)
+            if !put(mut out, html, HTML_BYTES_MAX) { return .None }
+            1
+        }
+        .Resize { width, height } => {
+            if !viewport(width, height) { return .None }
+            out.push_u64_be(width)
+            out.push_u64_be(height)
+            2
+        }
+        .Input { x, y } => {
+            if x >= display.SIDE_MAX || y >= display.SIDE_MAX { return .None }
+            out.push_u64_be(x)
+            out.push_u64_be(y)
+            3
+        }
+        .Scroll(delta) => {
+            out.push_u64_be(delta.to_u64())
+            4
+        }
+        .Tick(ms) => {
+            out.push_u64_be(ms)
+            5
+        }
+        .Cancel => 6
+        .Close => 7
+        .Frame(frame) => {
+            if (try display.validate(frame)) is .Err(_) { return .None }
+            write_frame(mut out, frame)
+            8
+        }
+        .Title(s) => {
+            if !put(mut out, s, TEXT_BYTES_MAX) { return .None }
+            9
+        }
+        .Navigation(s) => {
+            if !put(mut out, s, TEXT_BYTES_MAX) { return .None }
+            10
+        }
+        .Resource { request, url, kind } => {
+            if request == 0 || request > resources.REQUESTS_MAX { return .None }
+            out.push_u64_be(request)
+            out.push(match kind { .Style => 1, .Script => 2, .Image => 3 })
+            if !put(mut out, url, 4096) { return .None }
+            11
+        }
+        .Answer { request, accepted, bytes } =>
+            write_answer(mut out, request, accepted, bytes) ?? return .None
+        .Paint { frame, title, link, deadline } =>
+            write_paint(mut out, frame, title, link, deadline) ?? return .None
+        .Console(s) => {
+            if !put(mut out, s, TEXT_BYTES_MAX) { return .None }
+            12
+        }
+        .Exit(code) => {
+            out.push(code)
+            13
+        }
+    }
+    assert kind >= 1
+    assert kind <= 22
+    .Some(kind)
+}
+
+/// Keep permission and response body inseparable for one numbered request.
+priv fn write_answer(mut out: Vec<u8>, request: u64, accepted: bool, bytes: [u8]) -> Option<u8> {
+    if request == 0 || request > resources.REQUESTS_MAX { return .None }
+    if !accepted && bytes.len != 0 { return .None }
+    assert out.len() == 32
+    out.push_u64_be(request)
+    out.push(if accepted { 1 } else { 0 })
+    if !put(mut out, bytes, resources.BODY_BYTES_MAX) { return .None }
+    assert out.len() == 45 + bytes.len
+    .Some(14)
+}
+
+/// Seal the transport header after writing all variable-length fields.
+priv fn finish(move out: Vec<u8>, kind: u8, route: Route) -> Option<Vec<u8>> {
+    assert out.len() <= PACKET_BYTES_MAX
+    out[3] = kind
+    out.put_u32_be(4, (out.len() - 8).to_u32())
+    assert std.bytes.load_u32_be(out, 4).to_u64() + 8 == out.len()
+    assert std.bytes.load_u64_be(out, 24) == route.next
+    .Some(move out)
+}
+
+/// Require an exact final field before copying HTML or validating UTF-8.
+priv fn tail(data: [u8], limit: u64) -> Option<[u8]> {
+    if data.len < 4 || data.len - 4 > limit { return .None }
+    let size = std.bytes.load_u32_be(data, 0).to_u64()
+    if size != data.len - 4 { return .None }
+    let field = data[4..]
+    assert field.len == size
+    assert field.len <= limit
+    .Some(field)
+}
+
+/// Parse a single body without publishing a partially built value.
+priv fn body(kind: u8, data: [u8]) -> Option<Message> {
+    if kind == 21 || kind == 22 { return read_font(kind, data) }
+    let r = std.bytes.Reader.new(data)
+    if kind <= 3 {
+        let width = r.u64_be() ?? return .None
+        let height = r.u64_be() ?? return .None
+        assert r.pos() == 16
+        if kind == 3 {
+            if width >= display.SIDE_MAX || height >= display.SIDE_MAX { return .None }
+            if r.remaining() != 0 { return .None }
+            return .Some(.Input { x: width, y: height })
+        }
+        if !viewport(width, height) { return .None }
+        assert width * height <= display.PIXELS_MAX
+        if kind == 2 && r.remaining() == 0 { return .Some(.Resize { width, height }) }
+        if kind != 1 { return .None }
+        let raw = tail(data[16..], HTML_BYTES_MAX) ?? return .None
+        return .Some(.Load { width, height, html: std.slice.to_vec(raw) })
+    }
+    if kind == 4 && data.len == 8 { return .Some(.Scroll(r.i64_be() ?? return .None)) }
+    if kind == 5 && data.len == 8 { return .Some(.Tick(r.u64_be() ?? return .None)) }
+    if kind == 6 && data.len == 0 { return .Some(.Cancel) }
+    if kind == 7 && data.len == 0 { return .Some(.Close) }
+    if kind == 15 { return paint(data) }
+    if kind == 14 || kind == 11 { return resource(kind, data) }
+    if kind == 8 {
+        let _ = read_frame(data, false) ?? return .None
+        let frame = read_frame(data, true) ?? return .None
+        if (try display.validate(frame)) is .Err(_) { return .None }
+        return .Some(.Frame(move frame))
+    }
+    if kind == 13 && data.len == 1 { return .Some(.Exit(data[0])) }
+    if kind < 9 || kind > 12 { return .None }
+    let field = tail(data[r.pos()..], TEXT_BYTES_MAX) ?? return .None
+    let .Ok(text) = try std.text.from_utf8_slice(field) else { return .None }
+    assert text.len() == field.len
+    match kind {
+        9 => .Some(.Title(text))
+        10 => .Some(.Navigation(text))
+        _ => .Some(.Console(text))
+    }
+}
+
+/// Commit the sequence once, after checking direction, route, body and exact byte count.
+pub fn receive(mut route: Route, data: [u8], direction: Direction) -> Option<Message> {
+    if !active(route) || data.len < 32 || data.len > PACKET_BYTES_MAX { return .None }
+    if data[0] != 0xbc || data[1] != 2 || data[2] != 0 { return .None }
+    let kind = data[3]
+    if kind == 0 || (kind > 15 && kind != 21 && kind != 22) { return .None }
+    if (kind <= 7 || kind == 14 || kind == 22) != (direction == .Commands) {
+        return .None
+    }
+    if std.bytes.load_u32_be(data, 4).to_u64() != data.len - 8 { return .None }
+    if std.bytes.load_u64_be(data, 8) != route.renderer { return .None }
+    if std.bytes.load_u64_be(data, 16) != route.document { return .None }
+    if std.bytes.load_u64_be(data, 24) != route.next { return .None }
+    let value = body(kind, data[32..]) ?? return .None
+    let terminal = kind == 6 || kind == 7 || kind == 13
+    route.next = if terminal { 0 } else { route.next + 1 }
+    assert (route.next == 0) == terminal
+    if !terminal { assert route.next > std.bytes.load_u64_be(data, 24) }
+    .Some(move value)
+}

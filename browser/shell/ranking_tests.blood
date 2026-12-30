@@ -1,0 +1,51 @@
+/// Ported from Cra d0fc6914 TypedURLTests, CommandBarScoreTests and CommandBarRankingTests (MIT).
+namespace shell
+
+test "Cra dotted hosts queries ports abbreviations and one word hosts" {
+    for text in ["example.com:8443?q=1", "example.com:8443#frag", "jealous.dev?some=query",
+        "example.com?", "example.com#top", "example.com?a=b#c", "www.example.co.uk?ref=x",
+        "example.com?url=http://a.b", "example.com.", "www.example.com./path",
+        "example.com.?q=1", "example.com.:8443", "localtest.me:8765/path"] {
+        assert typed_address(text) == .Some("https://$text")
+    }
+    for text in ["localhost:3000", "router.local:8080", "192.168.1.1:8080", "go/",
+        "localhost/path", "[::1]:8080", "router.local:8080?a=b#c"] {
+        assert typed_address(text) == .Some("http://$text")
+    }
+    for text in ["example.com,", "3.14?x", "chapter-2.16#3", "3.14.", "e.g.", "i.e.",
+        "U.S.", "a.m.", "e.g", "example.com..", ".example.com", "example.com?q 1",
+        "3.14:80?x", "example.com:8443?q=1 x", "example.com:?q", "cra browser",
+        "mailto:a@b.c", "tel:123", "24/7/", "and/or", "go /", "v2.5", "go/docs"] {
+        assert typed_address(text).is_none()
+    }
+}
+
+test "Cra recency and word prefixes keep looking past infixes" {
+    assert recency(60) == 30.0
+    assert recency(1800) == 22.0
+    assert recency(7200) == 14.0
+    assert recency(3 * 86400) == 7.0
+    assert recency(8 * 86400) == 0.0
+    assert title_score("é", "café équipe") == 85.0
+    assert title_score("é", "café") == 65.0
+    assert title_score("éco", "n° 2écoles") == 65.0
+    assert title_score("中", "deux 中文") == 85.0
+    assert title_score("été-f", "un été-fête") == 65.0
+}
+
+test "Cra most recent tied rows retain order and a space wins over completion" {
+    let top: Vec<Pick> = []
+    for i in 0..7 { consider(mut top, Pick { index: i, score: 10.0 }, 3) }
+    assert [x.index for x in top] == [0u64, 1u64, 2u64]
+    let s = blank()
+    let profile = current(s).space.profile
+    send(mut s, .AddSpace { profile, name: "FINANCE", theme: session.Theme {} })
+    let c = catalog(current(s), 0)
+    for _ in 0..12 { add_visit(mut c, "https://finance.example/") }
+    let rows = rank(c, "finan")
+    assert rows.len() == 3
+    assert rows[0].kind == .Space
+    assert rows[1].kind == .History
+    assert rows[2].kind == .Search
+    assert rank(c, "finan ")[0].kind == .Search
+}

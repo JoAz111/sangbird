@@ -1,0 +1,107 @@
+/// HTML dfb63a41 Rendering: precompiled UA declarations in horizontal LTR coordinates.
+/// Rank zero leaves even a universal author declaration free to override these values.
+namespace style
+
+/// Text-level semantics and the unvisited LinkText palette.
+priv fn rendering(mut s: Computed, doc: dom.Document, id: u64) {
+    assert id < doc.nodes.len()
+    assert s.list_depth <= id
+    let tag = doc.nodes[id].tag
+    if tag.starts_with("#") { return }
+    if tag == "a" && dom.has_attribute(doc, id, "href") {
+        put(mut s, "color", css.Value { unit: "rgb", rgb: 0x0000ee }, 0)
+        put(mut s, "text-decoration-line", css.Value { unit: "underline" }, 0)
+    }
+    if tag == "u" || tag == "ins" {
+        put(mut s, "text-decoration-line", css.Value { unit: "underline" }, 0)
+    }
+    if tag == "mark" {
+        put(mut s, "color", css.Value { unit: "rgb" }, 0)
+        put(mut s, "background-color", css.Value { unit: "rgb", rgb: 0xffff00 }, 0)
+    }
+    if listed(tag, ["i", "em", "address", "cite", "dfn", "var"]) {
+        put(mut s, "font-style", css.Value { unit: "italic" }, 0)
+    }
+    if tag == "b" || tag == "strong" {
+        put(mut s, "font-weight", css.Value { unit: "bolder" }, 0)
+    }
+    if tag == "small" || tag == "big" {
+        let amount: i64 = if tag == "small" { 833 } else { 1200 }
+        put(mut s, "font-size", css.Value { unit: "em", amount }, 0)
+    }
+    let pre = listed(tag, ["pre", "listing", "plaintext", "xmp"])
+    if pre { put(mut s, "white-space", css.Value { unit: "pre" }, 0) }
+    if pre || listed(tag, ["code", "kbd", "samp", "tt"]) {
+        put(mut s, "font-family", css.Value { unit: "monospace" }, 0)
+    }
+    if tag == "blockquote" || tag == "figure" {
+        put(mut s, "margin-left", css.Value { amount: 40000 }, 0)
+        put(mut s, "margin-right", css.Value { amount: 40000 }, 0)
+    }
+    if tag == "form" { put(mut s, "margin-bottom", css.Value { unit: "em", amount: 1000 }, 0) }
+    let margin = block_spacing(mut s, tag, pre)
+    assert margin <= 2330
+    assert s.list_depth <= id + 1
+    if margin > 0 {
+        let v = css.Value { unit: "em", amount: margin }
+        if tag == "hr" || tag == "figure" || !quirky_start(doc, id) {
+            put(mut s, "margin-top", v, 0)
+        }
+        put(mut s, "margin-bottom", v, 0)
+    }
+}
+
+/// Heading sizes use the parent font; their margins use the resulting font.
+priv fn block_spacing(mut s: Computed, tag: str, pre: bool) -> i64 {
+    if tag.len() == 2 && tag.byte(0) == 'h' && tag.byte(1) >= '1' && tag.byte(1) <= '6' {
+        let i = tag.byte(1).to_u64() - 49
+        let sizes: Vec<i64> = [2000, 1500, 1170, 1000, 830, 670]
+        let margins: Vec<i64> = [670, 830, 1000, 1330, 1670, 2330]
+        assert i < sizes.len()
+        assert sizes.len() == margins.len()
+        put(mut s, "font-size", css.Value { unit: "em", amount: sizes[i] }, 0)
+        put(mut s, "font-weight", css.Value { unit: "bold" }, 0)
+        return margins[i]
+    }
+    if pre || listed(tag, ["p", "blockquote", "figure"]) { return 1000 }
+    if tag == "hr" {
+        for side in ["top", "right", "bottom", "left"] {
+            put(mut s, "border-$side-width", css.Value { amount: 1000 }, 0)
+            put(mut s, "border-$side-style", css.Value { unit: "inset" }, 0)
+        }
+        for side in ["left", "right"] { put(mut s, "margin-$side", css.Value { unit: "auto" }, 0) }
+        return 500
+    }
+    if tag == "dd" { put(mut s, "margin-left", css.Value { amount: 40000 }, 0) }
+    if tag == "li" { put(mut s, "display", css.Value { unit: "list-item" }, 0) }
+    if !listed(tag, ["ol", "ul", "menu", "dir", "dl"]) { return 0 }
+    let nested = s.in_list
+    s.in_list = true
+    if tag != "dl" {
+        let unit = "disc"
+        if s.list_depth == 1 { unit = "circle" }
+        if s.list_depth >= 2 { unit = "square" }
+        if tag == "ol" { unit = "decimal" }
+        put(mut s, "list-style-type", css.Value { unit }, 0)
+        put(mut s, "padding-left", css.Value { amount: 40000 }, 0)
+        s.list_depth += 1
+    }
+    if nested { 0 } else { 1000 }
+}
+
+/// HTML Rendering, quirks margins. The DOM exposes doctype presence but not parser mode.
+priv fn quirky_start(doc: dom.Document, id: u64) -> bool {
+    let p = doc.nodes[id].parent ?? return false
+    assert p < id
+    if doc.nodes[p].tag != "body" { return false }
+    for k in 0..id - p - 1 {
+        let j = id - 1 - k
+        if doc.nodes[j].parent != .Some(p) { continue }
+        let tag = doc.nodes[j].tag
+        if !tag.starts_with("#") || (tag == "#text" && !dom.data(doc, j).trim().is_empty()) {
+            return false
+        }
+    }
+    for i in 0..p { if doc.nodes[i].tag == "#doctype" { return false } }
+    true
+}

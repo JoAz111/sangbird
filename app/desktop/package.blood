@@ -1,0 +1,36 @@
+/// Native desktop boundary for the offline browser.
+Package {
+    name: "desktop"
+    version: "0.0.1"
+    entry: "desktop.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Scheduler, .Stdio]
+    ffi: Ffi { symbols: [] }
+    deps: [
+        Dep { name: "address", caps: [] }
+        Dep { name: "browser_navigation", caps: [] }
+        Dep { name: "channel", caps: [] }
+        Dep { name: "compositor", caps: [] }
+        Dep { name: "display", caps: [] }
+        Dep { name: "files", caps: [] }
+        Dep { name: "font_store", caps: [] }
+        Dep { name: "fonts_macos", caps: [.Fs] }
+        Dep { name: "identity", caps: [] }
+        Dep { name: "navigation", caps: [] }
+        Dep { name: "network", caps: [] }
+        Dep { name: "policy", caps: [] }
+        Dep { name: "renderers", caps: [.Process] }
+        Dep { name: "resources", caps: [] }
+        Dep { name: "sandbox", caps: [] }
+        Dep { name: "sandbox_macos", caps: [], allow_ffi: true }
+        Dep { name: "session", caps: [] }
+        Dep { name: "shell", caps: [] }
+        Dep { name: "storage", caps: [] }
+        Dep { name: "transport", caps: [] }
+        Dep {
+            name: "ui", source: .Blood, caps: [], allow_ffi: true,
+            allow_callbacks: ["blood_ui_live_relayout_cb"]
+        }
+        Dep { name: "ui.app", source: .Blood, caps: [], allow_ffi: true }
+        Dep { name: "ui.tokens", source: .Blood, caps: [] }
+    ]
+}

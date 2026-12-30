@@ -1,0 +1,289 @@
+/// One window owns its spaces. IDs survive row moves; revision zero precedes all live tabs.
+namespace session
+
+@derive(Copy, Eq, std.Json)
+pub struct ProfileId { pub value: u64 }
+@derive(Copy, Eq, std.Json)
+pub struct SpaceId { pub value: u64 }
+@derive(Copy, Eq, std.Json)
+pub struct ItemId { pub value: u64 }
+@derive(Copy, Eq, std.Json)
+pub struct TabId { pub value: u64 }
+@derive(Copy, Eq, std.Json)
+pub struct PaneId { pub value: u64 }
+@derive(Copy, Eq, std.Json)
+pub struct WindowId { pub value: u64 }
+
+@derive(Copy, Eq, std.Json)
+pub struct Theme {
+    pub base_rgb: u32 = 0x8389ff
+    pub accent_rgb: u32 = 0x48489f
+    pub dark: bool = false
+    /// Missing in version-one flat spaces. Keep their original color on restore.
+    pub end_rgb: Option<u32> = .None
+    pub overlay_rgb: Option<u32> = .None
+}
+
+/// Validate new optional colors before any restored space can become active.
+pub fn valid_colors(s: Session) -> bool {
+    for space in s.spaces {
+        if (space.theme.end_rgb ?? 0) > 0xffffff { return false }
+        if (space.theme.overlay_rgb ?? 0) > 0xffffff { return false }
+    }
+    true
+}
+@derive(Copy, Eq, std.Json)
+pub struct Profile {
+    pub id: ProfileId
+    pub is_private: bool = false
+    pub archive_ms: u64 = 43200000
+}
+@derive(Copy, Eq, std.Json)
+pub enum Kind { Favorite, Pinned, Folder, Today }
+@derive(Copy, Eq)
+pub enum Direction { Above, Below }
+@derive(Copy, Eq, std.Json)
+pub enum Axis { Horizontal, Vertical }
+
+/// Archived rows retain their slot for lossless batch undo.
+@derive(Eq, std.Json)
+pub struct Item {
+    pub id: ItemId
+    pub tab: TabId
+    pub kind: Kind
+    pub parent: Option<ItemId> = .None
+    pub expanded: bool = true
+    pub saved_url: str
+    pub live_url: str
+    pub title: str
+    pub renamed: bool = false
+    pub loaded: bool = false
+    pub audible: bool = false
+    pub little: bool = false
+    pub closed_with_cmd_w: bool = false
+    pub referrer_item: Option<ItemId> = .None
+    pub opened_items: Vec<ItemId> = []
+    pub last_active_ms: u64 = 0
+    pub shown: u64 = 0
+    pub archived: u64 = 0
+    pub archived_ms: u64 = 0
+    pub back: Vec<str> = []
+    pub forward: Vec<str> = []
+}
+@derive(Copy, Eq, std.Json)
+pub struct Pane { pub id: PaneId, pub item: ItemId }
+@derive(Eq, std.Json)
+pub struct Space {
+    pub id: SpaceId
+    pub profile: Profile
+    pub name: str
+    pub theme: Theme = Theme {}
+    pub items: Vec<Item> = []
+    pub selected: Option<ItemId> = .None
+    pub panes: Vec<Pane> = []
+    pub focused_pane: Option<PaneId> = .None
+    pub axis: Axis = .Horizontal
+    pub batches: Vec<Batch> = []
+}
+@derive(Copy, Eq, std.Json)
+pub struct Batch { pub revision: u64, pub selected: Option<ItemId> }
+@derive(Eq, std.Json)
+pub struct Session {
+    priv window: WindowId
+    priv revision: u64 = 0
+    priv spaces: Vec<Space>
+    priv active: u64 = 0
+    priv extra: bool = false
+}
+@derive(Eq)
+pub struct Destination { pub id: SpaceId, pub name: str }
+@derive(Eq)
+pub struct Snapshot {
+    pub window: WindowId
+    pub revision: u64
+    pub space: Space
+    pub destinations: Vec<Destination> = []
+    pub pane_limit: u64
+}
+
+/// A profile starts with a blank Home space and no selected document.
+pub fn start(window: WindowId, profile: Profile, extra: bool) -> Session {
+    let home = Space { id: SpaceId { value: 0 }, profile, name: "Home" }
+    assert home.items.is_empty()
+    assert home.selected == .None
+    Session { window, spaces: [home], extra }
+}
+
+/// Project only the current profile's dock and space; callers route by owning window.
+pub fn snapshot(s: Session, window: WindowId) -> Snapshot {
+    assert window == s.window
+    assert s.active < s.spaces.len()
+    let view = Snapshot {
+        window, revision: s.revision, space: s.spaces[s.active].clone(),
+        pane_limit: if s.extra { 8 } else { 4 }
+    }
+    for space in s.spaces {
+        if space.profile.id == view.space.profile.id {
+            view.destinations.push(Destination { id: space.id, name: space.name.clone() })
+        }
+    }
+    assert !view.destinations.is_empty()
+    assert view.destinations.len() <= 32
+    view
+}
+
+@derive(Eq)
+pub enum Action {
+    AddSpace { profile: Profile, name: str, theme: Theme }
+    Switch { space: SpaceId }
+    Open { kind: Kind, url: str, title: str, source: Option<ItemId>, little: bool }
+    Navigate { url: str }
+    Back
+    Forward
+    Reload
+    Select { item: ItemId }
+    Rename { item: ItemId, title: str }
+    Reveal { item: ItemId }
+    Audio { item: ItemId, audible: bool }
+    Move { item: ItemId, space: SpaceId, parent: Option<ItemId>, index: u64 }
+    Close { item: ItemId, menu: bool, prefer: Direction }
+    RowClose { item: ItemId }
+    Split { item: ItemId, axis: Axis, index: u64 }
+    Swap { first: u64, second: u64 }
+    Replace { item: ItemId, index: u64 }
+    ClearToday
+    Undo
+    Restore
+    AutoArchive
+}
+pub struct Intent {
+    pub revision: u64
+    pub window: WindowId
+    pub now_ms: u64
+    pub action: Action
+}
+@derive(Copy, Eq)
+pub enum Outcome { Applied, Stale, Rejected }
+
+/// Only a still-loaded tab in this window can receive an acknowledged document.
+pub fn publish(mut s: Session, tab: TabId, url: str, title: str) -> bool {
+    if s.revision == std.u64.MAX || url.is_empty() || url.len() > 4096 { return false }
+    if title.len() > 1024 { return false }
+    let a = s.active
+    for i in 0..s.spaces[a].items.len() {
+        let row = s.spaces[a].items[i]
+        if row.tab != tab || !row.loaded || row.archived != 0 { continue }
+        assert row.kind != .Folder
+        assert tab.value > 0
+        if row.live_url == url && (row.renamed || row.title == title) { return true }
+        let renamed = row.renamed
+        s.spaces[a].items[i].live_url = url.clone()
+        if !renamed { s.spaces[a].items[i].title = title.clone() }
+        s.revision += 1
+        return true
+    }
+    false
+}
+
+/// Retire detached frame writers after close, including closes in other spaces.
+pub fn loaded(s: Session, tab: TabId) -> bool {
+    for space in s.spaces {
+        for row in space.items {
+            if row.tab == tab { return row.loaded && row.archived == 0 }
+        }
+    }
+    false
+}
+
+/// Resolve an active row by identity; archived slots never accept a late event.
+pub fn find(space: Space, id: ItemId) -> Option<u64> {
+    assert space.items.len() <= 512
+    for i in 0..space.items.len() {
+        if space.items[i].id == id && space.items[i].archived == 0 {
+            assert space.items[i].tab.value > 0
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Select by stable ID and record display order independently of clock granularity.
+priv fn focus(mut space: Space, i: u64, rev: u64, now: u64) {
+    assert i < space.items.len()
+    assert space.items[i].archived == 0
+    assert space.items[i].kind != .Folder
+    let id = space.items[i].id
+    if !space.items[i].loaded { space.items[i].tab = TabId { value: rev } }
+    space.items[i].loaded = true
+    space.items[i].closed_with_cmd_w = false
+    space.items[i].last_active_ms = now
+    space.items[i].shown = rev
+    space.selected = .Some(id)
+    space.focused_pane = .None
+    for pane in space.panes {
+        if pane.item == id { space.focused_pane = .Some(pane.id) }
+    }
+    assert space.items[i].loaded
+}
+
+/// Route against a private candidate so rejection rolls back even a multi-space edit.
+pub fn apply(mut s: Session, intent: Intent) -> Outcome {
+    if intent.revision != s.revision || intent.window != s.window { return .Stale }
+    if s.revision == 18446744073709551615u64 { return .Rejected }
+    let next = s.clone()
+    next.revision += 1
+    let a = next.active
+    let now = intent.now_ms
+    let rev = next.revision
+    let limit: u64 = if next.extra { 8 } else { 4 }
+    let accepted = match intent.action {
+        .AddSpace { profile, name, theme } => add_space(mut next, profile, name, theme)
+        .Switch { space } => switch_space(mut next, space, now)
+        .Move { item, space, parent, index } => relocate(mut next, item, space, parent, index)
+        .Restore => restore_last_closed(mut next, now)
+        .Reveal { item } => reveal(mut next, item, now)
+        .Undo => undo(mut next.spaces[a], rev, now)
+        .ClearToday => clear_today(mut next.spaces[a], rev, now)
+        .AutoArchive => auto_archive_eligible(mut next, now)
+        _ => edit(mut next.spaces[a], intent.action, rev, now, limit)
+    }
+    if !accepted { return .Rejected }
+    assert next.revision > s.revision
+    assert next.window == s.window
+    assert next.active < next.spaces.len()
+    assert next.spaces[next.active].panes.len() <= limit
+    s = next
+    .Applied
+}
+
+/// Bound the number of spaces and reject conflicting definitions of one profile.
+priv fn add_space(mut s: Session, profile: Profile, name: str, theme: Theme) -> bool {
+    if s.spaces.len() >= 32 || name.is_empty() || name.len() > 256 { return false }
+    if theme.base_rgb > 0xffffff || theme.accent_rgb > 0xffffff { return false }
+    if (theme.end_rgb ?? 0) > 0xffffff || (theme.overlay_rgb ?? 0) > 0xffffff { return false }
+    for space in s.spaces {
+        if space.profile.id == profile.id && space.profile != profile { return false }
+    }
+    let id = SpaceId { value: s.revision }
+    s.spaces.push(Space { id, profile, name: name.clone(), theme })
+    assert s.spaces.len() <= 32
+    assert s.spaces.len() > 1
+    true
+}
+
+/// A profile change switches the whole projection; no tab accompanies it.
+priv fn switch_space(mut s: Session, id: SpaceId, now: u64) -> bool {
+    for i in 0..s.spaces.len() {
+        if s.spaces[i].id != id { continue }
+        s.active = i
+        let rev = s.revision
+        if s.spaces[i].selected is .Some(item) {
+            let .Some(k) = find(s.spaces[i], item) else { return false }
+            focus(mut s.spaces[i], k, rev, now)
+        }
+        assert s.spaces[i].id == id
+        assert s.active < s.spaces.len()
+        return true
+    }
+    false
+}

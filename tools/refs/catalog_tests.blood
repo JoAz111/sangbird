@@ -1,0 +1,54 @@
+/// These controls run offline with no installed reference trees.
+namespace refs
+
+priv const REV: str = "0123456789abcdef0123456789abcdef01234567"
+
+test "reference identities and paths must be unambiguous" {
+    let row = "dom whatwg/dom $REV dom.bs"
+    let pin = parse_row(row)
+    assert pin.is_some()
+    assert (try parse_pins("$row\n$row")) is .Err(std.sys.IoError { kind: .Invalid, .. })
+    assert (try parse_pins("# no pins")) is .Err(std.sys.IoError { kind: .Invalid, .. })
+    for name in ["../old", "--git-dir", "DOM", "a/b", ".git"] {
+        assert parse_row("$name whatwg/dom $REV dom.bs").is_none()
+    }
+    for repo in ["file:path", "a/b/c", "x/.git", "owner/../repo", "name", "a//b"] {
+        assert parse_row("dom $repo $REV dom.bs").is_none()
+    }
+    for path in ["/x", "../x", ".git/config", "x/../../bad", "--stdin", "*.bs"] {
+        assert parse_row("dom whatwg/dom $REV $path").is_none()
+    }
+    assert parse_row(row.replace(REV, "main")).is_none()
+    assert parse_row("$row --no-sparse-index").is_none()
+    let partial = parse_pins(row)?
+    assert (try required_projects(partial)) is .Err(std.sys.IoError { kind: .Invalid, .. })
+}
+
+test "sparse patterns are anchored and include the entry" {
+    let row = "css w3c/csswg-drafts $REV css-syntax-3/Overview.bs **/*.bs"
+    let pin = parse_row(row)
+    assert pin.is_some()
+    if pin is .Some(p) {
+        let paths: Vec<str> = ["/css-syntax-3/Overview.bs", "/**/*.bs"]
+        assert p.sparse == paths
+        assert remote(p) == "https://github.com/w3c/csswg-drafts.git"
+    }
+}
+
+test "a short name takes precedence over title substrings" {
+    let entries: Vec<Spec> = [
+        Spec {
+            shortname: "dom-parsing", title: "DOM Parsing", standing: "good",
+            url: "https://example.org/parsing", nightly: .None, tests: .None,
+        },
+        Spec {
+            shortname: "dom", title: "DOM", standing: "good",
+            url: "https://example.org/dom", nightly: .None, tests: .None,
+        },
+    ]
+    let exact: Vec<u64> = [1]
+    let partial: Vec<u64> = [0]
+    assert matches(entries, "DOM") == exact
+    assert matches(entries, "parsing") == partial
+    assert matches(entries, " ").is_empty()
+}

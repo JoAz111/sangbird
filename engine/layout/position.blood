@@ -1,0 +1,29 @@
+/// CSS2 §10.3.7 and §10.6.4: remember hypothetical positions independently of
+/// the containing block used for resolving explicit offsets.
+namespace layout
+
+/// In preorder the flow parent is already placed; its next sibling cursor excludes
+/// relative shifts. An out-of-flow box reads the cursor without advancing it.
+priv fn static_position(mut items: Vec<Item>, i: u64, mut ends: Vec<i64>) {
+    let item = items[i]
+    let p = item.parent
+    assert p < items.len()
+    assert p != i
+    if item.absolute {
+        let owner = item.owner
+        let x = items[owner].axes[0]
+        let y = items[owner].axes[1]
+        items[i].axes[0].origin = x.origin + x.start
+        items[i].axes[1].origin = y.origin + y.start + ends[owner]
+        return
+    }
+    if item.floating { return }
+    let y = item.axes[1]
+    if item.shared {
+        if item.first && item.group_height > 0 {
+            ends[p] = y.origin - item.local_y + item.group_height
+        }
+    } else {
+        ends[p] = y.origin + y.size + item.bottom_margin.positive + item.bottom_margin.negative
+    }
+}

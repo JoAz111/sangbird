@@ -1,0 +1,149 @@
+/// UTF-16 atoms, boundary assertions and postorder character set evaluation.
+namespace regexp
+
+/// Move over one character in the requested direction. Preserve isolated surrogates.
+priv fn read(s: [u16], mut i: u64, back: bool, u: bool) -> u32 {
+    assert i <= s.len()
+    if !back {
+        if i == s.len() { return END }
+        return point(s, mut i, u)
+    }
+    if i == 0 { return END }
+    i -= 1
+    let c = at(s, i)
+    assert c <= 65535
+    if u && c >= 56320 && c < 57344 && i > 0 {
+        let a = at(s, i - 1)
+        if a >= 55296 && a < 56320 {
+            i -= 1
+            return 65536 + (a - 55296) * 1024 + c - 56320
+        }
+    }
+    c
+}
+
+/// Check boundaries in input order, even during backward matching.
+priv fn boundary(s: [u16], pos: u64, n: Node, u: bool) -> bool {
+    let a = pos
+    let b = pos
+    let left = read(s, mut a, true, u)
+    let right = read(s, mut b, false, u)
+    if n.kind == .Start { return pos == 0 || (n.modes & M != 0 && line(left)) }
+    if n.kind == .Finish { return pos == s.len() || (n.modes & M != 0 && line(right)) }
+    if n.value == 65 { return pos == 0 }
+    if n.value == 122 { return pos == s.len() }
+    if n.value == 90 {
+        if pos == s.len() { return true }
+        if right == 10 && left == 13 { return false }
+        return (line(right) && b == s.len()) || (right == 13 && b + 1 == s.len() && s[b] == 10)
+    }
+    let fold = u && n.modes & I != 0
+    (word_char(left, fold) != word_char(right, fold)) != n.negative
+}
+
+/// Compare a non-singleton q alternative in logical input order.
+priv fn same_word(a: [u32], b: [u32], insensitive: bool) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] && (!insensitive || canonical(a[i], true) != canonical(b[i], true)) {
+            return false
+        }
+    }
+    true
+}
+
+/// Test one candidate against a flat class tree. Inversion complements singletons only.
+priv fn member(p: Program, id: u32, word: [u32], mut bits: Vec<bool>) -> bool {
+    let start = p.nodes[id].start
+    bits.clear()
+    for k in start.to_u64()..(id.to_u64() + 1) {
+        let n = p.nodes[k]
+        let a = n.left != END && bits[n.left - start]
+        let b = n.right != END && bits[n.right - start]
+        let value = match n.kind {
+            .Invert => if n.negative { word.len() == 1 && !a } else { a }
+            .Union => a || b
+            .Subtract => a && !b
+            .Intersect => a && b
+            _ => if word.len() == 1 { matches_point(p, n, word[0]) }
+                else if n.kind == .Property && n.strings {
+                    sequence_member(p.text[n.value], word)
+                } else if n.kind == .StringSet {
+                    for j in n.value.to_u64()..n.high.to_u64() {
+                        if same_word(word, p.words[j], n.modes & I != 0) { break true }
+                    } else { false }
+                } else { false }
+        }
+        bits.push(value)
+    }
+    bits[id - start]
+}
+
+/// A reference to a capture that has not participated is the empty string.
+priv fn reference(p: Program, s: [u16], n: Node, back: bool, mut m: Machine) -> bool {
+    let index = n.value
+    if n.kind == .Named {
+        index = 0
+        for pair in p.names {
+            if pair.0 == p.text[n.value] && m.regs[pair.1].1 != NONE {
+                index = pair.1
+                break
+            }
+        }
+    }
+    if index == 0 { return true }
+    let (a, b) = m.regs[index]
+    if a == NONE || b == NONE { return true }
+    let u = p.flags.unicode
+    let j = if back { b } else { a }
+    let done = if back { a } else { b }
+    // Ends: each iteration consumes at least one unit of the captured substring.
+    while j != done {
+        let x = read(s, mut j, back, u)
+        let y = read(s, mut m.pos, back, u)
+        if y == END || (x != y && (n.modes & I == 0 || canonical(x, u) != canonical(y, u))) {
+            return false
+        }
+    }
+    true
+}
+
+/// Try longest class strings first. A choice resumes with a strictly shorter candidate.
+priv fn string_test(p: Program, s: [u16], ins: Inst, mut m: Machine) -> bool {
+    let n = p.nodes[ins.id]
+    let max = std.num.min(m.limit, n.width)
+    m.limit = END
+    let end = m.pos
+    m.word.clear()
+    for _ in 0..max.to_u64() {
+        let c = read(s, mut end, ins.back, true)
+        if c == END { break }
+        m.word.push(c)
+    }
+    // Ends: shorten the candidate by one Unicode code point.
+    for _ in 0..(m.word.len() + 1) {
+        if ins.back { m.word.reverse() }
+        let hit = member(p, ins.id, m.word, mut m.bits)
+        if ins.back { m.word.reverse() }
+        if hit {
+            if !m.word.is_empty() { fork(mut m, m.pc, m.word.len().to_u32() - 1, false) }
+            m.pos = end
+            return true
+        }
+        let _ = m.word.pop() ?? break
+        let _ = read(s, mut end, !ins.back, true)
+    }
+    false
+}
+
+/// Dispatch one consuming or zero-width atom, leaving rollback to the choice stack.
+priv fn test_atom(p: Program, s: [u16], ins: Inst, mut m: Machine) -> bool {
+    let n = p.nodes[ins.id]
+    if n.kind is .Start | .Finish | .Boundary { return boundary(s, m.pos, n, p.flags.unicode) }
+    if n.kind is .Named | .Reference { return reference(p, s, n, ins.back, mut m) }
+    if n.strings { return string_test(p, s, ins, mut m) }
+    let c = read(s, mut m.pos, ins.back, p.flags.unicode)
+    if c == END { return false }
+    if n.kind == .Invert { return member(p, ins.id, [c], mut m.bits) }
+    matches_point(p, n, c)
+}

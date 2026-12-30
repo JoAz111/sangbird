@@ -1,0 +1,397 @@
+/// CSS Syntax 3 rule and declaration recovery, with atomic shorthand expansion.
+namespace css
+
+@derive(Eq)
+pub struct Value {
+    pub unit: str = "px"
+    pub amount: i64 = 0
+    pub rgb: u32 = 0
+    pub alpha: u64 = 255
+}
+pub struct Declaration { pub key: str, pub value: Value, pub important: bool = false }
+pub struct Rule { pub selector: Selector, pub properties: Vec<Declaration> }
+
+/// Convert CSS numbers to thousandths, bounding downstream products.
+priv fn number(t: Token) -> Option<i64> {
+    if t.kind != "number" { return .None }
+    assert !t.text.is_empty()
+    assert t.text.len() <= BYTES_MAX
+    let n = std.num.parse_f64(t.text) ?? return .None
+    .Some(std.f64.round(n.min(1000000.0).max(-1000000.0) * 1000.0).to_i64())
+}
+
+/// Parse one atomic value. A property-specific check below filters these candidates.
+priv fn atom(t: Vec<Token>, mut i: u64, end: u64) -> Option<Value> {
+    assert i < end
+    assert end <= t.len()
+    let item = t[i]
+    i += 1
+    if item.kind == "number" {
+        let amount = number(item) ?? return .None
+        // CSS Values 4 a4b56897 §absolute-lengths: convert before rounding to
+        // thousandths, so a subpixel fraction of an inch retains its precision.
+        if listed(item.unit, ["in", "cm", "mm", "q", "pt", "pc"]) {
+            let scale: f64 = 96.0
+            if item.unit == "cm" { scale /= 2.54 }
+            if item.unit == "mm" { scale /= 25.4 }
+            if item.unit == "q" { scale /= 101.6 }
+            if item.unit == "pt" { scale /= 72.0 }
+            if item.unit == "pc" { scale /= 6.0 }
+            let n = std.num.parse_f64(item.text) ?? return .None
+            let px = (n * scale).max(-1000000.0).min(1000000.0)
+            return .Some(Value { amount: std.f64.round(px * 1000.0).to_i64() })
+        }
+        if !listed(item.unit, ["", "px", "em", "rem", "%", "vw", "vh"]) { return .None }
+        return .Some(Value { amount, unit: item.unit.clone() })
+    }
+    if item.kind == "hash" || item.kind == "id" { return hex_color(item.text) }
+    if item.kind != "name" { return .None }
+    let name = std.text.ascii_lower_str(item.text)
+    if i < end && t[i].kind == "(" { return functional(name, t, mut i, end) }
+    if name == "transparent" { return .Some(Value { unit: "rgb", alpha: 0 }) }
+    for pair in PALETTE {
+        if pair.0 == name { return .Some(Value { unit: "rgb", rgb: pair.1 }) }
+    }
+    // A bare identifier cannot manufacture the internal unit tag for a number or color.
+    if listed(name, ["rgb", "px", "em", "rem", "vw", "vh", "%"]) { return .None }
+    .Some(Value { unit: name })
+}
+
+/// CSS-wide keywords apply before property-specific validation.
+priv fn wide(s: str) -> bool { s == "initial" || s == "inherit" }
+
+/// Reject unknown keywords, forbidden negative lengths and units in numeric fields.
+priv fn accepts(key: str, v: Value) -> bool {
+    let u = v.unit
+    if wide(u) { return true }
+    if key.ends_with("color") { return u == "rgb" || u == "currentcolor" }
+    if key == "display" {
+        return listed(u, ["none", "block", "inline", "inline-block", "flex", "list-item",
+            "flow-root"])
+    }
+    if key == "list-style-type" {
+        return listed(u, ["none", "disc", "circle", "square", "decimal"])
+    }
+    if key == "font-style" { return listed(u, ["normal", "italic", "oblique"]) }
+    if key == "font-family" { return !u.is_empty() }
+    if key == "font-weight" {
+        return listed(u, ["normal", "bold", "bolder", "lighter"]) ||
+            (u == "" && v.amount >= 1000 && v.amount <= 1000000)
+    }
+    if key == "position" { return listed(u, ["relative", "absolute", "static"]) }
+    if key == "direction" { return u == "ltr" || u == "rtl" }
+    if key == "float" || key == "clear" {
+        return listed(u, ["left", "right", "none"]) || (key == "clear" && u == "both")
+    }
+    if key == "visibility" { return u == "visible" || u == "hidden" }
+    if key == "overflow" { return listed(u, ["visible", "hidden", "auto", "scroll", "clip"]) }
+    if key == "box-sizing" { return u == "border-box" || u == "content-box" }
+    if key == "flex-direction" {
+        return listed(u, ["row", "column", "row-reverse", "column-reverse"])
+    }
+    if key == "justify-content" || key == "align-items" {
+        if listed(u, ["center", "flex-start", "flex-end"]) { return true }
+        if key == "align-items" { return u == "stretch" }
+        return u == "space-between" || u == "space-around"
+    }
+    if key == "flex-grow" || key == "flex-shrink" { return u == "" && v.amount >= 0 }
+    if key.ends_with("-style") {
+        return listed(u, ["solid", "none", "dotted", "dashed", "double", "hidden"])
+    }
+    if key == "line-height" && (u == "normal" || u == "") { return v.amount >= 0 }
+    if key == "vertical-align" {
+        return listed(u, ["baseline", "top", "bottom", "middle", "text-top", "text-bottom",
+            "super", "sub", "px", "%", "em", "rem"]) || (u == "" && v.amount == 0)
+    }
+    if key == "text-align" { return listed(u, ["left", "right", "center", "start", "end"]) }
+    if key == "white-space" {
+        return listed(u, ["normal", "pre", "pre-wrap", "pre-line", "nowrap", "break-spaces"])
+    }
+    if key == "text-decoration-line" { return u == "underline" || u == "none" }
+    let offset = key.starts_with("margin-") || listed(key, ["left", "right", "top", "bottom"])
+    if u == "auto" { return offset || listed(key, ["width", "height", "flex-basis"]) }
+    if u == "none" { return key.starts_with("max-") }
+    if u == "%" && key.starts_with("border-") { return false }
+    if v.amount < 0 && !offset { return false }
+    (u == "" && v.amount == 0) || listed(u, ["px", "%", "em", "rem", "vw", "vh"])
+}
+
+/// Parse unordered border components and reset omitted longhands.
+priv fn border(values: Vec<Value>) -> Option<Vec<Value>> {
+    assert !values.is_empty()
+    assert values.len() <= 4
+    let result: Vec<Value> = [
+        Value { amount: 3000 }, Value { unit: "none" }, Value { unit: "currentcolor" },
+    ]
+    let seen = [false, false, false]
+    for v in values {
+        if wide(v.unit) { return .Some([v.clone(), v.clone(), v.clone()]) }
+        let slot: u64 = 0
+        if accepts("border-color", v) { slot = 2 }
+        else if accepts("border-style", v) { slot = 1 }
+        else if !accepts("border-width", v) { return .None }
+        if seen[slot] { return .None }
+        seen[slot] = true
+        result[slot] = v.clone()
+    }
+    .Some(result)
+}
+
+/// Expand one through four sides in clockwise order. Reject the whole shorthand on error.
+priv fn expand(key: str, values: Vec<Value>, important: bool) -> Vec<Declaration> {
+    let n = values.len()
+    assert n > 0
+    assert n <= 4
+    let result: Vec<Declaration> = []
+    for v in values { if wide(v.unit) && n != 1 { return [] } }
+    let sides = ["top", "right", "bottom", "left"]
+    let fields = ["width", "style", "color"]
+    let all = listed(key, ["border-width", "border-style", "border-color"])
+    for j in 0..4 {
+        let side = sides[j]
+        if key == "border" || key == "border-$side" {
+            let parts = border(values) ?? return []
+            for k in 0..3 {
+                result.push(Declaration {
+                    key: "border-$side-${fields[k]}", value: parts[k].clone(), important,
+                })
+            }
+            continue
+        }
+        let index = if j < n { j } else { j % 2 % n }
+        let v = values[index]
+        let name = ""
+        if all { name = "border-$side-${key[7..]}" }
+        else if key == "margin" || key == "padding" { name = "$key-$side" }
+        else if key == "gap" && j < 2 && n <= 2 {
+            name = if j == 0 { "row-gap" } else { "column-gap" }
+        } else if n == 1 {
+            if key == "margin-$side" || key == "padding-$side" { name = key.clone() }
+            for field in fields {
+                if key == "border-$side-$field" { name = key.clone() }
+            }
+        }
+        if !name.is_empty() {
+            if !accepts(name, v) { return [] }
+            result.push(Declaration { key: name, value: v.clone(), important })
+        }
+    }
+    if !result.is_empty() || n != 1 { return result }
+    let keys: Vec<str> = [
+        "display", "position", "width", "height", "min-width", "max-width", "min-height",
+        "max-height", "box-sizing", "flex-direction", "flex-basis", "flex-grow", "flex-shrink",
+        "justify-content", "align-items", "row-gap", "column-gap", "top", "right", "bottom",
+        "left", "visibility", "overflow", "color", "background-color", "font-size", "line-height",
+        "white-space", "text-align", "text-decoration-line", "list-style-type",
+        "font-style", "font-weight", "font-family",
+        "float", "clear", "vertical-align", "direction",
+    ]
+    let name = if key == "background" { "background-color" } else { key.clone() }
+    if key == "text-decoration" { name = "text-decoration-line" }
+    if !keys.contains(name) || !accepts(name, values[0]) { return [] }
+    [Declaration { key: name, value: values[0].clone(), important }]
+}
+
+/// CSS Fonts 4 §font-prop: reset omitted longhands in the size[/height] family form.
+priv fn font_properties(values: Vec<Value>, important: bool) -> Vec<Declaration> {
+    assert values.len() == 3
+    assert !values[2].unit.is_empty()
+    return [
+        Declaration { key: "font-size",value: values[0].clone(),important },
+        Declaration { key: "line-height",value: values[1].clone(),important },
+        Declaration { key: "font-family",value: values[2].clone(),important },
+        Declaration { key: "font-style",value: Value { unit: "normal" },important },
+        Declaration { key: "font-weight",value: Value { unit: "normal" },important }
+    ]
+}
+
+/// A malformed declaration contributes no winners, even if its prefix was valid.
+priv fn declaration(t: Vec<Token>, start: u64, end: u64) -> Vec<Declaration> {
+    assert start <= end
+    assert end <= t.len()
+    let i = start
+    skip(t, mut i, end)
+    if i == end || t[i].kind != "name" { return [] }
+    let key = std.text.ascii_lower_str(t[i].text)
+    i += 1
+    skip(t, mut i, end)
+    if i == end || t[i].kind != ":" { return [] }
+    i += 1
+    skip(t, mut i, end)
+    let values: Vec<Value> = []
+    if key == "font" {
+        if i == end { return [] }
+        let size = atom(t,mut i,end) ?? return []
+        if !accepts("font-size",size) || wide(size.unit) { return [] }
+        skip(t,mut i,end)
+        let height = Value { unit: "normal" }
+        if i < end && t[i].kind == "/" {
+            i += 1
+            skip(t,mut i,end)
+            if i == end { return [] }
+            height = atom(t,mut i,end) ?? return []
+            if !accepts("line-height",height) || wide(height.unit) { return [] }
+            skip(t,mut i,end)
+        }
+        let names = families(t,mut i,end) ?? return []
+        if wide(names) { return [] }
+        values = [size,height,Value { unit: names }]
+    }
+    if key == "font-family" {
+        let names = families(t,mut i,end) ?? return []
+        values.push(Value { unit: names })
+    }
+    // Ends: consume up to four atoms followed by optional priority.
+    while i < end && t[i].kind != "!" {
+        if values.len() == 4 { return [] }
+        let v = atom(t, mut i, end) ?? return []
+        // CSS Backgrounds 3 a4b56897 §line-width, before shorthand expansion.
+        if key.starts_with("border") {
+            if v.unit == "thin" { v = Value { amount: 1000 } }
+            else if v.unit == "medium" { v = Value { amount: 3000 } }
+            else if v.unit == "thick" { v = Value { amount: 5000 } }
+        }
+        assert i <= end
+        assert v.alpha <= 255
+        assert v.rgb <= 0xffffff
+        values.push(v)
+        skip(t, mut i, end)
+    }
+    if values.is_empty() { return [] }
+    let important = i < end
+    if important {
+        i += 1
+        skip(t, mut i, end)
+        if i == end || t[i].kind != "name" { return [] }
+        if std.text.ascii_lower_str(t[i].text) != "important" { return [] }
+        i += 1
+        skip(t, mut i, end)
+        if i != end { return [] }
+    }
+    if key == "font" { return font_properties(values,important) }
+    let result = expand(key, values, important)
+    assert result.len() <= 12
+    result
+}
+
+test "font shorthand preserves unitless line height and family" {
+    let props = inline_style("font: 20px/1 Ahem")
+    assert props.len() == 5
+    assert props[0].value.amount == 20000
+    assert props[1].value.unit == ""
+    assert props[1].value.amount == 1000
+    assert props[2].value.unit == "ahem"
+}
+
+/// Keep ordered family names in one inherited value. Bound token expansion and list length.
+priv fn families(t: Vec<Token>, mut i: u64, end: u64) -> Option<str> {
+    assert i <= end
+    assert end <= t.len()
+    let names = ""
+    for _ in 0..32 {
+        if i >= end { return .None }
+        let quoted = t[i].kind == "string"
+        if !quoted && t[i].kind != "name" { return .None }
+        let name = t[i].text.clone()
+        i += 1
+        skip(t,mut i,end)
+        // Ends: each additional identifier consumes a token.
+        while !quoted && i < end && t[i].kind == "name" {
+            name.push(" ")
+            name.push(t[i].text)
+            i += 1
+            skip(t,mut i,end)
+        }
+        if name.is_empty() || name.contains(",") || name.len() > 768 { return .None }
+        if !names.is_empty() { names.push(",") }
+        names.push(std.text.ascii_lower_str(name))
+        if i == end || t[i].kind == "!" { return .Some(names) }
+        if t[i].kind != "," { return .None }
+        i += 1
+        skip(t,mut i,end)
+    }
+    .None
+}
+
+test "font family order survives quoted and multiword names" {
+    let values = inline_style("font-family:'Ahem', Times New Roman, serif!important")
+    assert values.len() == 1
+    assert values[0].value.unit == "ahem,times new roman,serif"
+    assert values[0].important
+    assert inline_style("font-family:Arial,").is_empty()
+}
+
+/// Parse style attributes as declaration lists. Nested delimiters cannot start a rule.
+pub fn inline_style(source: str) -> Vec<Declaration> {
+    let t = tokens(source) ?? return []
+    let result: Vec<Declaration> = []
+    let start: u64 = 0
+    for i in 0..t.len() + 1 {
+        if i < t.len() && (t[i].depth != 0 || t[i].kind != ";") { continue }
+        assert start <= i
+        let more = declaration(t, start, i)
+        assert more.len() <= 12
+        result.append_move(more)
+        start = i + 1
+    }
+    result
+}
+
+/// Skip at-rules as complete balanced units. Only top-level commas split selector lists.
+pub fn parse(s: str) -> Vec<Rule> fails { Invalid } {
+    let t = tokens(s)?
+    let rules: Vec<Rule> = []
+    let i: u64 = 0
+    let total: u64 = 0
+    // Ends: consume a whole prelude and any attached block, or stop at EOF.
+    while i < t.len() {
+        skip(t, mut i, t.len())
+        if i == t.len() { break }
+        if t[i].kind == "}" || t[i].kind == ";" {
+            i += 1
+            continue
+        }
+        let at = t[i].kind == "@"
+        let start = i
+        // Ends: one prelude token per iteration.
+        while i < t.len() && (t[i].depth != 0 || (t[i].kind != "{" && t[i].kind != ";")) {
+            i += 1
+        }
+        if i == t.len() { break }
+        let open = i
+        i += 1
+        if t[open].kind == ";" { continue }
+        let properties: Vec<Declaration> = []
+        let from = i
+        // Ends: one token per step through the balanced body, including implicit EOF close.
+        while i < t.len() && t[i].depth > 0 {
+            if !at && t[i].depth == 1 && t[i].kind == ";" {
+                for d in declaration(t, from, i) { properties.push(d.clone()) }
+                from = i + 1
+            }
+            i += 1
+        }
+        if at { continue }
+        if from < i {
+            for d in declaration(t, from, i) { properties.push(d.clone()) }
+        }
+        let left = start
+        for j in start..open + 1 {
+            if j != open && (t[j].depth != 0 || t[j].kind != ",") { continue }
+            if selector(t, left, j) is .Some(sel) {
+                total += properties.len()
+                if rules.len() == RULES_MAX || total > 65536 {
+                    fail Invalid { reason: "CSS rule capacity" }
+                }
+                rules.push(Rule { selector: sel, properties: properties.clone() })
+            }
+            left = j + 1
+        }
+    }
+    assert total <= 65536
+    assert rules.len() <= RULES_MAX
+    rules
+}
+
+/// Compare a keyword against the grammar alternatives.
+priv fn listed(name: str, choices: Vec<str>) -> bool { choices.contains(name) }

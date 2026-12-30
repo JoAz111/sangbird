@@ -1,0 +1,136 @@
+/// HTML dfb63a41 source:148327–148381, 148915–149018 and 153056–153263.
+namespace web_html
+
+/// Only the enumerated spellings acquire mixed case. Unknown names stay folded.
+priv fn svg_case(name: str, attr: bool) -> str {
+    if attr {
+        for key in ["attributeName", "attributeType", "baseFrequency", "baseProfile", "calcMode",
+            "clipPathUnits", "diffuseConstant", "edgeMode", "filterUnits", "glyphRef",
+            "gradientTransform", "gradientUnits", "kernelMatrix", "kernelUnitLength", "keyPoints",
+            "keySplines", "keyTimes", "lengthAdjust", "limitingConeAngle", "markerHeight",
+            "markerUnits", "markerWidth", "maskContentUnits", "maskUnits", "numOctaves",
+            "pathLength", "patternContentUnits", "patternTransform", "patternUnits", "pointsAtX",
+            "pointsAtY", "pointsAtZ", "preserveAlpha", "preserveAspectRatio", "primitiveUnits",
+            "refX", "refY", "repeatCount", "repeatDur", "requiredExtensions", "requiredFeatures",
+            "specularConstant", "specularExponent", "spreadMethod", "startOffset", "stdDeviation",
+            "stitchTiles", "surfaceScale", "systemLanguage", "tableValues", "targetX", "targetY",
+            "textLength", "viewBox", "viewTarget", "xChannelSelector", "yChannelSelector",
+            "zoomAndPan"] {
+            if key.len() != name.len() { continue }
+            if std.text.ascii_lower_str(key) == name { return key.clone() }
+        }
+    } else {
+        for key in ["altGlyph", "altGlyphDef", "altGlyphItem", "animateColor", "animateMotion",
+            "animateTransform", "clipPath", "feBlend", "feColorMatrix", "feComponentTransfer",
+            "feComposite", "feConvolveMatrix", "feDiffuseLighting", "feDisplacementMap",
+            "feDistantLight", "feDropShadow", "feFlood", "feFuncA", "feFuncB", "feFuncG",
+            "feFuncR", "feGaussianBlur", "feImage", "feMerge", "feMergeNode", "feMorphology",
+            "feOffset", "fePointLight", "feSpecularLighting", "feSpotLight", "feTile",
+            "feTurbulence", "foreignObject", "glyphRef", "linearGradient", "radialGradient",
+            "textPath"] {
+            if key.len() != name.len() { continue }
+            if std.text.ascii_lower_str(key) == name { return key.clone() }
+        }
+    }
+    name.clone()
+}
+
+/// Keep qualified attribute spellings for serialization and store their namespace separately.
+priv fn adjust(mut doc: dom.Document, id: u64, ns: dom.Namespace, token: Tag)
+    fails { dom.Invalid } {
+    assert ns != .Html
+    assert dom.occupied(doc, id)
+    doc.nodes[id].ns = ns
+    let attrs = token.attributes.clone()
+    for i in 0..attrs.len() {
+        let key = token.attributes[i].name
+        if ns == .Svg { attrs[i].name = svg_case(key, true) }
+        if ns == .Math && key == "definitionurl" { attrs[i].name = "definitionURL" }
+        if among(key, "xml:lang xml:space") { attrs[i].ns = .Xml }
+        if among(key, "xmlns xmlns:xlink") { attrs[i].ns = .Xmlns }
+        if among(key, "xlink:actuate xlink:arcrole xlink:href xlink:role") ||
+            among(key, "xlink:show xlink:title xlink:type") { attrs[i].ns = .Xlink }
+        dom.set_attribute(mut doc, id, "attr-$i", attrs[i].value)?
+    }
+    dom.token_names(mut doc, id, attrs)?
+}
+
+/// Foreign special elements are general scope boundaries, but never HTML table boundaries.
+priv fn foreign_boundary(doc: dom.Document, id: u64) -> bool {
+    let node = doc.nodes[id]
+    (node.ns == .Svg && among(node.tag, "foreignObject desc title")) ||
+        (node.ns == .Math && among(node.tag, "mi mo mn ms mtext annotation-xml"))
+}
+
+/// The fake fragment root stands in for its context only while it is current.
+priv fn integration(p: Parser, doc: dom.Document, id: u64, token: str) -> bool {
+    let ns = doc.nodes[id].ns
+    if ns == .Html { return true }
+    let name = if id == p.open[0] { p.context } else { doc.nodes[id].tag }
+    if ns == .Svg { return among(name, "foreignObject desc title") }
+    if among(name, "mi mo mn ms mtext") { return !among(token, "mglyph malignmark") }
+    if name != "annotation-xml" { return false }
+    if token == "svg" { return true }
+    let enc = attribute_text(doc, id, "encoding") ?? ""
+    among(std.text.ascii_lower_str(enc), "text/html application/xhtml+xml")
+}
+
+/// Legacy HTML formatting tokens break out of foreign subtrees.
+priv fn breakout(t: Tag, name: str) -> bool {
+    if t.closing { return among(name, "br p") }
+    if name == "font" {
+        for a in t.attributes { if among(a.name, "color face size") { return true } }
+    }
+    among(name, "b big blockquote body br center code dd div dl dt em embed h1 h2 h3 h4 h5 h6") ||
+        among(name, "head hr i img li listing menu meta nobr ol p pre ruby s small span") ||
+        among(name, "strong strike sub sup table tt u ul var")
+}
+
+/// Return None for HTML reprocessing. Never remove the synthetic context or document root.
+priv fn foreign(mut p: Parser, mut doc: dom.Document, name: str) -> Option<Event>
+    fails { Invalid, dom.Invalid } {
+    let current = parent(p) ?? return .None
+    let ns = doc.nodes[current].ns
+    if ns == .Html || (!p.token.closing && integration(p, doc, current, name)) { return .None }
+    if breakout(p.token, name) {
+        for _ in 1..p.open.len() {
+            let top = p.open[p.open.len() - 1]
+            if integration(p, doc, top, "") { break }
+            pop(mut p)
+        }
+        return .None
+    }
+    if p.token.closing {
+        for step in 1..p.open.len() {
+            let pos = p.open.len() - step
+            let node = doc.nodes[p.open[pos]]
+            if node.ns == .Html { return .None }
+            if std.text.ascii_lower_str(node.tag) == name {
+                p.open.truncate(pos)
+                return .Some(.More)
+            }
+        }
+        return .Some(.More)
+    }
+    if !p.token.self_closing && p.open.len() == DEPTH_MAX { pop(mut p) }
+    let id = dom.insert(mut doc, parent(p), allocation_name(name)?, "")?
+    doc.nodes[id].tag = if ns == .Svg { svg_case(name, false) } else { name.clone() }
+    adjust(mut doc, id, ns, p.token)?
+    if !p.token.self_closing { p.open.push(id) }
+    assert doc.nodes[id].ns == ns
+    assert p.open.len() <= DEPTH_MAX
+    .Some(.Inserted { id })
+}
+
+/// Delay emission until the complete closing delimiter, including across input chunks.
+priv fn cdata(mut p: Parser, mut doc: dom.Document, b: u8) fails { Invalid, dom.Invalid } {
+    assert p.state == .Cdata
+    p.data.push_byte(b)
+    let n = p.data.len()
+    assert n > 0
+    if b == '>' && n >= 3 && p.data.byte(n - 2) == ']' && p.data.byte(n - 3) == ']' {
+        p.data.truncate(n - 3)
+        let _ = flush(mut p, mut doc)?
+        p.state = .Data
+    }
+}

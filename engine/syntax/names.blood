@@ -1,0 +1,123 @@
+/// Cached name hashes with bounded probing. The input controls every key, so unusually long
+/// collision runs go to an ordered overflow table even on a host with no randomness capability.
+namespace syntax
+
+@derive(Copy)
+priv struct Entry { hash: u64 = 0, id: u64 = 0, code: Code = .Other }
+priv struct Index {
+    slots: Vec<Entry> = []
+    overflow: std.BTreeMap<str, Entry> = std.BTreeMap.new()
+    spilled: bool = false
+}
+
+/// FNV-1a over UTF-8 bytes. Mask before the next multiplication to bound the product.
+priv fn mix(h: u64, b: u64) -> u64 {
+    assert h <= 0xffffffff
+    assert b < 256
+    ((h ^ b) * 16777619) & 0xffffffff
+}
+
+/// Grow geometrically and move only entries that were previously in the fast table.
+priv fn grow(mut l: Tree) {
+    let old = l.ids.slots.len()
+    assert old == 0 || (old & (old - 1)) == 0
+    let size = std.num.max(128u64, old * 2)
+    let slots = Vec.filled(size, Entry {})
+    for e in l.ids.slots {
+        if e.id == 0 { continue }
+        assert e.id < l.names.len()
+        let placed = for j in 0..12 {
+            let pos = (e.hash + j) & (size - 1)
+            if slots[pos].id != 0 { continue }
+            slots[pos] = e
+            break true
+        } else { false }
+        if !placed {
+            l.ids.overflow.insert(l.names[e.id].clone(), e)
+            l.ids.spilled = true
+        }
+    }
+    l.ids.slots = slots
+}
+
+/// For ASCII, compare the original UTF-16 span directly. Decoded names take the same path
+/// after escape processing so an identifier and its escaped spelling share one entry.
+priv fn lookup(mut l: Tree, hash: u64, raw: [u16], text: str) -> Entry {
+    if l.names.len() * 2 >= l.ids.slots.len() { grow(mut l) }
+    assert l.ids.slots.len() > l.names.len()
+    assert raw.len() == 0 || text.is_empty()
+    let mask = l.ids.slots.len() - 1
+    let vacant = NONE
+    for j in 0..12 {
+        let pos = (hash + j) & mask
+        let e = l.ids.slots[pos]
+        if e.id == 0 {
+            vacant = pos
+            break
+        }
+        if e.hash != hash { continue }
+        let key = l.names[e.id]
+        if raw.len() == 0 {
+            if key == text { return e }
+        } else if key.len() == raw.len() && starts(raw, 0, key) { return e }
+    }
+    let value = if raw.len() == 0 { text.clone() } else { std.utf16.utf16_to_utf8_lossy(raw) }
+    if l.ids.spilled {
+        if l.ids.overflow.get_cloned(value) is .Some(found) { return found }
+    }
+    assert !value.is_empty()
+    let e = Entry { hash, id: l.names.len(), code: keyword(value) }
+    if vacant != NONE {
+        assert l.ids.slots[vacant].id == 0
+        l.ids.slots[vacant] = e
+    } else {
+        l.ids.overflow.insert(value.clone(), e)
+        l.ids.spilled = true
+    }
+    l.names.push(value)
+    e
+}
+
+/// Intern a decoded string literal or non-ASCII identifier by its UTF-8 representation.
+priv fn decoded(mut l: Tree, text: str) -> Entry {
+    assert !text.is_empty()
+    let h = 2166136261u64
+    for j in 0..text.len() { h = mix(h, text.byte(j).to_u64()) }
+    let empty: Vec<u16> = []
+    lookup(mut l, h, empty, text)
+}
+
+/// Bit zero: IdentifierPart. Bit one: IdentifierStart. Bit two: decimal digit.
+priv const ASCII: [u8; 128] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 0, 0, 0, 0, 0, 0,
+    0, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3,
+    3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 0, 0, 0, 0, 3,
+    0, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3,
+    3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 0, 0, 0, 0, 0,
+]
+
+/// Hash while scanning the common narrow case; the slow path validates escapes and scalars.
+priv fn scan_name(s: [u16], mut i: u64, mut t: Token, mut l: Tree) fails { Error } {
+    let start = i
+    let h = 2166136261u64
+    // Ends: one ASCII identifier unit per pass.
+    while i < s.len() {
+        let c = s[i].to_u64()
+        if c >= 128 || ASCII[c] & 1 == 0 { break }
+        h = mix(h, c)
+        i += 1
+    }
+    let c = unit(s, i)
+    let e = if c >= 128 || c == 92 || i == start || digit(unit(s, start)) < 10 {
+        i = start
+        let value = identifier(s, mut i, mut t)?
+        decoded(mut l, value)
+    } else { lookup(mut l, h, s[start..i], "") }
+    assert i > start
+    assert e.id < l.names.len()
+    t.id = e.id
+    if t.kind == .Word { t.code = e.code }
+}

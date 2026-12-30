@@ -1,0 +1,192 @@
+/// OpenType 1.9.1 glyf: packed simple outlines and iterative composite expansion.
+namespace fonts
+
+@derive(Copy)
+priv struct Vertex { p: graphics.Point, on: bool }
+
+pub struct Outline {
+    priv points: Vec<Vertex> = []
+    priv ends: Vec<u64> = []
+}
+
+pub fn point_count(shape: Outline) -> u64 {
+    assert shape.points.len() <= 8192
+    assert shape.points.len() >= shape.ends.len()
+    shape.points.len()
+}
+
+priv fn delta(mut r: std.bytes.Reader, flags: u8, short: u8, same: u8) -> i64 fails { Invalid } {
+    assert short >= 2
+    assert short <= 4
+    assert same == short*8
+    if (flags & short) != 0 {
+        let d = (r.u8() ?? fail Invalid {}).to_i64()
+        if (flags & same) != 0 { return d }
+        return -d
+    }
+    if (flags & same) != 0 { return 0 }
+    (r.i16_be() ?? fail Invalid {}).to_i64()
+}
+
+priv fn simple(mut shape: Outline, data: [u8], contours: u64) fails { Invalid } {
+    if contours == 0 { return }
+    if contours+shape.ends.len() > 2048 { fail Invalid {} }
+    let base = shape.points.len()
+    let count = 0u64
+    for i in 0..contours {
+        let end = word(data,10+2*i)?+1
+        if end <= count || end+base > 8192 { fail Invalid {} }
+        shape.ends.push(base+end)
+        count = end
+    }
+    let pos = 10+2*contours
+    let start = pos+2+word(data,pos)?
+    if start > data.len { fail Invalid {} }
+    let r = std.bytes.Reader.new(data[start..])
+    let flags: Vec<u8> = []
+    // Ends: each flag contributes at least one point, at most count in total.
+    while flags.len() < count {
+        let flag = r.u8() ?? fail Invalid {}
+        let run = if (flag & 8) != 0 { 1+(r.u8() ?? fail Invalid {}).to_u64() } else { 1u64 }
+        if flags.len()+run > count { fail Invalid {} }
+        for _ in 0..run { flags.push(flag) }
+    }
+    assert flags.len() == count
+    let x = 0i64
+    let y = 0i64
+    for f in flags {
+        x += delta(mut r,f,2,16)?
+        if x < -32768 || x > 32767 { fail Invalid {} }
+        shape.points.push(Vertex { p: graphics.Point { x: x.to_f64() }, on: (f & 1) != 0 })
+    }
+    for i in 0..count {
+        y += delta(mut r,flags[i],4,32)?
+        if y < -32768 || y > 32767 { fail Invalid {} }
+        shape.points[base+i].p.y = y.to_f64()
+    }
+    assert shape.points.len() == base+count
+    assert shape.ends[shape.ends.len()-1] == shape.points.len()
+}
+
+@derive(Copy)
+priv struct Component {
+    id: u64, flags: u64, arg1: u64, arg2: u64
+    a: f64 = 1.0, b: f64 = 0.0, c: f64 = 0.0, d: f64 = 1.0
+}
+
+priv fn component(data: [u8], mut pos: u64) -> Component fails { Invalid } {
+    let flags = word(data,pos)?
+    let id = word(data,pos+2)?
+    pos += 4
+    let x = word(data,pos)?
+    let y = x%256
+    if (flags & 1) != 0 {
+        y = word(data,pos+2)?
+        pos += 4
+    } else {
+        x /= 256
+        pos += 2
+    }
+    let m = Component { id, flags, arg1: x, arg2: y }
+    let kind = flags & 200
+    if kind == 8 || kind == 64 || kind == 128 {
+        m.a = signed(data,pos)?.to_f64()/16384.0
+        pos += 2
+        if kind == 128 {
+            m.b = signed(data,pos)?.to_f64()/16384.0
+            m.c = signed(data,pos+2)?.to_f64()/16384.0
+            pos += 4
+        }
+        if kind == 8 { m.d = m.a } else {
+            m.d = signed(data,pos)?.to_f64()/16384.0
+            pos += 2
+        }
+    } else if kind != 0 { fail Invalid {} }
+    if (flags & 32) == 0 && (flags & 256) != 0 {
+        if pos+2+word(data,pos)? > data.len { fail Invalid {} }
+    }
+    assert pos <= data.len
+    assert m.a.abs() <= 2.0
+    assert m.d.abs() <= 2.0
+    m
+}
+
+priv fn transform(m: Component, p: graphics.Point) -> graphics.Point {
+    graphics.Point { x: m.a*p.x+m.c*p.y, y: m.b*p.x+m.d*p.y }
+}
+
+/// Point attachment references earlier points in this parent and local points in this child.
+priv fn attach(mut shape: Outline, parent: u64, base: u64, m: Component) fails { Invalid } {
+    assert parent <= base
+    assert base <= shape.points.len()
+    let shift = graphics.Point {}
+    if (m.flags & 2) == 0 {
+        if parent+m.arg1 >= base || base+m.arg2 >= shape.points.len() { fail Invalid {} }
+        let p = shape.points[parent+m.arg1].p
+        let q = transform(m,shape.points[base+m.arg2].p)
+        shift = graphics.Point { x: p.x-q.x, y: p.y-q.y }
+    } else {
+        if (m.flags & 1) != 0 {
+            shift.x = m.arg1.to_i16().to_f64()
+            shift.y = m.arg2.to_i16().to_f64()
+        } else {
+            shift.x = m.arg1.to_i8().to_f64()
+            shift.y = m.arg2.to_i8().to_f64()
+        }
+        if (m.flags & 2048) != 0 { shift = transform(m,shift) }
+    }
+    for i in base..shape.points.len() {
+        let p = transform(m,shape.points[i].p)
+        p.x += shift.x
+        p.y += shift.y
+        if p.x.abs() > 131072.0 || p.y.abs() > 131072.0 { fail Invalid {} }
+        shape.points[i].p = p
+    }
+}
+
+priv struct Frame {
+    id: u64, pos: u64 = 10, base: u64 = 0
+    done: bool = false
+    placement: Option<Component> = .None
+}
+
+pub fn outline(face: Face, id: u64) -> Outline fails { Invalid } {
+    let shape = Outline {}
+    let stack: Vec<Frame> = [Frame { id }]
+    // Every component costs a push and pop. Depth and total work are independent limits.
+    for _ in 0..512 {
+        let k = stack.len()-1
+        let frame = stack[k].clone()
+        let g = frame.id
+        if g >= face.advances.len() { fail Invalid {} }
+        let data = face.outlines[face.offsets[g]..face.offsets[g+1]]
+        if !frame.done && data.len != 0 {
+            if data.len < 10 { fail Invalid {} }
+            let contours = signed(data,0)?
+            if contours >= 0 { simple(mut shape,data,contours.to_u64())? }
+            else {
+                if contours != -1 || stack.len() >= 32 { fail Invalid {} }
+                let pos = frame.pos
+                let m = component(data,mut pos)?
+                for prev in stack { if prev.id == m.id { fail Invalid {} } }
+                stack[k].pos = pos
+                stack[k].done = (m.flags & 32) == 0
+                stack.push(Frame {
+                    id: m.id, base: shape.points.len(), placement: .Some(m)
+                })
+                continue
+            }
+        }
+        if frame.placement is .Some(m) {
+            assert k > 0
+            attach(mut shape,stack[k-1].base,frame.base,m)?
+        }
+        let _ = stack.pop() ?? fail Invalid {}
+        if stack.is_empty() {
+            assert shape.points.len() <= 8192
+            assert shape.ends.len() <= 2048
+            return shape
+        }
+    }
+    fail Invalid {}
+}

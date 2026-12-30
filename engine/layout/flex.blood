@@ -1,0 +1,105 @@
+/// Single-line Flexbox 1 main-axis distribution and cross-axis alignment.
+namespace layout
+
+/// Convert flex-basis to a border-box size before distributing free space.
+priv fn basis(item: Item, d: u64) -> i64 {
+    assert d < 2
+    let a = item.axes[d]
+    assert a.size >= 0
+    let extra = if item.border_box { 0 } else { a.start + a.end }
+    clamp(a, if item.basis is .Some(n) { n + extra } else { a.size })
+}
+
+/// Shrink factors are scaled by inner base size, unlike grow factors.
+priv fn weight(item: Item, d: u64, growing: bool) -> i64 {
+    assert d < 2
+    assert item.axes[d].size >= 0
+    if growing { item.grow } else { item.shrink * inner(item.axes[d]) }
+}
+
+/// Freeze constrained sizes and redistribute the residual among remaining items.
+priv fn distribute(mut items: Vec<Item>, ids: Vec<u64>, d: u64, free: i64) -> i64 {
+    let remaining = free
+    let frozen: Vec<bool> = Vec.filled(items.len(), false)
+    for pass in 0..ids.len() + 1 {
+        if remaining == 0 { break }
+        // Nonnegative scaled factors can exceed signed range in aggregate. Only their
+        // ratios enter the rounded distribution, so accumulate in the ratio's domain.
+        let total: f64 = 0.0
+        for i in ids {
+            if !frozen[i] { total += weight(items[i], d, free > 0).to_f64() }
+        }
+        if total == 0.0 { break }
+        assert total > 0.0
+        let changed = false
+        let space = remaining
+        let available = total
+        for i in ids {
+            if frozen[i] { continue }
+            let w = weight(items[i], d, free > 0).to_f64()
+            if w == 0.0 { continue }
+            let share = std.f64.round(space.to_f64() * w / available.max(w)).to_i64()
+            let a = items[i].axes[d]
+            let size = clamp(a, a.size + share)
+            assert size <= BOX_MAX
+            if size != a.size + share {
+                frozen[i] = true
+                changed = true
+            }
+            remaining -= size - a.size
+            items[i].axes[d].size = size
+            space -= share
+            available -= w
+        }
+        if !changed || pass == ids.len() { break }
+    }
+    remaining
+}
+
+/// Compute cumulative alignment offsets so integer rounding never loses the last gap.
+priv fn offset(mode: str, free: i64, index: u64, count: u64) -> i64 {
+    assert count > 0
+    assert index < count
+    let j = index.to_i64()
+    let n = count.to_i64()
+    if mode == "center" { return free / 2 }
+    if mode == "flex-end" { return free }
+    if mode == "space-between" && n > 1 && free > 0 { return free * j / (n - 1) }
+    if mode == "space-around" && free > 0 { return free * (2 * j + 1) / (2 * n) }
+    0
+}
+
+/// Reverse the main coordinate only, leaving paint order and cross alignment unchanged.
+priv fn flex(mut items: Vec<Item>, ids: Vec<u64>, parent: Item, s: style.Computed) {
+    if ids.is_empty() { return }
+    let d = parent.main
+    let cross = 1 - d
+    let extent = inner(parent.axes[d])
+    let line = inner(parent.axes[cross])
+    let free = extent - parent.gap * (ids.len() - 1).to_i64()
+    for i in ids {
+        assert i < items.len()
+        let size = basis(items[i], d)
+        items[i].axes[d].size = size
+        free -= size + items[i].axes[d].before + items[i].axes[d].after
+    }
+    let rest = distribute(mut items, ids, d, free)
+    let reverse = style.get(s, "flex-direction").unit.ends_with("-reverse")
+    let justify = style.get(s, "justify-content").unit
+    let align = style.get(s, "align-items").unit
+    let cursor: i64 = 0
+    for j in 0..ids.len() {
+        let i = ids[j]
+        let a = items[i].axes[d]
+        let b = items[i].axes[cross]
+        let at = cursor + offset(justify, rest, j, ids.len())
+        a.origin = if reverse { extent - at - a.after - a.size } else { at + a.before }
+        cursor += a.size + a.before + a.after + parent.gap
+        let space = line - b.before - b.after
+        if b.automatic && align == "stretch" { b.size = clamp(b, space) }
+        b.origin = b.before + offset(align, space - b.size, 0, 1)
+        assert b.size >= 0
+        items[i].axes[d] = a
+        items[i].axes[cross] = b
+    }
+}

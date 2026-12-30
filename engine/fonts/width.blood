@@ -1,0 +1,39 @@
+/// Cache complete horizontal measurements on the immutable face that supplied the metrics.
+namespace fonts
+
+priv struct Word {
+    text: str = ""
+    size: f64 = 0.0
+    width: f64 = 0.0
+    next: u64 = 0
+}
+
+@derive(Copy)
+pub struct Measurement { pub width: f64, pub hit: bool }
+
+pub fn clear_words(mut face: Face) {
+    face.words = []
+}
+
+/// Four slots per set. Bound adversarial collisions and always check the full key.
+pub fn measure_word(mut face: Face, text: str, size: f64) -> Measurement fails { Invalid } {
+    if !(size > 0.0 && size <= 512.0) { fail Invalid {} }
+    if text.len() > 64 {
+        return Measurement { width: measure(face,text,size)?, hit: false }
+    }
+    if face.words.is_empty() { face.words = Vec.filled<Word>(4096,Word {}) }
+    let bucket = (std.hash.fnv1a(text) ^ (size*64.0).to_u64())%1024
+    let start = bucket*4
+    assert start+4 <= face.words.len()
+    let next = face.words[start].next
+    assert next < 4
+    for i in start..(start+4) {
+        if face.words[i].size == size && face.words[i].text == text {
+            return Measurement { width: face.words[i].width, hit: true }
+        }
+    }
+    let width = measure(face,text,size)?
+    face.words[start+next] = Word { text: text.clone(), size, width }
+    face.words[start].next = (next+1)%4
+    Measurement { width, hit: false }
+}

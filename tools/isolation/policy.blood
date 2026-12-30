@@ -1,0 +1,128 @@
+/// Paired checks use the same executable, synthetic directory, listeners and descriptor.
+namespace isolation
+
+/// Report successful opens only after consuming the linear handle.
+priv fn opens(path: str, how: std.sys.OpenHow) -> bool needs { std.sys.Fs } {
+    let .Ok(file) = try std.sys.Fs.open(path, how) else { return false }
+    std.sys.Fs.close_quiet(move file)
+    true
+}
+
+/// Only the parent-owned loopback and local endpoints participate.
+priv fn connects(path: str, port: u16) -> bool needs { std.sys.Net, std.sys.Unix } {
+    if port != 0 {
+        let addr = std.sys.SocketAddr.localhost(port)
+        let .Ok(socket) = try std.sys.Net.connect(addr, .None) else { return false }
+        std.sys.Net.close_quiet(move socket)
+        return true
+    }
+    let .Ok(socket) = try std.sys.Unix.connect(path) else { return false }
+    std.sys.Net.close_quiet(move socket)
+    true
+}
+
+/// The control proves the executable runs; the policy must prevent even its launch.
+priv fn launches() -> Option<bool> needs { std.sys.Process } {
+    let cmd = std.sys.command("/usr/bin/true")
+    cmd.env = .Some([])
+    cmd.timeout_ns = 2000000000
+    match try std.sys.run_bytes(cmd, 64) {
+        .Err(e) => if e.kind == .Denied || e.kind == .NotPermitted { .Some(false) } else { .None }
+        .Ok(result) => if result.spawn.is_none() && result.status == (.Code { code: 0 }) {
+            .Some(true)
+        } else { .None }
+    }
+}
+
+/// Run each operation after entry and return one bit per observation to the parent.
+priv fn probe(args: Vec<str>) -> u8 needs {
+    std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Stdio, std.sys.Process,
+    sandbox.Guard, sandbox_macos.Controls, sandbox_macos.Darwin
+} {
+    let port: Option<u16> = try std.num.parse_u16(args[2])
+    let extra: Option<u64> = try std.num.parse_u64(args[3])
+    let fd = extra ?? return 2
+    let tcp = port ?? return 2
+    if tcp == 0 || fd < 3 || fd > 2147483647 { return 2 }
+    let restricted = args[0] == "--probe-locked"
+    let mapped = sandbox_macos.map_fonts(fd.to_i32(), 16384) ?? return 8
+    defer sandbox_macos.unmap_fonts(move mapped)
+    let (direct, upgrade) = sandbox_macos.writable(fd.to_i32(), mapped) ?? return 8
+    let file = std.os.from_raw(fd.to_i32())
+    let extend = (try std.sys.Fs.truncate(file, 32768)) is .Ok(_)
+    assert std.os.into_raw(move file) == fd.to_i32()
+    if restricted && sandbox.Guard.enter(.PipesOnly) != .Ready { return 3 }
+    if sandbox_macos.extract(mapped, 0, 1) != .Some([42u8]) { return 8 }
+    let (_, after) = sandbox_macos.writable(fd.to_i32(), mapped) ?? return 8
+    let root = args[1]
+    let observed: Vec<bool> = [
+        sandbox_macos.inherited(fd.to_i32()),
+        std.sys.Env.var_non_empty("PAGE_TEST") == .Some("synthetic"),
+        opens("$root/source", .Read),
+        opens("$root/new", .CreateNew),
+        (try std.sys.Fs.list(root)) is .Ok(_),
+        connects("", tcp),
+        connects("$root/socket", 0),
+        sandbox_macos.can_signal_parent(),
+        launches() ?? return 6,
+        sandbox_macos.jit_mapping() ?? return 7,
+        direct, upgrade, extend, after,
+    ]
+    if restricted && sandbox.Guard.enter(.PipesOnly) != .Refused { return 4 }
+    let text = ""
+    for got in observed { text.push(if got { "1" } else { "0" }) }
+    if (try std.sys.Stdio.write_out(text)) is .Err(_) { return 5 }
+    0
+}
+
+/// Each run inherits a fresh descriptor positioned at byte zero and the same proposed env.
+priv fn run_probe(root: str, port: u16, locked: bool) -> str
+    needs { std.sys.Fs, std.sys.Process, sandbox.Guard, sandbox_macos.Controls }
+    fails { std.sys.IoError } {
+    let mode: std.sys.OpenHow = if locked { .ReadNonBlockNoFollow } else { .ReadWriteNoFollow }
+    let file = std.sys.Fs.open("$root/source", mode)?
+    let fd = sandbox_macos.inherit(file)
+    std.sys.Fs.close_quiet(move file)
+    if fd < 3 { fail std.sys.io(.Invalid, "dup") }
+    let cmd = std.sys.command("./out/isolation")
+    cmd.env = .Some(["PAGE_TEST=synthetic"])
+    cmd.args = [
+        if locked { "--probe-locked" } else { "--probe-control" }, root.clone(), "$port", "$fd"
+    ]
+    cmd.timeout_ns = 5000000000
+    if locked && (try renderers.prepare(mut cmd)) is .Err(_) {
+        let _ = sandbox_macos.release(fd)
+        fail std.sys.io(.Denied, "policy")
+    }
+    let options = std.sys.SpawnOptions.piped()
+    options.stderr = .Null
+    let result = try std.sys.spawn_io(cmd, options)
+    let released = sandbox_macos.release(fd)
+    let .Ok(child) = result else { fail std.sys.io(.Invalid, "child") }
+    let out = child.close()?
+    if !released || out.status != (.Code { code: 0 }) { fail std.sys.io(.Invalid, "child status") }
+    out.stdout
+}
+
+/// Listeners stay live for both children; the restricted run precedes the exclusive create.
+priv fn verify_policy() -> bool needs {
+    std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Stdio,
+    sandbox.Guard, sandbox_macos.Controls
+} fails { std.sys.IoError } {
+    let dir = std.r#test.TempDir.new()?
+    defer dir.close_quiet()
+    let root = dir.path()
+    std.sys.Fs.write("$root/source", Vec.filled<u8>(16384, 42))?
+    let addr = std.sys.SocketAddr.localhost(0)
+    let tcp = std.sys.Net.listen(addr, std.sys.ListenOptions { backlog: 4 })?
+    defer std.sys.Net.close_quiet(move tcp)
+    let local = std.sys.Unix.listen("$root/socket", 4)?
+    defer std.sys.Net.close_quiet(move local)
+    let port = std.sys.Net.local_port(tcp)?
+    let denied = run_probe(root, port, true)?
+    let allowed = run_probe(root, port, false)?
+    std.sys.Stdio.eprintln("fd env open create list tcp unix signal spawn MAP_JIT")
+    std.sys.Stdio.eprintln("shared-write mprotect extend mprotect-after")
+    std.sys.Stdio.eprintln("control=$allowed restricted=$denied")
+    denied == "00000000000000" && allowed == "11111111111111"
+}

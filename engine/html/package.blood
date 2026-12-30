@@ -1,0 +1,9 @@
+/// Streaming tokenizer and tree construction.
+Package {
+    name: "web_html"
+    version: "0.0.1"
+    caps: []
+    deps: [
+        Dep { name: "dom", caps: [] }
+    ]
+}

@@ -1,0 +1,187 @@
+/// Exhaust every four-delivery schedule after starting A, including duplicate deliveries.
+/// The prefix is the state key: replay gives each branch its own linear ID namespace.
+namespace models
+
+priv const EVENTS: u64 = 11
+priv const DELIVERIES: u64 = 4
+
+@derive(Copy)
+priv struct Schedules { mutant: bool }
+
+/// Record document and principal together; serialization alone would lose opaque identity.
+@derive(Eq)
+priv struct Principal {
+    doc: navigation.Document
+    origin: policy.Origin
+    nav: navigation.LoadId
+}
+
+/// Compare trusted state before and after each input, including stale and failure paths.
+priv fn principal(s: browser_navigation.State) -> Option<Principal> {
+    let .Some(c) = s.committed else { return .None }
+    .Some(Principal { doc: c.doc_id, origin: c.origin.clone(), nav: c.nav_id })
+}
+
+/// Start B once. A and B deliberately reuse the same endpoint to expose an ID-only bug.
+priv fn deliver(mut s: browser_navigation.State, mut ids: navigation.Routes,
+    sender: navigation.SenderId, event: u64, mutant: bool)
+    -> str fails { navigation.Exhausted, std.Malformed }
+{
+    let before = principal(s)
+    let replacing = event == 2 && s.pending.is_some() && active_reload(s)
+    let closed = s.closed
+    let active = match s.pending { .Some(p) => p.nav_id.id.raw(), .None => 0 }
+    let raw: u64 = if event == 2 || event == 4 || event == 6 { 2 } else { 1 }
+    let id = identity.NavigationId.from_raw(raw) ?? fail navigation.Exhausted {}
+    let nav = navigation.LoadId { id }
+    let doc = navigation.document(raw)?
+    let other = identity.FrameId.from_raw(2) ?? fail navigation.Exhausted {}
+    let endpoint = if event == 9 { navigation.SenderId { endpoint: other } } else { sender }
+    let expected = !closed && (event == 1 || event == 2) && active == raw
+    match event {
+        0 => {
+            let b = address.parse("https://b.test/")?
+            let _ = browser_navigation.start_navigation(mut s, mut ids, sender, b, true, .None)?
+        }
+        1 | 2 | 9 => {
+            let route = nav
+            if mutant && active == 2 && event == 1 {
+                let live = identity.NavigationId.from_raw(active) ?? fail navigation.Exhausted {}
+                route = navigation.LoadId { id: live }
+            }
+            let _ = browser_navigation.handle_ready(mut s, mut ids, endpoint, route, doc)?
+        }
+        3 | 4 => {
+            let _ = browser_navigation.handle_failure(mut s, nav, .NetworkFailed)
+        }
+        5 | 6 => {
+            let next = address.parse("https://redirect.test/")?
+            let _ = browser_navigation.handle_redirect(mut s, nav, next)
+        }
+        7 => { let _ = browser_navigation.handle_renderer_crash(mut s, sender) }
+        8 => { let _ = browser_navigation.close_frame(mut s) }
+        10 => { let _ = browser_navigation.restore_entry(mut s, mut ids, sender, 0)? }
+        _ => { fail navigation.Exhausted {} }
+    }
+    let after = principal(s)
+    if s.closed && s.pending.is_some() { return "closed pending" }
+    if closed && (!s.closed || before != after) { return "closed commit" }
+    if !browser_navigation.valid(s) { return "history" }
+    if !expected && before != after {
+        if event == 3 || event == 4 { return "failure replaced document" }
+        return "revoked commit"
+    }
+    if expected {
+        if replacing && s.history.len() != 1 { return "reload appended" }
+        let .Some(c) = after else { return "missing commit" }
+        if c.doc != doc || c.nav != nav || s.pending.is_some() { return "wrong commit" }
+    }
+    if after is .Some(c) {
+        if s.cursor >= s.history.len() { return "cursor" }
+        if s.history[s.cursor].doc_id != c.doc.id { return "active entry" }
+    }
+    ""
+}
+
+/// When the only B start is a reload its URL matches A unless subsequently redirected.
+priv fn active_reload(s: browser_navigation.State) -> bool {
+    let .Some(p) = s.pending else { return false }
+    let .Some(c) = s.committed else { return false }
+    p.url.href() == c.url.href() && p.redirects == 0
+}
+
+/// Independent route oracle. In particular, accepting A after a failed supersession
+/// must fail even if the implementation still believes A owns the frame.
+priv fn expected_route(active: u64, closed: bool, event: u64) -> u64 {
+    if closed || event == 7 || event == 8 { return 0 }
+    if event == 0 { return 2 }
+    if (event == 1 || event == 3) && active == 1 { return 0 }
+    if (event == 2 || event == 4) && active == 2 { return 0 }
+    active
+}
+
+/// Replay from the same authority root. Failures of setup or allocation are proof failures.
+priv fn replay_schedule(events: Vec<u64>, mutant: bool)
+    -> str fails { navigation.Exhausted, std.Malformed }
+{
+    let (frame, sender) = navigation.bind(1, 1)?
+    let ids = navigation.Routes.open()
+    defer navigation.Routes.dispose(move ids)
+    let s = browser_navigation.State.new(frame)
+    let a = address.parse("https://a.test/")?
+    let _ = browser_navigation.start_navigation(mut s, mut ids, sender, a, true, .None)?
+    let .Some(initial) = s.pending else { return "missing A" }
+    if initial.nav_id.id.raw() != 1 || !browser_navigation.valid(s) { return "initial navigation" }
+    let active: u64 = 1
+    let closed = false
+    for event in events {
+        if event == 10 {
+            if !closed && s.committed.is_some() { active = 2 }
+        } else {
+            active = expected_route(active, closed, event)
+        }
+        closed = closed || event == 8
+        let error = deliver(mut s, mut ids, sender, event, mutant)?
+        if !error.is_empty() { return error }
+        let route = match s.pending { .Some(p) => p.nav_id.id.raw(), .None => 0 }
+        if route != active || s.closed != closed { return "route ownership" }
+        if event == 7 && s.committed is .Some(c) && c.live { return "crashed lease" }
+    }
+    ""
+}
+
+/// A finite prefix tree avoids merging states that differ only in renderer ownership.
+impl verify.Model<Vec<u64>, u64> for Schedules {
+    /// Root is just after the first start.
+    fn init(_m: Self, mut out: Vec<Vec<u64>>) { out.push([]) }
+
+    /// Event zero starts B. All other inputs can repeat in any order.
+    fn actions(_m: Self, prefix: Vec<u64>, mut out: Vec<u64>) {
+        if prefix.len() == DELIVERIES { return }
+        for event in 0..EVENTS {
+            if event == 0 || event == 10 {
+                if prefix.contains(0) || prefix.contains(10) { continue }
+            }
+            out.push(event)
+        }
+    }
+
+    /// Append one delivery, preserving the full counterexample.
+    fn step(_m: Self, prefix: Vec<u64>, event: u64) -> Option<Vec<u64>> {
+        let next = prefix.clone()
+        next.push(event)
+        .Some(move next)
+    }
+
+    /// Every reachable prefix is checked against the production transition functions.
+    fn check(m: Self, prefix: Vec<u64>, mut broken: Vec<verify.FailureId>) {
+        let error = replay_schedule(prefix, m.mutant) ?? "replay failed"
+        if !error.is_empty() {
+            broken.push(verify.FailureId.invariant("navigation", .Custom(error)))
+        }
+    }
+}
+
+/// At depth d there are 9^d schedules without B and 2*d*9^(d-1) containing B.
+priv fn check_navigation() -> bool needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let options = verify.ExploreOptions { name: "navigation", max_states: .Some(15000) }
+    let sound = verify.spec<Schedules, Vec<u64>, u64>(Schedules { mutant: false })
+    let mutant = verify.spec<Schedules, Vec<u64>, u64>(Schedules { mutant: true })
+    let proof = mutant.try_explore(options).verdict
+    let gate = verify.breaks("accept stale A", proof, kind: .Some(.Custom("revoked commit")))
+    if !(gate is .Caught { .. }) { return false }
+    let .Violated { witness: .Trace { steps, .. }, .. } = proof else { return false }
+    if steps.len() != 2 || steps[0] != 0 || steps[1] != 1 { return false }
+    std.sys.Stdio.write_out("navigation: 1/1 mutant caught, stale trace $steps\n")?
+    match sound.try_explore(options).verdict {
+        .Proved { stats: .Graph { states, edges, depth, .. } } => {
+            std.sys.Stdio.write_out("navigation: $states states, $edges edges, depth $depth\n")?
+            states == 1 + 11 + 117 + 1215 + 12393 && edges + 1 == states && depth == DELIVERIES
+        }
+        .Violated { id, witness: .Trace { steps, .. }, .. } => {
+            std.sys.Stdio.write_out("navigation: ${id.text()} after $steps\n")?
+            false
+        }
+        _ => false
+    }
+}

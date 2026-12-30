@@ -1,0 +1,173 @@
+/// Offline renderer. Only this executable reads a local fixture or writes output.
+namespace headless
+
+@derive(cli.Command)
+@cli.Command(name: "headless")
+priv struct Options {
+    @cli.Command(help: "Use installed macOS fonts (system)")
+    fonts: Option<str>,
+    @cli.Command(help: "Use a trusted local test face")
+    font_file: Option<str>,
+    @cli.Command(help: "Local fixture path", default: "goldens/page/order.html")
+    input: str,
+    @cli.Command(help: "Viewport width in CSS pixels", default: "16")
+    width: u64,
+    @cli.Command(help: "Viewport height in CSS pixels", default: "8")
+    height: u64,
+    @cli.Command(help: "Vertical offset in CSS pixels", default: "0")
+    scroll_y: u64,
+    @cli.Command(help: "Advance virtual milliseconds after load and before drawing", default: "0")
+    advance_ms: u64,
+    @cli.Command(help: "Write a binary PNG to stdout instead of a readable trace")
+    png: bool,
+    @cli.Command(help: "Yield and trace environments after every instruction; recheck styles")
+    stress: bool,
+}
+
+/// PNG chunks cover type and payload with a CRC, excluding the length field.
+priv fn chunk(mut file: std.bytes.Bytes, kind: str, data: [u8]) {
+    assert kind.len() == 4
+    assert data.len <= std.u32.MAX.to_u64()
+    file.push_u32_be(data.len.to_u32())
+    file.push_str(kind)
+    file.push_bytes(data)
+    file.push_u32_be(std.hash.crc32_from(std.hash.crc32(kind), data))
+}
+
+/// A single non-interlaced RGBA image, filter zero, using Blood's zlib stream.
+priv fn png(surface: compositor.Surface) -> Vec<u8> {
+    let file = std.bytes.Bytes.new()
+    file.push_bytes([137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8])
+    let header = std.bytes.Bytes.new()
+    header.push_u32_be(surface.width.to_u32())
+    header.push_u32_be(surface.height.to_u32())
+    header.push_bytes([8u8, 6u8, 0u8, 0u8, 0u8])
+    chunk(mut file, "IHDR", header)
+    let raw = std.bytes.Bytes.new()
+    for y in 0..surface.height {
+        raw.push_byte(0)
+        for x in 0..surface.width { raw.push_u32_be(surface.pixels[y * surface.width + x]) }
+    }
+    assert raw.len() == surface.height + 4 * surface.pixels.len()
+    chunk(mut file, "IDAT", std.compress.deflate.deflate_zlib(raw))
+    chunk(mut file, "IEND", [])
+    std.bytes.Bytes.into_vec(move file)
+}
+
+/// Jump to each wakeup. A self-rescheduling zero-delay callback cannot consume unlimited turns.
+priv fn advance(mut doc: page.Page, limit: u64) -> bool fails { page.Problem } {
+    if limit == 0 { return true }
+    for _ in 0..65536 {
+        let due = page.deadline(doc) ?? return true
+        if due > limit { return true }
+        let _ = page.tick(mut doc, due)?
+    }
+    let due = page.deadline(doc) ?? return true
+    due > limit
+}
+
+/// The guest receives only bytes; it cannot resolve another path or authorize a fetch.
+priv fn present(o: Options) needs { std.sys.Fs, std.sys.Stdio } fails {
+    std.sys.IoError, page.Problem, display.Invalid
+} {
+    let data = std.sys.Fs.read_regular_bounded_nofollow(o.input, page.INPUT_BYTES_MAX)?
+    let doc = page.load(data, page.Options {
+        width: o.width, height: o.height, stress: o.stress,
+    })?
+    if !advance(mut doc, o.advance_ms)? {
+        std.sys.Stdio.eprintln("headless: virtual turn budget exhausted")
+    }
+    page.resolve_images(mut doc, images.embedded)
+    if o.fonts.is_some() && o.font_file.is_some() {
+        fail page.Problem { reason: "choose one font source" }
+    }
+    if o.font_file is .Some(path) {
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(path,83886080)?
+        let catalog = page.test_face(bytes)?
+        let record = font_store.Record { id: 1 }
+        let files: Vec<font_store.Fixture> = [
+            font_store.Fixture { record, bytes: std.bytes.Bytes.into_vec(move bytes) }
+        ]
+        provide { font_store.Memory(move files) } { output(move doc,o,.Some(catalog))? }
+    } else if o.fonts is .Some(mode) {
+        if mode != "system" { fail page.Problem { reason: "expected --fonts system" } }
+        provide { fonts_macos.System } { output(move doc,o,.None)? }
+    } else {
+        provide { font_store.Refuse } { output(move doc,o,.None)? }
+    }
+}
+
+/// Adapt the broker to a page request without granting filesystem access.
+priv layer Reader: page.FontBytes needs { font_store.Installed } {
+    fn fetch_face(id: u64) -> Option<Vec<u8>> { font_store.Installed.read(id) }
+}
+
+/// Decode the compact directory once; both sides fetch bytes independently.
+priv fn catalog_for(raw: font_store.Catalog) -> page.Catalog {
+    let result = page.catalog(raw.fallback)
+    result.serif = raw.serif.clone()
+    result.sans = raw.sans.clone()
+    result.mono = raw.mono.clone()
+    result.interface_family = raw.system.clone()
+    for f in raw.faces {
+        page.register(mut result,f.id,f.index,f.names,f.os,f.head,f.variable)
+    }
+    result
+}
+
+/// Finish after resolving font demand, so scrolling sees the measured document height.
+priv fn output(move doc: page.Page,o: Options,test_catalog: Option<page.Catalog>)
+    needs { font_store.Installed,std.sys.Stdio }
+    fails { std.sys.IoError,page.Problem,display.Invalid } {
+    let raw = font_store.Installed.list() ?? font_store.Catalog {}
+    let cache = compositor.font_cache(raw)
+    if !raw.faces.is_empty() {
+        let catalog = test_catalog ?? catalog_for(raw)
+        provide { Reader } { page.resolve_fonts(mut doc,catalog) }
+    }
+    let _ = page.scroll(mut doc, o.scroll_y)?
+    let answer = page.finish(move doc)?
+    let image = compositor.raster_installed(answer.frame,mut cache)?
+    if o.png {
+        if answer.frame.truncated { std.sys.Stdio.eprintln("headless: display budget exhausted") }
+        std.sys.Stdio.write_out(png(image))?
+    } else {
+        std.sys.Stdio.write_out(answer.trace)?
+        std.sys.Stdio.write_out(display.describe(answer.frame)?)?
+        if image.pixels.len() <= 4096 { std.sys.Stdio.write_out(compositor.rows(image))? }
+    }
+}
+
+test "virtual time visits interval deadlines before the first frame" {
+    let s = "<body><script>var n=0;var id=setInterval(()=>{if(++n===3)clearInterval(id)},5);"
+    s.push("requestAnimationFrame(t=>document.title=n+':'+t)</script>")
+    let doc = page.load(s, page.Options {})?
+    assert advance(mut doc, 15)?
+    assert page.title(doc).is_empty()
+    assert advance(mut doc, 16)?
+    assert page.title(doc) == "3:16"
+}
+
+/// Refused inputs return a failing status and never write a partial render.
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try {
+            present(cli.parse<Options>(std.os.args())?)?
+            0
+        } catch {
+            page.Problem { reason, at } => {
+                std.sys.Stdio.eprintln("headless: $reason (offset $at)")
+                1
+            }
+            display.Invalid { reason } => {
+                std.sys.Stdio.eprintln("headless: $reason")
+                1
+            }
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("headless: cannot read fixture or write output")
+                2
+            }
+            u => cli.report(u)
+        }
+    }
+}

@@ -1,0 +1,112 @@
+/// Single-threaded renderer startup. No profile text or path is supplied by the caller.
+namespace sandbox_macos
+
+pub extern service Darwin {
+    @target(os: "macos")
+    priv fn shared(addr: u64, n: u64, prot: i32, flags: i32, fd: i32, off: u64) -> u64 = "mmap";
+    @target(os: "macos")
+    priv fn discard(addr: u64, n: u64) -> i32 = "munmap";
+    @target(os: "macos")
+    priv fn copy(@ptr mut dst: [u8], addr: u64, n: u64) -> u64 = "memcpy";
+    @target(os: "macos")
+    priv fn duplicate_font(fd: i32) -> i32 = "dup";
+    @target(os: "macos")
+    priv fn pid() -> i32 = "getpid";
+    @target(os: "macos")
+    priv fn path(pid: i32, @ptr mut dst: [u8], bytes: u32) -> i32 = "proc_pidpath";
+    @target(os: "macos")
+    priv fn signal(pid: i32, number: i32) -> i32 = "kill";
+    @target(os: "macos")
+    priv fn list(pid: i32, kind: i32, arg: u64, @ptr mut dst: [u32], bytes: i32) -> i32
+        = "proc_pidinfo";
+    @target(os: "macos")
+    priv fn close(fd: i32) -> i32 = "close";
+    @target(os: "macos")
+    priv fn apply(profile: std.ffi.CStr, flags: u64, mut error: u64) -> i32 = "sandbox_init";
+    @target(os: "macos")
+    priv fn release(error: u64) = "sandbox_free_error";
+}
+
+/// Resolve a trusted sibling of the running desktop, independent of the working directory.
+pub fn helper() -> Option<str> needs { Darwin } {
+    if std.os.target() is .MacOs {
+        let buf: [u8; 4096] = [0; 4096]
+        let n = Darwin.path(Darwin.pid(), mut buf, 4096)
+        if n <= 0 || n >= 4096 { return .None }
+        let path = std.text.from_utf8_slice(buf[..n.to_u64()]) ?? return .None
+        if !path.starts_with("/") { return .None }
+        let dir = std.path.parent(path) ?? return .None
+        return .Some("$dir/renderer")
+    }
+    .None
+}
+
+/// PROC_PIDLISTFDS returns pairs of int32 descriptor and uint32 type. A full buffer
+/// may be truncated, so refuse it. Do not rely on the current soft descriptor limit.
+priv fn isolate() -> bool needs { Darwin } {
+    if std.os.target() is .MacOs {
+        let entries: [u32; 8192] = [0; 8192]
+        let size = Darwin.list(Darwin.pid(), 1, 0, mut entries, 32768)
+        if size < 16 || size >= 32768 || size % 8 != 0 { return false }
+        for i in 0..(size.to_u64() / 8) {
+            let fd = entries[2 * i].to_i32()
+            if fd < 0 || (fd >= 2 && Darwin.close(fd) != 0) { return false }
+        }
+        if Darwin.list(Darwin.pid(), 1, 0, mut entries, 32768) != 16 { return false }
+        // PROX_FDTYPE_PIPE is 6. A redirected file or terminal grants unexpected authority.
+        if entries[1] != 6 || entries[3] != 6 { return false }
+        return (entries[0] == 0 && entries[2] == 1) || (entries[0] == 1 && entries[2] == 0)
+    }
+    false
+}
+
+/// Dynamic code generation requires a separate denial even with deny-default.
+priv fn profile() -> std.ffi.CStr {
+    c"(version 1)(deny default (with no-report))(deny process-info*)(deny dynamic-code-generation)"
+}
+
+/// A second installation fails closed, including when Seatbelt prevents re-enumeration.
+priv fn restrict() -> sandbox.Status needs { Darwin } {
+    if std.os.target() is .MacOs {
+        if !isolate() { return .Refused }
+        let error: u64 = 0
+        let status = Darwin.apply(profile(), 0, mut error)
+        if error != 0 { Darwin.release(error) }
+        if status != 0 { return .Refused }
+        return .Ready
+    }
+    .Unsupported
+}
+
+/// Both stages match exhaustively so a future policy requires an explicit implementation.
+pub layer Mac: sandbox.Guard needs { Darwin } {
+    fn prepare(policy: sandbox.Policy) -> sandbox.Status {
+        match policy {
+            .PipesOnly => if std.os.target() is .MacOs { .Ready } else { .Unsupported }
+        }
+    }
+    fn enter(policy: sandbox.Policy) -> sandbox.Status {
+        match policy { .PipesOnly => restrict() }
+    }
+}
+
+/// SDK sys/proc_info.h: PROC_PIDTASKINFO is 4, six u64 and twelve i32 fields.
+/// The second u64 is resident bytes. Reject incomplete or missing observations.
+pub layer Supervisor: sandbox.Monitor needs { Darwin } {
+    fn resident(pid: u32) -> Option<u64> {
+        if std.os.target() is .MacOs && pid > 1 && pid <= 2147483647 {
+            let info: [u32; 24] = [0; 24]
+            if Darwin.list(pid.to_i32(), 4, 0, mut info, 96) != 96 { return .None }
+            return .Some(info[2].to_u64() | (info[3].to_u64() << 32))
+        }
+        .None
+    }
+    fn stop(pid: u32) -> bool {
+        if std.os.target() is .MacOs && pid > 1 && pid <= 2147483647 {
+            return Darwin.signal(pid.to_i32(), 9) == 0
+        }
+        false
+    }
+}
+
+pub bundle Host = { Darwin, Mac, Supervisor }

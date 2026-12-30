@@ -1,0 +1,35 @@
+/// Click activation through the page hit tester, including script changes during propagation.
+namespace page
+
+test "nested link preserves raw attributes and delivers once" {
+    let s = "<style>body{margin:0}span{display:block;width:80px;height:32px}</style>"
+    s.push("<a href='../x?y=2&amp;z=3' target='Frame'><span>text</span></a>")
+    let state = load(s, Options { width: 100, height: 64, stress: true })?
+    assert click(mut state, 1, 1)?
+    let request = take_navigation(mut state) ?? fail Problem { reason: "missing activation" }
+    assert request.href == "../x?y=2&z=3"
+    assert request.target == .Some("Frame")
+    assert state.doc.nodes[request.source].tag == "a"
+    assert take_navigation(mut state).is_none()
+}
+
+test "canceling prevents activation while stopping propagation alone does not" {
+    let s = "<body><a href=old><span>x</span></a><script>var a=document.body.firstChild;"
+    s.push("a.addEventListener('click',e=>e.preventDefault(),{once:true});")
+    s.push("a.addEventListener('click',e=>{e.stopPropagation();a.setAttribute('href','')},")
+    s.push("{once:true});")
+    s.push("</script>")
+    let state = load(s, Options { stress: true })?
+    let target = 5u64
+    assert state.doc.nodes[target].tag == "#text"
+    deliver(mut state, target)?
+    assert take_navigation(mut state).is_none()
+    deliver(mut state, target)?
+    let request = take_navigation(mut state) ?? fail Problem { reason: "missing activation" }
+    assert request.href == ""
+    assert request.target.is_none()
+    assert request.source == 3
+    let _ = dom.remove_attribute(mut state.doc, request.source, "href")
+    deliver(mut state, target)?
+    assert take_navigation(mut state).is_none()
+}

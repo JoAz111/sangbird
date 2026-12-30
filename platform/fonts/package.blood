@@ -1,0 +1,6 @@
+/// Broker contract without file access.
+Package {
+    name: "font_store"
+    version: "0.0.1"
+    caps: []
+}

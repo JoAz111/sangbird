@@ -1,0 +1,28 @@
+/// A run in a page must resolve back to the same provider ID at paint time.
+namespace fonts
+
+test "font set refuses unknown IDs and measures the selected face" {
+    let book = Book {}
+    assert !supply(mut book,42,fixture())
+    book.list.push(Description { id: 42, family: "Ahem" })
+    assert supply(mut book,42,fixture())
+    assert book.ids[0] == 42
+    assert measure_word(mut book.faces[0],"AV",20.0)?.width == measure(parse(fixture())?,"AV",20.0)?
+}
+
+/// Random complete runs include missing glyphs, spaces, and an outlined scalar.
+test "cached width and painted advance agree" (seed: u64, mut t: std.Tape) {
+    let face = parse(composite())?
+    let pixels = graphics.surface(128,64,[255,255,255,255])
+    let size = t.uint_span(1,1024).to_f64()/16.0
+    let alphabet = ["A","V"," ","😀","Ω","x","i","-"]
+    let value = ""
+    for _ in 0..t.uint_span(1,48) { value.push(alphabet[t.pick(8)]) }
+    let first = measure_word(mut face,value,size)?
+    let second = measure_word(mut face,value,size)?
+    let x = t.pick(64).to_f64()/64.0
+    let result = draw(mut face,mut pixels,value,size,x,40,[0,0,0,255])?
+    assert first.width == result.width
+    assert second.width == result.width
+    assert second.hit == (value.len() <= 64)
+}

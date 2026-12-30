@@ -1,0 +1,12 @@
+/// Socket access is provided only at the executable boundary.
+Package {
+    name: "network"
+    version: "0.0.1"
+    caps: []
+    deps: [
+        Dep { name: "address", caps: [] }
+        Dep { name: "resources", caps: [] }
+        Dep { name: "transport", caps: [] }
+        Dep { name: "web_brotli", caps: [] }
+    ]
+}

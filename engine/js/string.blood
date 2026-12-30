@@ -1,0 +1,113 @@
+/// String.prototype operates on code units, retaining unmatched surrogates in every slice.
+namespace js
+
+/// Find the first or last matching code-unit subsequence between inclusive start positions.
+priv fn find_units(text: Vec<u16>, needle: Vec<u16>, first: u64, end: u64, last: bool)
+    -> Option<u64> {
+    assert first <= text.len()
+    assert end <= text.len()
+    if first > end { return .None }
+    for offset in 0..end - first + 1 {
+        let i = if last { end - offset } else { first + offset }
+        if needle.len() > text.len() - i { continue }
+        let matches = for j in 0..needle.len() {
+            if text[i + j] != needle[j] { break false }
+        } else { true }
+        if matches { return .Some(i) }
+    }
+    .None
+}
+
+/// Split on literal units; an empty separator yields individual UTF-16 units.
+priv fn split_units(mut vm: Realm, text: Vec<u16>, separator: Value, limit: Value)
+    -> Value fails { Fault } {
+    let output = create(mut vm, true)?
+    let count = if limit is .Undefined { ITEMS_MAX } else { uint32(number(limit)) }
+    if count == 0 { return output }
+    if separator is .Undefined {
+        put(mut vm, output, "0", .Text { units: text.clone() })?
+        return output
+    }
+    let needle = stringify(separator)?
+    let start: u64 = 0
+    for i in 0..text.len() + 1 {
+        if i == count { break }
+        assert start <= text.len()
+        if needle.is_empty() {
+            if start == text.len() { break }
+            put(mut vm, output, "$i", .Text { units: [text[start]] })?
+            start += 1
+            continue
+        }
+        let matched = find_units(text, needle, start, text.len(), false)
+        let end = matched ?? text.len()
+        assert end >= start
+        put(mut vm, output, "$i", .Text { units: text.slice(start, end) })?
+        if matched.is_none() { break }
+        start = end + needle.len()
+    }
+    output
+}
+
+/// Normalize substring bounds independently of slice's negative offset rule.
+priv fn string_method(mut vm: Realm, name: str, receiver: Value, args: Vec<Value>)
+    -> Value fails { Fault } {
+    let text = stringify(receiver)?
+    let n = text.len()
+    let a = args.get(0) ?? Value.Undefined
+    let b = args.get(1) ?? Value.Undefined
+    assert n <= STRING_UNITS_MAX
+    assert name.starts_with("String.")
+    if name == "String.trim" { return .Text { units: trimmed(text) } }
+    if name == "String.split" { return split_units(mut vm, text, a, b)? }
+    if name == "String.toLowerCase" || name == "String.toUpperCase" {
+        for i in 0..n {
+            if text[i] >= 128 { continue }
+            let byte = text[i].to_u8()
+            text[i] = if name == "String.toLowerCase" { std.text.ascii_lower(byte).to_u16() }
+                else { std.text.ascii_upper(byte).to_u16() }
+        }
+        return .Text { units: text }
+    }
+    if name == "String.charAt" || name == "String.charCodeAt" {
+        let i = position(a, n, 0, false)
+        let absent = i >= n || number(a).trunc() < 0.0
+        if name == "String.charAt" {
+            if absent { return .Text { units: [] } }
+            return .Text { units: [text[i]] }
+        }
+        if absent { return .Number { value: std.f64.NAN } }
+        return .Number { value: text[i].to_f64() }
+    }
+    if name == "String.slice" || name == "String.substring" {
+        let relative = name == "String.slice"
+        let i = position(a, n, 0, relative)
+        let j = position(b, n, n, relative)
+        if j < i {
+            if relative { return .Text { units: [] } }
+            return .Text { units: text.slice(j, i) }
+        }
+        return .Text { units: text.slice(i, j) }
+    }
+    let needle = stringify(a)?
+    let last = name == "String.lastIndexOf"
+    let first = if last || name == "String.replace" { 0 } else { position(b, n, 0, false) }
+    let end = if last && !number(b).is_nan() { position(b, n, n, false) } else { n }
+    if name == "String.endsWith" {
+        let stop = position(b, n, n, false)
+        let yes = needle.len() <= stop && text.slice(stop - needle.len(), stop) == needle
+        return .Boolean { value: yes }
+    }
+    let found = find_units(text, needle, first, end, last)
+    if name == "String.includes" { return .Boolean { value: found.is_some() } }
+    if name == "String.startsWith" { return .Boolean { value: found == .Some(first) } }
+    if name == "String.replace" {
+        let i = found ?? return .Text { units: text }
+        let units = text.slice(0, i)
+        units.append_move(stringify(b)?)
+        units.append_move(text.slice(i + needle.len(), n))
+        return .Text { units }
+    }
+    let index = found ?? return .Number { value: -1.0 }
+    .Number { value: index.to_f64() }
+}

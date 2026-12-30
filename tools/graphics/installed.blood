@@ -1,0 +1,206 @@
+/// Resolve installed requests at the host boundary. No path enters the matching API.
+namespace gfxlab
+
+priv struct Inventory {
+    faces: Vec<fonts.Description> = []
+    generic: fonts.Generics
+}
+
+priv fn inventory() -> Inventory needs { font_store.Installed, std.sys.Stdio }
+    fails { fonts.Invalid } {
+    let bytes = std.perf.heap_bytes()
+    let start = std.perf.now_ns()
+    let catalog = font_store.Installed.list() ?? fail fonts.Invalid {}
+    let result = Inventory { generic: fonts.Generics {
+        serif: catalog.serif.clone(), sans_serif: catalog.sans.clone(),
+        monospace: catalog.mono.clone(), system_family: catalog.system.clone(),
+        fallback: catalog.fallback.clone()
+    } }
+    let refused = catalog.skipped
+    for f in catalog.faces {
+        let d = try fonts.describe_tables(f.names,f.os,f.head,f.variable,f.index,f.id)
+        if d is .Ok(info) { result.faces.push(info) }
+        else { refused += 1 }
+    }
+    let elapsed = std.perf.now_ns()-start
+    let allocated = std.perf.heap_bytes()-bytes
+    let count = result.faces.len()
+    std.sys.Stdio.eprintln("faces=$count skipped=$refused list_ns=$elapsed")
+    std.sys.Stdio.eprintln("table_capacity=${catalog.table_bytes} total_allocated=$allocated")
+    result
+}
+
+priv fn open_face(c: fonts.Choice) -> fonts.Face needs { font_store.Installed }
+    fails { fonts.Invalid } {
+    let data = font_store.Installed.read(c.id) ?? fail fonts.Invalid {}
+    fonts.parse_at(data,c.index)?
+}
+
+priv fn label(inv: Inventory, c: fonts.Choice) -> str {
+    for d in inv.faces {
+        if d.id == c.id { return "${d.family} ${d.subfamily}" }
+    }
+    "unavailable"
+}
+
+/// Answers fixed from fc-query name/index and Helvetica OS/2 records, before selection.
+priv fn check_choices(inv: Inventory) -> u64 needs { std.sys.Stdio, font_store.Installed }
+    fails { fonts.Invalid } {
+    let wrong = 0u64
+    let rows: Vec<Example> = []
+    for i in 1..10 {
+        let want = if i <= 3 { "Helvetica Light" }
+            else if i <= 5 { "Helvetica Regular" } else { "Helvetica Bold" }
+        rows.push(Example { family: "Helvetica", weight: 100*i, expected: want })
+    }
+    examples(mut rows)
+    for r in rows {
+        let style = if r.italic { fonts.Style.Italic } else { fonts.Style.Normal }
+        let q = fonts.Request { families: [r.family.clone()], weight: r.weight.to_f64(), style }
+        let c = fonts.select(inv.faces,q,inv.generic)?
+        let got = label(inv,c)
+        let oblique = c.synthetic_angle != 0.0
+        let ok = got == r.expected && c.synthetic_bold == r.bold && oblique == r.slant
+        let desc = "${r.family} ${r.weight} italic=${r.italic} -> $got [${c.index}]"
+        let synth = "synthesis=${c.synthetic_bold}/$oblique default_instance=${c.variable}"
+        std.sys.Stdio.eprintln("$desc $synth expected=${r.expected} ok=$ok")
+        if !ok { wrong += 1 }
+        let face = open_face(c)?
+        if fonts.glyph(face,65) == 0 { wrong += 1 }
+    }
+    std.sys.Stdio.eprintln("requests=${rows.len()} wrong=$wrong")
+    wrong
+}
+
+priv struct Example {
+    family: str, weight: u64 = 400, italic: bool = false
+    expected: str, bold: bool = false, slant: bool = false
+}
+
+priv fn examples(mut rows: Vec<Example>) {
+    rows.append_move([
+        Example { family: "Times", expected: "Times Regular" },
+        Example { family: "Courier", expected: "Courier Regular" },
+        Example { family: "Menlo", expected: "Menlo Regular" },
+        Example { family: "Georgia", weight: 700, italic: true, expected: "Georgia Bold Italic" },
+        Example { family: "-apple-system", expected: "System Font Regular" },
+        Example { family: "No Such Family", expected: "Helvetica Regular" },
+        Example { family: "serif", expected: "Times Regular" },
+        Example { family: "sans-serif", expected: "Helvetica Regular" },
+        Example { family: "monospace", expected: "Menlo Regular" },
+        Example { family: "system-ui", expected: "System Font Regular" },
+        Example { family: "Arial", expected: "Arial Regular" },
+        Example { family: "Georgia", italic: true, expected: "Georgia Italic" },
+        Example { family: "Georgia", weight: 700, expected: "Georgia Bold" },
+        Example { family: "Times", italic: true, expected: "Times Italic" },
+        Example { family: "Courier", weight: 700, expected: "Courier Bold" },
+        Example { family: "Menlo", italic: true, expected: "Menlo Italic" },
+        Example { family: "Helvetica", italic: true, expected: "Helvetica Oblique" },
+        Example { family: "Impact", weight: 700, expected: "Impact Regular", bold: true },
+        Example { family: "Impact", italic: true, expected: "Impact Regular", slant: true },
+        Example { family: "Verdana", expected: "Verdana Regular" },
+        Example { family: "times new roman", expected: "Times New Roman Regular" },
+    ])
+}
+
+priv fn paint_words(inv: Inventory, mut dst: graphics.Surface, family: str, weight: f64,
+    style: fonts.Style, text: str, size: f64, x: f64, y: i64) -> f64
+    needs { font_store.Installed } fails { fonts.Invalid } {
+    let q = fonts.Request { families: [family.clone()], weight, style }
+    let c = fonts.select(inv.faces,q,inv.generic)?
+    let face = open_face(c)?
+    let ink: [u8; 4] = [22,30,45,255]
+    let r = fonts.draw_choice(mut face,mut dst,text,size,x,y,ink,c)?
+    if r.skipped != 0 { fail fonts.Invalid {} }
+    x+r.width
+}
+
+priv fn mixed(inv: Inventory, mut dst: graphics.Surface) -> bool
+    needs { font_store.Installed, std.sys.Stdio } fails { fonts.Invalid } {
+    let q = fonts.Request { families: ["Apple Symbols","Menlo"] }
+    let choices = fonts.candidates(inv.faces,q,inv.generic)?
+    let maps: Vec<fonts.Coverage> = []
+    for c in choices {
+        let .Ok(face) = try open_face(c) else { continue }
+        maps.push(fonts.coverage(face,c))
+    }
+    let text = "Latin   Ελληνικά   Кириллица   \u{10ffff}"
+    let runs = fonts.runs(text,maps)?
+    let x = 30.0
+    let expected = ["Apple Symbols Regular","Menlo Regular","Apple Symbols Regular",
+        "Apple Symbols Regular"]
+    let ok = runs.len() == 4
+    for i in 0..runs.len() {
+        let r = runs[i]
+        let s = text[r.start..r.end]
+        let got = label(inv,r.choice)
+        let want = if i < 4 { expected[i] } else { "unexpected" }
+        if got != want || r.missing != (i == 3) { ok = false }
+        std.sys.Stdio.eprintln("[$s] -> $got missing=${r.missing} expected=$want")
+        let face = open_face(r.choice)?
+        let ink: [u8; 4] = [42,80,126,255]
+        let info = fonts.draw_choice(mut face,mut dst,s,29.0,x,213,ink,r.choice)?
+        if info.skipped != 0 { fail fonts.Invalid {} }
+        x += info.width
+    }
+    ok
+}
+
+priv fn installed() needs { std.sys.Stdio, std.sys.Fs, font_store.Installed }
+    fails { fonts.Invalid, std.sys.IoError } {
+    let inv = inventory()?
+    let wrong = check_choices(inv)?
+    collection_probe(inv)?
+    let dst = graphics.surface(840,250,[255,255,255,255])
+    let title = "A morning on the water"
+    let _ = paint_words(inv,mut dst,"sans-serif",700.0,.Normal,title,44.0,30.0,62)?
+    let x = paint_words(inv,mut dst,"serif",400.0,.Normal,"The ",27.0,30.0,112)?
+    x = paint_words(inv,mut dst,"serif",700.0,.Normal,"first ferry",27.0,x,112)?
+    x = paint_words(inv,mut dst,"serif",400.0,.Normal," left at ",27.0,x,112)?
+    x = paint_words(inv,mut dst,"monospace",400.0,.Normal,"06:45",25.0,x,112)?
+    let _ = paint_words(inv,mut dst,"serif",400.0,.Normal,", just before sunrise.",27.0,x,112)?
+    x = paint_words(inv,mut dst,"serif",400.0,.Normal,"Across the bay, ",27.0,30.0,149)?
+    x = paint_words(inv,mut dst,"serif",400.0,.Italic,"three gulls",27.0,x,149)?
+    let _ = paint_words(inv,mut dst,"serif",400.0,.Normal," followed the boat.",27.0,x,149)?
+    let ok = mixed(inv,mut dst)?
+    article(inv)?
+    std.sys.Stdio.write_out(png(dst))?
+    if !ok || wrong != 0 { fail fonts.Invalid {} }
+}
+
+/// Damage either the selected directory/header or its name payload, restoring each byte.
+priv fn collection_probe(inv: Inventory) needs { font_store.Installed, std.sys.Stdio }
+    fails { fonts.Invalid } {
+    let choice = fonts.select(inv.faces,fonts.Request { families: ["Helvetica"] },inv.generic)?
+    let data = font_store.Installed.read(choice.id) ?? fail fonts.Invalid {}
+    let _ = fonts.describe(data,choice.index,choice.id)?
+    if std.bytes.load_u32_be(data,0) != 0x74746366 { fail fonts.Invalid {} }
+    let base = std.bytes.load_u32_be(data,12+4*choice.index).to_u64()
+    let n = std.bytes.load_u16_be(data,base+4).to_u64()
+    let start = 0u64
+    let size = 0u64
+    for i in 0..n {
+        let pos = base+12+16*i
+        if std.bytes.load_u32_be(data,pos) == 0x6e616d65 {
+            start = std.bytes.load_u32_be(data,pos+8).to_u64()
+            size = std.bytes.load_u32_be(data,pos+12).to_u64()
+        }
+    }
+    if size == 0 || start+size > data.len() { fail fonts.Invalid {} }
+    let limit = base+12+16*n
+    let rng = std.rand.seeded(3404)
+    let rejected = 0u64
+    let cuts = 0u64
+    for i in 0..(limit+size) {
+        let cut = if i < limit { i } else { start+i-limit }
+        if (try fonts.describe(data[..cut],choice.index,1)) is .Err(_) { cuts += 1 }
+    }
+    for i in 0..1000 {
+        let at = if i%2 == 0 { rng.below(limit) } else { start+rng.below(size) }
+        let old = data[at]
+        data[at] = old ^ (1+rng.below(255)).to_u8()
+        if (try fonts.describe(data,choice.index,1)) is .Err(_) { rejected += 1 }
+        data[at] = old
+    }
+    std.sys.Stdio.eprintln("TTC/name cuts=${limit+size} refused=$cuts mutations=1000 bad=$rejected")
+}

@@ -1,0 +1,147 @@
+/// ECMA-262 ClassSetExpression. Explicit frames support arbitrary nested Unicode sets.
+namespace regexp
+
+@derive(Copy)
+priv struct SetFrame {
+    id: u32 = END
+    op: Kind = .Empty
+    negative: bool = false
+    pending: bool = false
+}
+
+/// Single character or class escape; reserved punctuation is context dependent in v.
+priv fn item(s: [u16], mut p: Parser, quoted: bool) -> Node fails { Error } {
+    if p.i >= s.len() { fail Error { at: p.i } }
+    let c = point(s, mut p.i, p.out.flags.unicode)
+    assert p.i <= s.len()
+    if c == 92 {
+        if quoted {
+            let value = character(s, mut p, true)?
+            return Node { kind: .Char, value, modes: p.modes }
+        }
+        return escape(s, mut p, true)?
+    }
+    assert c <= 1114111
+    if p.out.flags.sets && c < 128 {
+        let key = std.text.from_scalar(c)
+        if "()[]{}/-|".contains(key)
+            || (c == at(s, p.i) && "&!#$%*+,.:;<=>?@^`~".contains(key)) {
+            fail Error { at: p.i }
+        }
+    }
+    Node { kind: .Char, value: c, modes: p.modes }
+}
+
+/// Preserve empty string alternatives; only singleton alternatives allow negation.
+priv fn strings(s: [u16], mut p: Parser) -> Node fails { Error } {
+    if at(s, p.i) != 123 { fail Error { at: p.i } }
+    p.i += 1
+    let n = Node { kind: .StringSet, value: p.out.words.len().to_u32(), modes: p.modes }
+    let word: Vec<u32> = []
+    // Ends: consume a separator or one escaped or literal code point.
+    while p.i < s.len() {
+        let c = at(s, p.i)
+        if c == 125 || c == 124 {
+            p.i += 1
+            if word.len() != 1 { n.strings = true }
+            p.out.words.push(word)
+            word = []
+            if c == 125 {
+                n.high = p.out.words.len().to_u32()
+                assert n.high > n.value
+                assert p.i <= s.len()
+                return n
+            }
+        } else {
+            let term = item(s, mut p, true)?
+            word.push(term.value)
+        }
+    }
+    fail Error { at: p.i }
+}
+
+/// Append one set operand, propagating MayContainStrings through the selected operation.
+priv fn combine(mut p: Parser, mut f: SetFrame, id: u32) fails { Error } {
+    assert id.to_u64() < p.out.nodes.len()
+    if f.id == END {
+        f.id = id
+        return
+    }
+    if f.op == .Empty { f.op = .Union }
+    if !f.pending && f.op != .Union { fail Error { at: p.i } }
+    assert f.id < id
+    let a = p.out.nodes[f.id].strings
+    let b = p.out.nodes[id].strings
+    let both = match f.op { .Intersect => a && b, .Subtract => a, _ => a || b }
+    f.id = add(mut p, Node { kind: f.op, left: f.id, right: id, strings: both })
+    f.pending = false
+}
+
+/// Ranges are restricted to union syntax. Legacy class escapes permit a literal hyphen.
+priv fn range_item(s: [u16], mut p: Parser, mut f: SetFrame) fails { Error } {
+    let a = if p.out.flags.sets && at(s, p.i) == 92 && at(s, p.i + 1) == 113 {
+        p.i += 2
+        strings(s, mut p)?
+    } else { item(s, mut p, false)? }
+    let d = at(s, p.i + 1)
+    if at(s, p.i) == 45 && d != 93 && !(p.out.flags.sets && d == 45) {
+        if f.op is .Intersect | .Subtract { fail Error { at: p.i } }
+        f.op = .Union
+        p.i += 1
+        let b = item(s, mut p, false)?
+        if a.kind == .Char && b.kind == .Char {
+            if a.value > b.value { fail Error { at: p.i } }
+            a.kind = .Range
+            a.high = b.value
+        } else {
+            if p.out.flags.unicode { fail Error { at: p.i } }
+            let left = add(mut p, a)
+            combine(mut p, mut f, left)?
+            let dash = add(mut p, Node { kind: .Char, value: 45 })
+            combine(mut p, mut f, dash)?
+            a = b
+        }
+    }
+    assert p.i <= s.len()
+    let id = add(mut p, a)
+    combine(mut p, mut f, id)?
+    assert f.id != END
+}
+
+/// Parse a bracket expression. Return an owning class wrapper, even for an empty set.
+priv fn class_set(s: [u16], mut p: Parser) -> Node fails { Error } {
+    let stack: Vec<SetFrame> = []
+    let f = SetFrame { negative: at(s, p.i) == 94 }
+    if f.negative { p.i += 1 }
+    let v = p.out.flags.sets
+    // Ends: consume an operator, bracket, range or operand on every pass.
+    while p.i < s.len() {
+        let c = at(s, p.i)
+        if c == 93 {
+            p.i += 1
+            if f.pending { fail Error { at: p.i } }
+            let multi = f.id != END && p.out.nodes[f.id].strings
+            if f.negative && multi { fail Error { at: p.i } }
+            let n = Node { kind: .Invert, left: f.id, negative: f.negative, strings: multi,
+                modes: p.modes }
+            f = stack.pop() ?? return n
+            let id = add(mut p, n)
+            combine(mut p, mut f, id)?
+        } else if v && c == 91 {
+            p.i += 1
+            stack.push(f)
+            f = SetFrame { negative: at(s, p.i) == 94 }
+            if f.negative { p.i += 1 }
+        } else if v && (c == 38 || c == 45) && c == at(s, p.i + 1) {
+            let op: Kind = if c == 38 { .Intersect } else { .Subtract }
+            if f.id == END || f.pending || (f.op != .Empty && f.op != op)
+                || at(s, p.i + 2) == c { fail Error { at: p.i } }
+            f.op = op
+            f.pending = true
+            p.i += 2
+        } else { range_item(s, mut p, mut f)? }
+        assert p.i <= s.len()
+        assert stack.len() <= p.i
+    }
+    fail Error { at: p.i }
+}

@@ -1,0 +1,16 @@
+/// Seatbelt and descriptor cleanup only.
+Package {
+    name: "sandbox_macos"
+    version: "0.0.1"
+    caps: []
+    ffi: Ffi {
+        symbols: [
+            "getpid", "proc_pidinfo", "close", "sandbox_init", "sandbox_free_error",
+            "dup", "read", "getppid", "kill", "proc_pidpath", "mmap", "munmap",
+            "mprotect", "memcpy"
+        ]
+    }
+    deps: [
+        Dep { name: "sandbox", caps: [] }
+    ]
+}

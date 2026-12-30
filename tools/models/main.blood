@@ -1,0 +1,98 @@
+/// Prove the production cycle detector on all 512 directed graphs with three labelled vertices.
+namespace models
+
+priv const NODES: u64 = 3
+priv const BITS: u64 = NODES * NODES
+priv const GRAPHS: u64 = 1 << BITS
+/// Each bit is absent in exactly half the graphs. Those are the graphs that can add it.
+priv const TRANSITIONS: u64 = BITS * (GRAPHS / 2)
+
+/// In the negative control, simulate a detector that forgets to report the first vertex.
+@derive(Copy)
+priv struct Graphs { broken: bool }
+
+/// Bit `from * 3 + to` records one edge, including self-edges and disconnected components.
+priv fn expand(bits: u64) -> Vec<Vec<u64>> {
+    let edges: Vec<Vec<u64>> = Vec.filled(NODES, [])
+    for from in 0..NODES {
+        for to in 0..NODES {
+            if bits & (1 << (from * NODES + to)) != 0 { edges[from].push(to) }
+        }
+    }
+    edges
+}
+
+/// In three vertices every simple cycle has length one, two or three. Enumerate paths directly.
+priv fn returns_to(start: u64, edges: Vec<Vec<u64>>) -> bool {
+    for second in edges[start] {
+        if second == start { return true }
+        for third in edges[second] {
+            if third == start || edges[third].contains(start) { return true }
+        }
+    }
+    false
+}
+
+/// Each step adds one missing edge. Exploring all orders must reach every possible graph.
+impl verify.Model<u64, u64> for Graphs {
+    /// Start with three isolated vertices.
+    fn init(_m: Self, mut out: Vec<u64>) { out.push(0) }
+
+    /// Offer only edges that change the state.
+    fn actions(_m: Self, bits: u64, mut out: Vec<u64>) {
+        for bit in 0..BITS { if bits & (1 << bit) == 0 { out.push(bit) } }
+    }
+
+    /// Preserve all existing edges, so a path cannot exceed nine steps.
+    fn step(_m: Self, bits: u64, bit: u64) -> Option<u64> { .Some(bits | (1 << bit)) }
+
+    /// Compare component membership at every vertex with the independent path oracle.
+    fn check(m: Self, bits: u64, mut broken: Vec<verify.FailureId>) {
+        let edges = expand(bits)
+        let marked = check.cycle_members(edges)
+        if m.broken { marked[0] = false }
+        for i in 0..NODES {
+            if marked[i] != returns_to(i, edges) {
+                broken.push(verify.FailureId.invariant("cycles", .Custom("vertex $i")))
+            }
+        }
+    }
+}
+
+/// Sampling, a cutoff and an empty counterexample all fail the model run.
+priv fn explore(broken: bool) -> bool needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let spec = verify.spec<Graphs, u64, u64>(Graphs { broken })
+    let options = verify.ExploreOptions { name: "graphs", max_states: .Some(GRAPHS + 1) }
+    match spec.try_explore(options).verdict {
+        .Proved { stats: .Graph { states, edges, depth, .. } } => {
+            std.sys.Stdio.write_out("cycles: $states graphs, $edges edges, depth $depth\n")?
+            !broken && states == GRAPHS && edges == TRANSITIONS && depth == BITS
+        }
+        .Violated { id, witness: .Trace { steps, .. }, .. } => {
+            std.sys.Stdio.write_out("cycles: ${id.text()} after adding edge bits $steps\n")?
+            broken && steps.len() == 1 && steps[0] == 0 && id.kind == .Custom("vertex 0")
+        }
+        _ => {
+            std.sys.Stdio.eprintln("cycles: inconclusive proof")
+            false
+        }
+    }
+}
+
+/// Require both an exhaustive proof and a witness against the deliberate flaw.
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try {
+            let options = cli.parse<Options>(std.os.args()) ?? return 2
+            if options.suffixes is .Some(path) {
+                return if suffixes(path)? { 0 } else { 1 }
+            }
+            let sound = explore(false)?
+            let caught = explore(true)?
+            let navigation_ok = check_navigation()?
+            if sound && caught && navigation_ok { 0 } else { 1 }
+        } catch {
+            std.sys.IoError { .. } => 2
+        }
+    }
+}

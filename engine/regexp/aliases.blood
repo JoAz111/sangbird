@@ -1,0 +1,304 @@
+/// Unicode 18 PropertyValueAliases and ECMA-262 binary property table. See UNICODE.md.
+namespace regexp
+
+/// Compare exact category spellings, including case and underscores.
+priv fn category(key: str) -> bool {
+    match key {
+        "C" => true
+        "Other" => true
+        "Cc" => true
+        "Control" => true
+        "cntrl" => true
+        "Cf" => true
+        "Format" => true
+        "Cn" => true
+        "Unassigned" => true
+        "Co" => true
+        "Private_Use" => true
+        "Cs" => true
+        "Surrogate" => true
+        "L" => true
+        "Letter" => true
+        "LC" => true
+        "Cased_Letter" => true
+        "Ll" => true
+        "Lowercase_Letter" => true
+        "Lm" => true
+        "Modifier_Letter" => true
+        "Lo" => true
+        "Other_Letter" => true
+        "Lt" => true
+        "Titlecase_Letter" => true
+        "Lu" => true
+        "Uppercase_Letter" => true
+        "M" => true
+        "Mark" => true
+        "Combining_Mark" => true
+        "Mc" => true
+        "Spacing_Mark" => true
+        "Me" => true
+        "Enclosing_Mark" => true
+        "Mn" => true
+        "Nonspacing_Mark" => true
+        "N" => true
+        "Number" => true
+        "Nd" => true
+        "Decimal_Number" => true
+        "digit" => true
+        "Nl" => true
+        "Letter_Number" => true
+        "No" => true
+        "Other_Number" => true
+        "P" => true
+        _ => category46(key)
+    }
+}
+
+/// Compare exact category spellings, including case and underscores.
+priv fn category46(key: str) -> bool {
+    match key {
+        "Punctuation" => true
+        "punct" => true
+        "Pc" => true
+        "Connector_Punctuation" => true
+        "Pd" => true
+        "Dash_Punctuation" => true
+        "Pe" => true
+        "Close_Punctuation" => true
+        "Pf" => true
+        "Final_Punctuation" => true
+        "Pi" => true
+        "Initial_Punctuation" => true
+        "Po" => true
+        "Other_Punctuation" => true
+        "Ps" => true
+        "Open_Punctuation" => true
+        "S" => true
+        "Symbol" => true
+        "Sc" => true
+        "Currency_Symbol" => true
+        "Sk" => true
+        "Modifier_Symbol" => true
+        "Sm" => true
+        "Math_Symbol" => true
+        "So" => true
+        "Other_Symbol" => true
+        "Z" => true
+        "Separator" => true
+        "Zl" => true
+        "Line_Separator" => true
+        "Zp" => true
+        "Paragraph_Separator" => true
+        "Zs" => true
+        "Space_Separator" => true
+        _ => false
+    }
+}
+
+/// Compare exact script spellings, including case and underscores.
+priv fn script(key: str) -> bool {
+    match key {
+        "Adlm" => true
+        "Adlam" => true
+        "Aghb" => true
+        "Caucasian_Albanian" => true
+        "Ahom" => true
+        "Arab" => true
+        "Arabic" => true
+        "Armi" => true
+        "Imperial_Aramaic" => true
+        "Armn" => true
+        "Armenian" => true
+        "Avst" => true
+        "Avestan" => true
+        "Bali" => true
+        "Balinese" => true
+        "Bamu" => true
+        "Bamum" => true
+        "Bass" => true
+        "Bassa_Vah" => true
+        "Batk" => true
+        "Batak" => true
+        "Beng" => true
+        "Bengali" => true
+        "Berf" => true
+        "Beria_Erfe" => true
+        "Bhks" => true
+        "Bhaiksuki" => true
+        "Bopo" => true
+        "Bopomofo" => true
+        "Brah" => true
+        "Brahmi" => true
+        "Brai" => true
+        "Braille" => true
+        "Bugi" => true
+        "Buginese" => true
+        "Buhd" => true
+        "Buhid" => true
+        "Cakm" => true
+        "Chakma" => true
+        "Cans" => true
+        "Canadian_Aboriginal" => true
+        "Cari" => true
+        "Carian" => true
+        "Cham" => true
+        _ => script46(key)
+    }
+}
+
+/// Compare exact script spellings, including case and underscores.
+priv fn script46(key: str) -> bool {
+    match key {
+        "Cher" => true
+        "Cherokee" => true
+        "Chrs" => true
+        "Chorasmian" => true
+        "Copt" => true
+        "Coptic" => true
+        "Qaac" => true
+        "Cpmn" => true
+        "Cypro_Minoan" => true
+        "Cprt" => true
+        "Cypriot" => true
+        "Cyrl" => true
+        "Cyrillic" => true
+        "Deva" => true
+        "Devanagari" => true
+        "Diak" => true
+        "Dives_Akuru" => true
+        "Dogr" => true
+        "Dogra" => true
+        "Dsrt" => true
+        "Deseret" => true
+        "Dupl" => true
+        "Duployan" => true
+        "Egyp" => true
+        "Egyptian_Hieroglyphs" => true
+        "Elba" => true
+        "Elbasan" => true
+        "Elym" => true
+        "Elymaic" => true
+        "Ethi" => true
+        "Ethiopic" => true
+        "Gara" => true
+        "Garay" => true
+        "Geor" => true
+        "Georgian" => true
+        "Glag" => true
+        "Glagolitic" => true
+        "Gong" => true
+        "Gunjala_Gondi" => true
+        "Gonm" => true
+        "Masaram_Gondi" => true
+        "Goth" => true
+        "Gothic" => true
+        "Gran" => true
+        "Grantha" => true
+        "Grek" => true
+        _ => script92(key)
+    }
+}
+
+/// Compare exact script spellings, including case and underscores.
+priv fn script92(key: str) -> bool {
+    match key {
+        "Greek" => true
+        "Gujr" => true
+        "Gujarati" => true
+        "Gukh" => true
+        "Gurung_Khema" => true
+        "Guru" => true
+        "Gurmukhi" => true
+        "Hang" => true
+        "Hangul" => true
+        "Hani" => true
+        "Han" => true
+        "Hano" => true
+        "Hanunoo" => true
+        "Hatr" => true
+        "Hatran" => true
+        "Hebr" => true
+        "Hebrew" => true
+        "Hira" => true
+        "Hiragana" => true
+        "Hluw" => true
+        "Anatolian_Hieroglyphs" => true
+        "Hmng" => true
+        "Pahawh_Hmong" => true
+        "Hmnp" => true
+        "Nyiakeng_Puachue_Hmong" => true
+        "Hrkt" => true
+        "Katakana_Or_Hiragana" => true
+        "Hung" => true
+        "Old_Hungarian" => true
+        "Ital" => true
+        "Old_Italic" => true
+        "Java" => true
+        "Javanese" => true
+        "Jurc" => true
+        "Jurchen" => true
+        "Kali" => true
+        "Kayah_Li" => true
+        "Kana" => true
+        "Katakana" => true
+        "Kawi" => true
+        "Khar" => true
+        "Kharoshthi" => true
+        "Khmr" => true
+        "Khmer" => true
+        "Khoj" => true
+        _ => script138(key)
+    }
+}
+
+/// Compare exact script spellings, including case and underscores.
+priv fn script138(key: str) -> bool {
+    match key {
+        "Khojki" => true
+        "Kits" => true
+        "Khitan_Small_Script" => true
+        "Knda" => true
+        "Kannada" => true
+        "Krai" => true
+        "Kirat_Rai" => true
+        "Kthi" => true
+        "Kaithi" => true
+        "Lana" => true
+        "Tai_Tham" => true
+        "Laoo" => true
+        "Lao" => true
+        "Latn" => true
+        "Latin" => true
+        "Lepc" => true
+        "Lepcha" => true
+        "Limb" => true
+        "Limbu" => true
+        "Lina" => true
+        "Linear_A" => true
+        "Linb" => true
+        "Linear_B" => true
+        "Lisu" => true
+        "Lyci" => true
+        "Lycian" => true
+        "Lydi" => true
+        "Lydian" => true
+        "Mahj" => true
+        "Mahajani" => true
+        "Maka" => true
+        "Makasar" => true
+        "Mand" => true
+        "Mandaic" => true
+        "Mani" => true
+        "Manichaean" => true
+        "Marc" => true
+        "Marchen" => true
+        "Medf" => true
+        "Medefaidrin" => true
+        "Mend" => true
+        "Mende_Kikakui" => true
+        "Merc" => true
+        "Meroitic_Cursive" => true
+        "Mero" => true
+        _ => script184(key)
+    }
+}

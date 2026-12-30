@@ -1,0 +1,54 @@
+/// Exercise the cross-heap mark phase at the same suspension points as real HTML.
+namespace page
+
+test "detached registrations do not exhaust a live page" {
+    let s = "<body><script>function mk(){var n=document.createElement('div');"
+    s.push("n.addEventListener('ping',function(){document.title='ping'});return n}")
+    s.push("var k=mk();for(var i=0;i<6000;i++)mk();k.dispatchEvent(new Event('ping'))</script>")
+    let state = load(s, Options {})?
+    assert state.platform.callbacks.len() == 1
+    assert title(state) == "ping"
+}
+
+test "one hundred thousand reachable listeners share a callable across indexed targets" {
+    let s = "<body><script>function ping(){document.title=this.id}var b=document.body;"
+    s.push("function batch(){for(var i=0;i<10000;i++){var x=document.createElement('i');")
+    s.push("b.appendChild(x);x.addEventListener('ping',ping)}x.id='last';")
+    s.push("x.dispatchEvent(new Event('ping'))}</script>")
+    for _ in 0..10 { s.push("<script>batch()</script>") }
+    let state = load(s, Options {})?
+    assert state.platform.callbacks.len() == 100000
+    assert title(state) == "last"
+}
+
+test "timer cancellation removes the indexed deadline as well as the closure" {
+    let s = "<body><script>function job(){}for(var i=0;i<1000;i++)setTimeout(job,1000);"
+    s.push("clearTimeout(setTimeout(job,1));</script>")
+    let state = load(s, Options {})?
+    assert state.timers.len() == 1000
+    assert deadline(state) == .Some(1000)
+}
+
+test "two hundred thousand create and remove operations reuse a bounded arena" {
+    let s = "<body><script>var count=0,b=document.body,k=document.createElement('i');"
+    s.push("function cycle(){for(var i=0;i<20000;i++){var n=document.createElement('b');")
+    s.push("b.appendChild(n);b.removeChild(n);count++}}</script>")
+    for _ in 0..10 { s.push("<script>cycle()</script>") }
+    s.push("<script>if(k.tagName==='I')document.title='kept:'+count;</script>")
+    let state = load(s, Options {})?
+    assert title(state) == "kept:200000"
+    assert state.doc.nodes.len() < 600
+    assert dom.check_tree_invariants(state.doc)
+}
+
+test "event target and queued closures keep detached trees across collection" {
+    let s = "<body><script>var saved=new Event('x'),x=document.createElement('i');"
+    s.push("x.id='event';x.dispatchEvent(saved);x=null;")
+    s.push("function deferNode(){var n=document.createElement('b');n.id='timer';")
+    s.push("setTimeout(()=>document.title=saved.target.id+n.id,0)}deferNode();")
+    s.push("queueMicrotask(()=>{var t=document.createTextNode('other')});</script>")
+    let state = load(s, Options { stress: true })?
+    assert tick(mut state, 0)? == 1
+    assert title(state) == "eventtimer"
+    assert dom.check_tree_invariants(state.doc)
+}

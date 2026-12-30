@@ -1,0 +1,6 @@
+/// Durable local snapshot boundary. Fs is supplied by the host.
+Package {
+    name: "storage"
+    version: "0.0.1"
+    caps: []
+}

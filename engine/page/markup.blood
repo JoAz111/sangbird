@@ -1,0 +1,48 @@
+/// HTML dfb63a41 dynamic markup insertion. Parse before detaching any existing child.
+namespace page
+
+/// The retained parser and its script insertion point are independent of the fragment parser.
+priv fn markup(mut state: Page, node: u64, outer: bool, input: Option<str>, position: str)
+    -> js.Value fails { Problem, dom.Invalid } {
+    assert node < state.doc.nodes.len()
+    try {
+        let .Some(source) = input else {
+            let text = web_html.serialize(state.doc, node, outer)?
+            return .Text { units: std.utf16.utf8_to_utf16(text) }
+        }
+        let target = node
+        let before: Option<u64> = .None
+        if position == "invalid" { fail dom.Invalid { reason: "SyntaxError" } }
+        if position == "beforebegin" || position == "afterend" {
+            target = state.doc.nodes[node].parent ??
+                fail dom.Invalid { reason: "NoModificationAllowedError" }
+            before = if position == "beforebegin" { .Some(node) }
+                else { state.doc.nodes[node].next_sibling }
+        } else if position == "afterbegin" { before = state.doc.nodes[node].first_child }
+        else if outer {
+            if state.doc.nodes[node].connected && state.doc.nodes[node].parent.is_none() {
+                fail dom.Invalid { reason: "NoModificationAllowedError" }
+            }
+            target = state.doc.nodes[node].parent ?? return .Undefined
+            before = .Some(node)
+        }
+        let tag = state.doc.nodes[target].tag.clone()
+        let fallback = tag == "#fragment" || (!position.is_empty() && tag == "html")
+        let root = if fallback { web_html.fragment(mut state.doc, "body", source, true)? }
+            else { web_html.fragment_at(mut state.doc, target, source, true)? }
+        if !outer && position.is_empty() {
+            target = state.doc.contents.lookup(target) ?? target
+            dom.set_text_content(mut state.doc, target, [])?
+        }
+        for _ in 0..state.doc.nodes.len() {
+            let child = state.doc.nodes[root].first_child ?? break
+            let _ = dom.insert_before(mut state.doc, target, child, before)?
+        }
+        assert state.doc.nodes[root].first_child.is_none()
+        if outer { let _ = dom.remove_child(mut state.doc, target, node)? }
+        .Undefined
+    } catch {
+        web_html.Invalid { reason } => fail Problem { reason }
+        _ => ?
+    }
+}

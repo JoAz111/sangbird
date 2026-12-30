@@ -1,0 +1,124 @@
+/// Local resolver and typed translations for the native block mailbox.
+namespace transport_macos
+
+pub extern service Native {
+    priv fn dial(host: [u8], port: u16, secure: bool, alpn: [u8], ns: u64) -> u64 = "bt_start"
+    priv fn pending(id: u64) -> u64 = "bt_pending"
+    priv fn status(id: u64, trust: u64, mut info: [u8], wait_ns: u64) -> i32 = "bt_poll"
+    priv fn take(id: u64, mut data: [u8]) -> i32 = "bt_receive"
+    priv fn submit(id: u64, data: [u8], final: bool) -> i32 = "bt_send"
+    priv fn cancel(id: u64) = "bt_cancel"
+    priv fn close(id: u64) = "bt_close"
+    priv fn count(kind: i32) -> u64 = "bt_count"
+}
+
+pub fn outstanding() -> u64 needs { Native } { Native.count(0) }
+pub fn started() -> u64 needs { Native } { Native.count(1) }
+pub fn verifying() -> u64 needs { Native } { Native.count(2) }
+
+priv fn failure(code: i32) -> transport.Failure {
+    match code {
+        -1 => .Busy
+        -2 => .Refused
+        -3 => .Timeout
+        -4 => .Reset
+        -5 => .Certificate
+        -6 => .Handshake
+        -7 => .Truncated
+        -8 => .Cancelled
+        -9 => .Closed
+        _ => .Io
+    }
+}
+
+/// Local-only map: no system DNS, service lookup or search suffix expansion.
+priv fn local_map(host: str) -> Vec<std.sys.IpAddr> fails { transport.Failure } {
+    if host == "localhost" || host == "local.test" {
+        return [.V4(std.sys.Ipv4Addr.LOCALHOST)]
+    }
+    if (try std.sys.IpAddr.parse(host)) is .Ok(ip) { return [ip] }
+    fail .Dns
+}
+
+priv fn begin(target: transport.Target) -> u64 needs { Native } fails { transport.Failure } {
+    if target.address() != .V4(std.sys.Ipv4Addr.LOCALHOST) { fail .Denied }
+    let id = Native.dial(std.bytes.of_str(target.host()), target.port(), target.secure(),
+        std.bytes.of_str(target.alpn()), target.connect_ns())
+    if id == 0 { fail .Limit }
+    id
+}
+
+priv fn current(id: u64) -> transport.Ready needs { Native } fails { transport.Failure } {
+    let info: Vec<u8> = Vec.filled(1281, 0)
+    let code = Native.status(id, Native.pending(id), mut info, 0)
+    decode(code, info)?
+}
+
+priv fn incoming(id: u64, maximum: u64) -> transport.Input
+    needs { Native } fails { transport.Failure } {
+    if maximum == 0 || maximum > transport.CHUNK_BYTES_MAX { fail .Limit }
+    let data: Vec<u8> = Vec.filled(maximum, 0)
+    let code = Native.take(id, mut data)
+    if code < 0 { fail failure(code) }
+    if code == 0 { return .End }
+    if code.to_u64() > maximum { fail .Io }
+    data.truncate(code.to_u64())
+    .Bytes(data)
+}
+
+priv fn outgoing(id: u64, bytes: [u8], final: bool) needs { Native } fails { transport.Failure } {
+    let code = Native.submit(id, bytes, final)
+    if code < 0 { fail failure(code) }
+}
+
+/// Poll the shared completion queue without touching any token or trust object.
+priv fn await_event(ns: u64) needs { Native } {
+    let empty: Vec<u8> = []
+    let _ = Native.status(0, 0, mut empty, ns)
+}
+
+pub layer Mac: transport.Backend needs { Native } {
+    fn wait(ns: u64) { await_event(ns) }
+    fn resolve(host: str) -> Vec<std.sys.IpAddr> fails { transport.Failure } {
+        local_map(host)?
+    }
+    fn start(target: transport.Target) -> u64 fails { transport.Failure } {
+        begin(target)?
+    }
+    fn poll(id: u64) -> transport.Ready fails { transport.Failure } {
+        current(id)?
+    }
+    fn receive(id: u64, maximum: u64) -> transport.Input fails { transport.Failure } {
+        incoming(id, maximum)?
+    }
+    fn send(id: u64, bytes: [u8]) fails { transport.Failure } {
+        outgoing(id, bytes, false)?
+    }
+    fn finish(id: u64) fails { transport.Failure } {
+        outgoing(id, [], true)?
+    }
+    fn abort(id: u64) { Native.cancel(id) }
+    fn release(id: u64) { Native.close(id) }
+}
+
+priv fn decode(code: i32, info: Vec<u8>) -> transport.Ready fails { transport.Failure } {
+    if code < 0 { fail failure(code) }
+    if code == 0 { return .Plain }
+    if code != 12 && code != 13 { fail .Handshake }
+    let alpn = field(info[..256])?
+    let certificate = field(info[256..])?
+    .Secure(transport.Peer {
+        version: if code == 12 { .Tls12 } else { .Tls13 }, alpn, certificate
+    })
+}
+
+priv fn field(bytes: [u8]) -> str fails { transport.Failure } {
+    for i in 0..bytes.len {
+        if bytes[i] == 0 {
+            let data = std.slice.to_vec(bytes[..i])
+            if (try std.text.from_utf8(data)) is .Ok(text) { return text.clone() }
+            fail .Handshake
+        }
+    }
+    fail .Handshake
+}

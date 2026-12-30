@@ -1,0 +1,124 @@
+/// CSS Lists 3 outside markers. Keep marker ink independent of normal line fitting.
+namespace layout
+
+/// Retain one clipped shape for device-resolution painting.
+priv fn symbol(mut scene: Scene, clip: Clip, color: u32, x: i64, y: i64, size: i64, shape: str) {
+    let left = std.num.max(x, clip.left)
+    let top = std.num.max(y, clip.top)
+    let right = std.num.min(x + size, clip.right)
+    let bottom = std.num.min(y + size, clip.bottom)
+    if left >= right || top >= bottom { return }
+    assert left >= 0
+    assert top >= 0
+    assert right-left <= size
+    assert bottom-top <= size
+    assert left >= x
+    assert top >= y
+    scene.marker_ink.push(Marker {
+        x: left.to_u64(), y: top.to_u64(), width: (right - left).to_u64(),
+        height: (bottom - top).to_u64(), color, shape: shape.clone(), size: size.to_u64(),
+        dx: (left-x).to_u64(), dy: (top-y).to_u64(),
+    })
+}
+
+/// Use the text path for ordinals and a single geometric primitive for other markers.
+priv fn marker(mut scene: Scene, item: Item, s: style.Computed, clip: Clip, count: i64,
+    base: u32,mut book: fonts.Book) {
+    let unit = style.get(s, "list-style-type").unit
+    assert count >= -2147483648 - dom.NODES_MAX.to_i64()
+    assert count <= 2147483647 + dom.NODES_MAX.to_i64()
+    let alpha = style.get(s, "color").alpha
+    if !s.visible || alpha == 0 || unit == "none" || s.font_size == 0 { return }
+    let font = s.font_size.to_i64()
+    let end = item.axes[0].origin - font / 2
+    if unit == "decimal" {
+        let label = "${count}."
+        let width = web_text.advance_px(32, s.font_size) * label.len()
+        let line = web_text.Line { text: label, width, height: s.font_size }
+        if !book.faces.is_empty() {
+            let lines = isolated(line.text,s,8192,mut book)
+            if !lines.is_empty() {
+                line = lines[0].clone()
+                width = line.width
+            }
+        }
+        let child = Item { parent: 0 }
+        child.axes[0].origin = -item.axes[0].start - font / 2 - width.to_i64()
+        child.axes[0].size = width.to_i64()
+        child.axes[1].size = font
+        emit(mut scene, [line], child, item, s, clip, base)
+        return
+    }
+    let color = blend(s.color, alpha, base)
+    let size = std.num.max(1, font / 3)
+    let x = end - size
+    let y = item.axes[1].origin + item.axes[1].start + (font - size) / 2
+    symbol(mut scene,clip,color,x,y,size,unit)
+}
+
+/// HTML dfb63a41 parsing integers: take a signed decimal prefix and reserve counter headroom.
+priv fn integer(doc: dom.Document, id: u64, name: str) -> Option<i64> {
+    let units = dom.attribute(doc, id, name) ?? return .None
+    let n: i64 = 0
+    let sign: i64 = 1
+    let start = true
+    let digits = false
+    for c in units {
+        if start && (c == 32 || c == 9 || c == 10 || c == 12 || c == 13) { continue }
+        if start && (c == 43 || c == 45) {
+            if c == 45 { sign = -1 }
+            start = false
+            continue
+        }
+        if c < 48 || c > 57 { break }
+        start = false
+        digits = true
+        n = std.num.min(2147483648, n * 10 + c.to_i64() - 48)
+    }
+    if !digits { return .None }
+    .Some(std.num.min(2147483647, sign * n))
+}
+
+/// HTML §ol and §li: initialize reversed lists from their owned item counts.
+priv fn ordinals(doc: dom.Document, styles: Vec<style.Computed>) -> Vec<i64> {
+    let n = doc.nodes.len()
+    let values: Vec<i64> = Vec.filled(n, 0)
+    let owners: Vec<u64> = Vec.filled(n, n)
+    let next: Vec<i64> = Vec.filled(n + 1, 0)
+    let fixed: Vec<bool> = Vec.filled(n + 1, false)
+    for i in 0..n {
+        let p = doc.nodes[i].parent ?? n
+        let scope = p
+        if p < n && owners[p] < n { scope = owners[p] }
+        let tag = doc.nodes[i].tag
+        if tag == "ol" || tag == "ul" || tag == "menu" { owners[i] = i }
+        else if p < n { owners[i] = owners[p] }
+        if styles[i].display == "list-item" {
+            // CSS Lists 3 §reversed counters: the first counter-set terminates
+            // the initial-value walk, contributing its value instead of one.
+            if !fixed[scope] {
+                if tag == "li" && integer(doc, i, "value") is .Some(value) {
+                    next[scope] += value
+                    fixed[scope] = true
+                } else { next[scope] += 1 }
+            }
+            owners[i] = scope
+        }
+    }
+    let step: Vec<i64> = Vec.filled(n + 1, 1)
+    next[n] = 1
+    for i in 0..n {
+        let tag = doc.nodes[i].tag
+        let ordered = tag == "ol"
+        if ordered && dom.has_attribute(doc, i, "reversed") { step[i] = -1 }
+        else { next[i] = 1 }
+        if ordered { next[i] = integer(doc, i, "start") ?? next[i] }
+        if styles[i].display != "list-item" { continue }
+        let scope = owners[i]
+        assert scope == n || scope < i
+        if tag == "li" { next[scope] = integer(doc, i, "value") ?? next[scope] }
+        values[i] = next[scope]
+        next[scope] += step[scope]
+    }
+    values
+}

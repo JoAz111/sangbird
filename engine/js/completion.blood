@@ -1,0 +1,162 @@
+/// Handler tables and guest completion propagation; resource faults bypass this machinery.
+namespace js
+
+priv enum Completion {
+    Return { value: Stored }
+    Throw { value: Value }
+    Transfer { target: u64, levels: u64 }
+}
+
+priv struct Pending { completion: Completion, end: u64, start: u64 }
+
+/// Reserve a table entry before parsing nested handlers, so reverse order is innermost first.
+priv fn begin_try(mut p: Parser) fails { Fault } {
+    if p.tokens[p.at].spelling != "{" { fail syntax(p) }
+    let f = p.active
+    let index = p.bodies[f].handlers.len()
+    let try_start = p.bodies[f].ops.len()
+    let levels = level(p)
+    assert f < p.bodies.len()
+    assert levels < p.bodies[f].blocks.len()
+    p.bodies[f].handlers.push(Handler { try_start, levels })
+    p.work.push(.Flow { action: .Handler { index } })
+    p.work.push(.Statement)
+}
+
+/// The normal path skips catch; the exceptional path creates its own lexical binding.
+priv fn handler(mut p: Parser, index: u64) fails { Fault } {
+    let f = p.active
+    let pc = p.bodies[f].ops.len()
+    assert index < p.bodies[f].handlers.len()
+    assert pc > p.bodies[f].handlers[index].try_start
+    p.bodies[f].handlers[index].try_end = pc
+    p.bodies[f].ops.push(.Jump { target: 0 })
+    p.bodies[f].handlers[index].catch_pc = pc + 1
+    p.work.push(.Flow { action: .Cleanup { index } })
+    if !eat(mut p, "catch") { return }
+    let name = ""
+    if eat(mut p, "(") {
+        name = identifier(mut p)?
+        if !eat(mut p, ")") { fail syntax(p) }
+    }
+    if !eat(mut p, "{") { fail syntax(p) }
+    open_block(mut p)
+    p.bodies[f].ops.push(.Catch { name })
+    p.work.push(.Flow { action: .Close })
+    p.work.push(.Statements { root: false })
+}
+
+/// Normal try and catch completions converge at the optional finally block.
+priv fn cleanup(mut p: Parser, index: u64) fails { Fault } {
+    let f = p.active
+    let pc = p.bodies[f].ops.len()
+    let jump = p.bodies[f].handlers[index].try_end
+    assert jump < pc
+    assert p.bodies[f].ops[jump] is .Jump { .. }
+    p.bodies[f].ops[jump] = .Jump { target: pc }
+    p.bodies[f].handlers[index].finally_pc = pc
+    if eat(mut p, "finally") {
+        if p.tokens[p.at].spelling != "{" { fail syntax(p) }
+        p.work.push(.Flow { action: .Finish { index } })
+        p.work.push(.Statement)
+    } else {
+        if pc == p.bodies[f].handlers[index].catch_pc { fail syntax(p) }
+        p.bodies[f].handlers[index].end = pc
+    }
+}
+
+/// Restore the lexical environment saved by the destination instruction.
+priv fn unwind(mut vm: Realm, levels: u64) fails { Fault } {
+    let top = vm.frames.len() - 1
+    let depth = vm.frames[top].levels
+    assert levels <= depth
+    for _ in levels..depth {
+        let i = slot(vm, vm.frames[top].scope)?
+        let parent = vm.heap.values_view()[i].parent ?? fail Fault { reason: "scope parent" }
+        vm.frames[top].scope = parent
+    }
+    vm.frames[top].levels = levels
+    assert vm.frames[top].levels <= depth
+}
+
+/// Find the innermost crossed range; transfers remaining inside a try do not run finally.
+priv fn route(mut vm: Realm, completion: Completion) -> bool fails { Fault } {
+    let top = vm.frames.len() - 1
+    let body = vm.frames[top].body
+    let pc = vm.frames[top].pc - 1
+    let count = vm.code[body].handlers.len()
+    assert pc < vm.code[body].ops.len()
+    assert vm.frames[top].base <= vm.stack.len()
+    let target = vm.code[body].ops.len()
+    let selected: Option<Handler> = .None
+    if completion is .Transfer { target: to, .. } { target = to }
+    for i in 0..count {
+        let h = vm.code[body].handlers[count - i - 1]
+        if pc < h.try_start || pc >= h.finally_pc { continue }
+        if target >= h.try_start && target < h.finally_pc { continue }
+        if completion is .Throw { value } && pc < h.try_end && h.catch_pc < h.finally_pc {
+            vm.exception = value.clone()
+            target = h.catch_pc
+        } else if h.finally_pc < h.end { target = h.finally_pc }
+        else { continue }
+        selected = .Some(h)
+        break
+    }
+    for _ in 0..vm.frames[top].pending.len() {
+        let n = vm.frames[top].pending.len()
+        let saved = vm.frames[top].pending[n - 1]
+        if target >= saved.start && target < saved.end { break }
+        vm.frames[top].pending.truncate(n - 1)
+    }
+    let .Some(h) = selected else { return false }
+    vm.frames[top].converting = .None
+    vm.frames[top].iteration = .None
+    vm.frames[top].joins = []
+    vm.frames[top].replay = false
+    if target == h.finally_pc {
+        vm.frames[top].pending.push(Pending {
+            completion: completion.clone(), end: h.end, start: target,
+        })
+    }
+    vm.stack.truncate(vm.frames[top].base)
+    unwind(mut vm, h.levels)?
+    vm.frames[top].pc = target
+    true
+}
+
+/// Throw crosses frames iteratively. Constructor returns substitute the allocated receiver.
+priv fn complete(mut vm: Realm, completion: Completion) fails { Fault } {
+    assert !vm.frames.is_empty()
+    for _ in 0..vm.frames.len() {
+        if route(mut vm, completion)? { return }
+        if completion is .Transfer { target, levels } {
+            unwind(mut vm, levels)?
+            let top = vm.frames.len() - 1
+            vm.frames[top].pc = target
+            return
+        }
+        let frame = vm.frames.pop() ?? fail Fault { reason: "missing frame" }
+        assert frame.base <= vm.stack.len()
+        assert frame.prefix <= frame.base
+        vm.stack.truncate(frame.base - frame.prefix)
+        // Listener return values and uncaught guest exceptions never enter dispatchEvent.
+        if frame.listener {
+            if completion is .Throw { value } { report(mut vm, value) }
+            vm.waiting = !vm.frames.is_empty()
+            return
+        }
+        if completion is .Return { value } {
+            if !vm.frames.is_empty() {
+                if frame.construct && !reference(value) { vm.stack.push(frame.receiver) }
+                else { vm.stack.push(value) }
+            }
+            return
+        }
+    }
+    let .Throw { value } = completion else { fail Fault { reason: "completion" } }
+    let constructor = ""
+    if value is .Object { .. } && get(vm, value, "constructor") is .Builtin { name } {
+        constructor = name.clone()
+    }
+    fail Fault { reason: "uncaught ${thrown(vm, value)}", constructor }
+}

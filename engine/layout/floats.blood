@@ -1,0 +1,98 @@
+/// CSS2 a4b56897 §§9.5–9.5.2. Monotone float placement in a block formatting context.
+namespace layout
+
+@derive(Copy)
+priv struct Band { inset: i64, bottom: i64 }
+priv struct Floats {
+    available: i64 = 0
+    left: Vec<Band> = []
+    right: Vec<Band> = []
+    floor: i64 = 0
+    left_end: i64 = 0
+    right_end: i64 = 0
+}
+
+/// CSS2 §10.6.7: only independent contexts enclose their floats. A normal block
+/// forwards the remaining left and right exclusion to its parent's coordinates.
+priv fn spill(mut cursor: Cursor, item: Item, top: i64, width: i64) {
+    let (left, right) = item.spill ?? return
+    assert width >= 0
+    assert !item.independent
+    let y = top + item.axes[1].start
+    let x = item.axes[0]
+    if left.inset > 0 {
+        let bottom = y + left.bottom
+        cursor.floats.left_end = std.num.max(cursor.floats.left_end, bottom)
+        cursor.floats.left.push(Band { inset: x.before + x.start + left.inset, bottom })
+    }
+    if right.inset > 0 {
+        let bottom = y + right.bottom
+        cursor.floats.right_end = std.num.max(cursor.floats.right_end, bottom)
+        let inset = width - x.before - x.size + x.end + right.inset
+        cursor.floats.right.push(Band { inset, bottom })
+    }
+}
+
+/// Retain each side's active edge and deepest margin extent without cloning the subtree.
+priv fn export_bands(mut item: Item, floats: Floats) {
+    if item.independent || (floats.left.is_empty() && floats.right.is_empty()) { return }
+    let left = if floats.left.is_empty() { 0 } else { floats.left[floats.left.len() - 1].inset }
+    let right = if floats.right.is_empty() { 0 } else { floats.right[floats.right.len() - 1].inset }
+    item.spill = .Some((Band { inset: left, bottom: floats.left_end },
+        Band { inset: right, bottom: floats.right_end }))
+}
+
+/// Expose the previous outer edge once a shorter float expires. Each entry pops once.
+priv fn edge_at(mut stack: Vec<Band>, y: i64) -> Band {
+    let n = stack.len()
+    assert n <= dom.NODES_MAX
+    for _ in 0..n {
+        let last = stack.len() - 1
+        if stack[last].bottom > y { return stack[last] }
+        let _ = stack.pop() ?? break
+    }
+    assert stack.is_empty()
+    Band { inset: 0, bottom: 1 << 55 }
+}
+
+/// Find the highest interval wide enough, or allow an oversize box on an empty line.
+priv fn opportunity(mut floats: Floats, top: i64, width: i64, wanted: i64) -> (i64, i64, i64) {
+    let y = top
+    let n = floats.left.len() + floats.right.len()
+    assert n <= dom.NODES_MAX
+    for _ in 0..n + 1 {
+        let a = edge_at(mut floats.left, y)
+        let b = edge_at(mut floats.right, y)
+        if wanted <= width - a.inset - b.inset || (a.inset == 0 && b.inset == 0) {
+            return (a.inset, width - b.inset, y)
+        }
+        let next = std.num.min(a.bottom, b.bottom)
+        assert next > y
+        y = next
+    }
+    (0, width, y)
+}
+
+/// Clear only the requested sides, then place a margin box without advancing normal flow.
+priv fn floating(mut cursor: Cursor, item: Item, width: i64) -> (i64, i64) {
+    let x = item.axes[0]
+    let y = item.axes[1]
+    let outer = x.before + x.size + x.after
+    let start = cursor.y + cursor.line + cursor.previous.positive + cursor.previous.negative
+    start = std.num.max(start, cursor.floats.floor)
+    if item.clear_left { start = std.num.max(start, cursor.floats.left_end) }
+    if item.clear_right { start = std.num.max(start, cursor.floats.right_end) }
+    let (left, right, top) = opportunity(mut cursor.floats, start, width, outer)
+    let bottom = top + y.before + y.size + y.after
+    cursor.floats.floor = top
+    assert top >= start
+    assert item.floating
+    if item.right_float {
+        cursor.floats.right_end = std.num.max(cursor.floats.right_end, bottom)
+        cursor.floats.right.push(Band { inset: width - right + outer, bottom })
+        return (right - outer + x.before, top + y.before)
+    }
+    cursor.floats.left_end = std.num.max(cursor.floats.left_end, bottom)
+    cursor.floats.left.push(Band { inset: left + outer, bottom })
+    (left + x.before, top + y.before)
+}

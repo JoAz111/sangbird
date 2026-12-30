@@ -1,0 +1,22 @@
+/// A generation-keyed host can acquire an ordinary property table without changing identity.
+namespace js
+
+/// The embedder supplies conditional roots for wrappers whose owners remain observable.
+pub fn property_hosts(vm: Realm) -> Vec<u64> {
+    assert vm.host_objects.len() <= vm.heap.len()
+    assert vm.heap.len() <= CELLS_MAX
+    vm.host_objects.keys()
+}
+
+/// Allocate lazily and charge to the same heap and property quotas as ordinary objects.
+pub fn set_host_property(mut vm: Realm, id: u64, key: str, value: Value) fails { Fault } {
+    if !vm.host_objects.contains(id) {
+        let .Object { handle } = create(mut vm, false)? else { fail Fault { reason: "host" } }
+        vm.host_objects.insert(id, handle)
+    }
+    let handle = vm.host_objects.lookup(id) ?? fail Fault { reason: "host object" }
+    assert locate(vm, handle).is_some()
+    assert vm.host_objects.len() <= vm.heap.len()
+    let i = slot(vm, handle)?
+    put_object(mut vm, .Object { handle }, i, key, value)?
+}

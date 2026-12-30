@@ -1,0 +1,6 @@
+/// Standalone ECMAScript interpreter. Host calls suspend execution.
+Package {
+    name: "js"
+    version: "0.0.1"
+    caps: []
+}

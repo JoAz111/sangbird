@@ -1,0 +1,10 @@
+/// Resource delivery and credit.
+Package {
+    name: "resources"
+    version: "0.0.1"
+    caps: []
+    deps: [
+        Dep { name: "address", caps: [] }
+        Dep { name: "identity", caps: [] }
+    ]
+}

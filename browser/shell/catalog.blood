@@ -1,0 +1,115 @@
+/// Cra d0fc6914 SuggestionEngine.swift and CommandBarDedupe.swift (MIT, see NOTICE.md).
+namespace shell
+
+@derive(Copy, Eq)
+pub enum SourceKind { Tab, Pin, Folder, Archive, History, Space, Command, Search, Site }
+pub struct ResultRow {
+    pub kind: SourceKind
+    pub title: str
+    pub subtitle: str = ""
+    pub hint: str = ""
+    pub icon: str
+    pub choice: Choice
+}
+priv struct Candidate {
+    row: ResultRow
+    title: str
+    address: str
+    host: str
+    stamp: u64
+    visits: u64 = 1
+    trigger: str = ""
+}
+pub struct Catalog {
+    priv rows: Vec<Candidate> = []
+    priv pages: Map<str, u64> = Map.new()
+    priv now: u64 = 0
+    priv hidden: bool = false
+}
+
+/// Build folded keys once per opening. History is admitted after tabs so an open URL wins.
+priv fn add(mut c: Catalog, row: ResultRow, url: str, stamp: u64) {
+    let address = std.text.ascii_lower_str(url)
+    let host = session.host(address)
+    assert host.len() <= url.len()
+    if address.starts_with("https://") { address = address[8..].clone() }
+    else if address.starts_with("http://") { address = address[7..].clone() }
+    if address.ends_with("/") { address = address[..address.len()-1].clone() }
+    if !address.is_empty() {
+        assert address.len() <= url.len()
+        if c.pages.get_cloned(address) is .Some(i) {
+            assert i < c.rows.len()
+            assert c.rows[i].address == address
+            if row.kind == .History {
+                c.rows[i].visits += 1
+                return
+            }
+            if c.rows[i].row.kind != .Archive && row.kind == .Archive { return }
+        }
+        c.pages.insert(address.clone(), c.rows.len())
+    }
+    let title = std.text.ascii_lower_str(row.title)
+    c.rows.push(Candidate { row: row.clone(), title, address, host, stamp })
+}
+
+/// Session navigation writers supply URLs only. Never mix history into private windows.
+pub fn add_visit(mut c: Catalog, url: str) {
+    if c.hidden || url.is_empty() || url.len() > 4096 { return }
+    let row = ResultRow {
+        kind: .History, title: url.clone(), icon: "clock", choice: .Address { url: url.clone() }
+    }
+    add(mut c, row, url, 0)
+}
+
+/// Include sleeping pins and folders; the selected tab is already in front.
+pub fn add_space_rows(mut c: Catalog, p: session.Space, current: bool) {
+    let before = c.rows.len()
+    for r in p.items {
+        if current && p.selected == .Some(r.id) { continue }
+        let archived = r.archived != 0
+        let folder = r.kind == .Folder
+        if (archived && c.hidden) || (folder && !current) { continue }
+        let kind = if archived { SourceKind.Archive } else if folder { SourceKind.Folder }
+            else if r.kind == .Today { SourceKind.Tab } else { SourceKind.Pin }
+        let subtitle = if folder { "Folder" } else { "${p.name} · ${r.live_url}" }
+        let hint = if archived { "Restore" } else if folder { "Show in Sidebar" }
+            else { "Switch to Tab" }
+        let icon = if folder { "folder" } else if archived { "archivebox" }
+            else if kind == .Pin { "pin" } else { "globe" }
+        let row = ResultRow {
+            kind, title: if r.title.is_empty() { r.live_url.clone() } else { r.title.clone() },
+            subtitle, hint, icon, choice: .Action { action: .Reveal { item: r.id } }
+        }
+        add(mut c, row, r.live_url, if archived { r.archived_ms } else { r.last_active_ms })
+    }
+    assert c.rows.len() >= before
+    assert c.rows.len() - before <= p.items.len()
+}
+
+/// Desktop supplies shortcut labels from the same command definitions it dispatches.
+priv fn add_command(mut c: Catalog, binding: Binding) {
+    let index = c.rows.len()
+    add(mut c, ResultRow {
+        kind: .Command, title: binding.name.clone(), hint: binding.chord.clone(),
+        icon: binding.icon.clone(), choice: .Shortcut { key: binding.action }
+    }, "", 0)
+    assert c.rows.len() == index + 1
+    assert c.rows[index].address.is_empty()
+    c.rows[index].trigger = binding.trigger.clone()
+}
+
+/// The profile projection limits both the dock and the list of focus commands.
+pub fn catalog(snap: session.Snapshot, now: u64) -> Catalog {
+    let c = Catalog { now, hidden: snap.space.profile.is_private }
+    add_space_rows(mut c, snap.space, true)
+    for d in snap.destinations {
+        if d.id == snap.space.id || c.hidden { continue }
+        add(mut c, ResultRow {
+            kind: .Space, title: "Focus on ${d.name}", subtitle: d.name.clone(),
+            icon: "square.grid.2x2",
+            choice: .Action { action: .Switch { space: d.id } }
+        }, "", 0)
+    }
+    for b in bindings(snap.destinations.len()) { add_command(mut c, b) }
+    c
+}

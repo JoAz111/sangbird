@@ -1,0 +1,3 @@
+notes/utils/secret.pem
+See /Us<join>ers/someone/file and someone@gma<join>il.com. Hush now.
+to<join>ken = 0123456789abcdef0123456789abcdef

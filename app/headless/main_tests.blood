@@ -1,0 +1,84 @@
+/// The host must render the pixels supplied by the engine, including non-primary colors.
+namespace headless
+
+test "line fitting crosses run boundaries and aligns unequal bitmap baselines" {
+    let html = "<style>body{margin:0;width:156px;line-height:26px}b{color:red}"
+    html.push("a{color:blue;text-decoration:underline}</style>go  <b> one two three four</b>")
+    html.push(" <a>five</a><br>six <span style='font-size:24px'>BIG</span>")
+    let answer = page.render(html, page.Options { width: 210, height: 140 })?
+    let runs = answer.frame.text_runs
+    assert runs.len() == 6
+    assert runs[1].x == 36
+    assert runs[1].text == "one two"
+    assert runs[2].y == 26
+    assert runs[2].color == 0xff0000
+    assert runs[3].y == 52
+    assert runs[4].y + 14 == runs[5].y + 21
+    assert compositor.raster(answer.frame)?.pixels[67 * 210 + 2] == 0x0000ffff
+}
+
+test "preserved spaces, mandatory breaks, nowrap overflow and centered lines" {
+    let html = "<style>body{margin:0;width:60px;text-align:center}"
+    html.push("div{white-space:pre}p{white-space:nowrap}</style><div> A  B\nC</div>")
+    html.push("<p>a <b>long</b> line</p>")
+    let answer = page.render(html, page.Options { width: 160, height: 100 })?
+    let runs = answer.frame.text_runs
+    assert runs[0].text == " A  B"
+    assert runs[1].x == 24
+    assert runs[1].y == 20
+    assert runs[2].y == runs[runs.len() - 1].y
+}
+
+/// Original 32 by 16 test card: eight solid red rows followed by eight blue.
+priv fn stripes() -> str {
+    let data = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACAAAAAQCAYAAAB3AH1Z"
+    data.push("AAAAJklEQVR4nO3OIQEAAACDMPqX5jFuEPND8KlAgQL/AOhXgQIF0KcB2uL8LnLzq10")
+    data.push("AAAAASUVORK5CYII=")
+    data
+}
+
+test "loaded images preserve source sampling under clipping, scroll and script changes" {
+    let html = "<style>body{margin:0}img{display:block;width:64px}</style>"
+    html.push("<img id=x width=12 src='${stripes()}' alt=bad><script>")
+    html.push("setTimeout(()=>document.getElementById('x').setAttribute('src','bad'),1)</script>")
+    let doc = page.load(html, page.Options { width: 64, height: 10 })?
+    page.resolve_images(mut doc, images.embedded)
+    assert page.scroll(mut doc, 12)? == 12
+    let frame = page.frame(mut doc)?
+    assert frame.images.len() == 1
+    assert frame.images[0].full_width == 64
+    assert frame.images[0].full_height == 32
+    let image = compositor.raster(frame)?
+    assert image.pixels[3 * 64] == 0xff0000ff
+    assert image.pixels[4 * 64] == 0x0000ffff
+    assert page.tick(mut doc, 1)? == 1
+    page.resolve_images(mut doc, images.embedded)
+    let after = page.frame(mut doc)?
+    assert after.images.is_empty()
+    assert after.text_runs[0].text == "bad"
+}
+
+test "natural size, ratio, huge declared width and fallback after the request cap" {
+    let src = stripes()
+    let html = "<style>body{margin:0}</style><img src='$src'><img height=4 src='$src'>"
+    html.push("<div style='height:12px;overflow:hidden'><img src='$src' width=99999999999></div>")
+    for _ in 0..62 { html.push("<img src='$src' alt=limit>") }
+    let doc = page.load(html, page.Options { width: 480, height: 400 })?
+    page.resolve_images(mut doc, images.embedded)
+    let frame = page.frame(mut doc)?
+    assert frame.images.len() == 64
+    assert frame.images[0].width == 32
+    assert frame.images[1].x == 32
+    assert frame.images[1].width == 8
+    assert frame.images[2].height == 12
+    assert frame.images[2].full_width == 1000000
+    assert frame.truncated
+    assert frame.text_runs[0].text == "limit"
+}
+
+test "the headless encoder emits a PNG header with the requested dimensions" {
+    let answer = page.render("<div></div>", page.Options { width: 5, height: 3 })?
+    let image = png(compositor.raster(answer.frame)?)
+    assert image.slice(0, 8) == [137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8]
+    assert image.slice(16, 24) == [0u8, 0u8, 0u8, 5u8, 0u8, 0u8, 0u8, 3u8]
+}

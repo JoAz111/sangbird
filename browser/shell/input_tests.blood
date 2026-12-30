@@ -1,0 +1,237 @@
+/// Replay Cra scenario actions through the public shell and session interfaces.
+namespace shell
+
+/// Apply at most one revision-bound request and report whether the session changed.
+priv fn sample(mut view: State, mut s: session.Session, input: Input) -> bool {
+    let requests = handle(mut view, current(s), Event { input: input.clone(), now_ms: 50 })
+    assert requests.len() <= 1
+    if requests.is_empty() { return false }
+    assert session.apply(mut s, requests[0]) == .Applied
+    true
+}
+
+/// Synthesize both phases of a primary button click at the same point.
+priv fn press(mut view: State, mut s: session.Session, x: f64, y: f64) -> bool {
+    assert !sample(mut view, mut s, .Pointer { phase: .Down, x, y })
+    sample(mut view, mut s, .Pointer { phase: .Up, x, y })
+}
+
+test "sidebar-empty-held-open closes last page then docks and explicitly hides" {
+    let view = State { bounds: Rect { width: 1280.0, height: 800.0 } }
+    let s = blank()
+    let _ = open_page(mut s, "held")
+    assert !sample(mut view, mut s, .KeyPress { key: .CmdS })
+    assert scene(view, current(s)).len() == 1
+    assert sample(mut view, mut s, .KeyPress { key: .CmdW })
+    assert current(s).space.selected == .None
+    check_rect(scene(view, current(s))[1].rect, 5.0, 5.0, 328.0, 790.0)
+    assert !press(mut view, mut s, 91.0, 29.0)
+    assert view.side.visible
+    assert !sample(mut view, mut s, .KeyPress { key: .CmdS })
+    assert scene(view, current(s)).len() == 1
+    assert sample(mut view, mut s, .KeyPress { key: .CmdShiftT })
+    assert current(s).space.selected != .None
+}
+
+test "command-bar-empty-window Escape creates no history and marked Return cannot submit" {
+    let view = State { bounds: Rect { width: 1280.0, height: 800.0 } }
+    let s = blank()
+    let initial = current(s)
+    assert !sample(mut view, mut s, .KeyPress { key: .CmdT })
+    assert hit_test(view, initial, 640.0, 245.0) == .CommandBar
+    assert !sample(mut view, mut s, .KeyPress { key: .Escape })
+    assert view.bar == .None
+    assert current(s) == initial
+    assert !sample(mut view, mut s, .KeyPress { key: .CmdT })
+    assert !sample(mut view, mut s, .Text { query: "https://a.test", composing: true })
+    assert !sample(mut view, mut s, .KeyPress { key: .Return })
+    assert current(s) == initial
+    assert !sample(mut view, mut s, .Text { query: "https://a.test", composing: false })
+    assert sample(mut view, mut s, .KeyPress { key: .Return })
+    assert current(s).space.items[0].live_url == "https://a.test"
+    assert view.bar == .None
+    assert sample(mut view, mut s, .KeyPress { key: .CmdW })
+    assert !sample(mut view, mut s, .KeyPress { key: .CmdT })
+    assert view.bar != .None
+}
+
+test "clear-today-floating-undo routes Clear and Cmd Z through the overlay" {
+    let view = State { bounds: Rect { width: 1280.0, height: 800.0 } }
+    let s = blank()
+    let a = open_page(mut s, "clear-a")
+    let b = open_page(mut s, "clear-b")
+    let c = open_page(mut s, "clear-c")
+    send(mut s, .Select { item: b })
+    assert !sample(mut view, mut s, .KeyPress { key: .CmdS })
+    view.side.floating = true
+    assert hit_test(view, current(s), 290.0, 145.0) == .Clear
+    assert press(mut view, mut s, 290.0, 145.0)
+    assert current(s).space.selected == .Some(b)
+    assert press(mut view, mut s, 290.0, 145.0)
+    assert current(s).space.selected == .None
+    assert sample(mut view, mut s, .KeyPress { key: .CmdZ })
+    assert session.find(current(s).space, a) == .None
+    assert sample(mut view, mut s, .KeyPress { key: .CmdZ })
+    let p = current(s).space
+    assert p.selected == .Some(b)
+    assert session.find(p, c) == .Some(0)
+    assert session.find(p, b) == .Some(1)
+    assert session.find(p, a) == .Some(2)
+}
+
+test "CommandBarRowWindow scrolls a single row and wraps to either end" {
+    let bar = Bar { owner: .NewTab, revision: 0 }
+    for i in 0..5 {
+        step(mut bar, 15, true)
+        assert bar.selected == i + 1
+    }
+    assert bar.first == 1
+    step(mut bar, 15, false)
+    assert bar.first == 1
+    bar.selected = 0
+    step(mut bar, 15, false)
+    assert bar.selected == 14
+    assert bar.first == 10
+    step(mut bar, 15, true)
+    assert bar.first == 0
+    assert bar.selected == 0
+}
+
+test "PeekTrigger shift click and CommandBarOpening distinguish the two owners" {
+    let view = State { bounds: Rect { width: 1280.0, height: 800.0 } }
+    let s = blank()
+    let _ = open_page(mut s, "https://a.test")
+    let link = Link { url: "https://b.test", shift: true }
+    assert !sample(mut view, mut s, .LinkClick { link })
+    assert view.peek == .Some("https://b.test")
+    assert hit_test(view, current(s), 700.0, 250.0) == .PeekCard
+    assert !sample(mut view, mut s, .KeyPress { key: .CmdL })
+    assert view.bar == .Some(Bar { owner: .Peek, query: "https://b.test", revision: 1 })
+    assert !sample(mut view, mut s, .Text { query: "https://c.test", composing: false })
+    assert !sample(mut view, mut s, .KeyPress { key: .Return })
+    assert view.peek == .Some("https://c.test")
+    assert !sample(mut view, mut s, .KeyPress { key: .CmdT })
+    assert view.bar == .Some(Bar { owner: .NewTab, revision: 1 })
+    assert current(s).revision == 1
+}
+
+test "drag preview Escape cancels and stale releases preserve the session" {
+    let view = State { bounds: Rect { width: 1280.0, height: 800.0 } }
+    let s = blank()
+    let a = open_page(mut s, "a")
+    let _ = open_page(mut s, "b")
+    assert hit_test(view, current(s), 40.0, 250.0) == .TabRow { item: a }
+    let down = Input.Pointer { phase: .Down, x: 40.0, y: 250.0 }
+    let motion_event = Input.Pointer { phase: .Move, x: 1260.0, y: 400.0 }
+    let up = Input.Pointer { phase: .Up, x: 1260.0, y: 400.0 }
+    assert !sample(mut view, mut s, down)
+    assert !sample(mut view, mut s, motion_event)
+    assert view.drag != .None
+    assert !sample(mut view, mut s, .KeyPress { key: .Escape })
+    assert !sample(mut view, mut s, up)
+    assert view.drag == .None
+    assert !sample(mut view, mut s, down)
+    let _ = open_page(mut s, "c")
+    assert !sample(mut view, mut s, up)
+    assert current(s).space.panes.is_empty()
+    assert !sample(mut view, mut s, down)
+    assert !sample(mut view, mut s, motion_event)
+    assert sample(mut view, mut s, up)
+    assert current(s).space.panes.len() == 2
+}
+
+test "pinned-tab-dragged-keeps-page pointer reorder then unload" {
+    let view = State { bounds: Rect { width: 1280.0, height: 800.0 } }
+    let s = blank()
+    send(mut s, .Open {
+        kind: .Pinned, url: "https://pin.test/a", title: "A", source: .None, little: false
+    })
+    let pin = current(s).space.items[0].id
+    send(mut s, .Navigate { url: "https://pin.test/b" })
+    send(mut s, .Open {
+        kind: .Pinned, url: "https://other.test/", title: "Other", source: .None, little: false
+    })
+    assert !sample(mut view, mut s, .Pointer { phase: .Down, x: 45.0, y: 140.0 })
+    assert sample(mut view, mut s, .Pointer { phase: .Up, x: 45.0, y: 180.0 })
+    let moved = current(s).space.items[1]
+    assert moved.id == pin
+    assert moved.saved_url == "https://pin.test/a"
+    assert moved.live_url == "https://pin.test/b"
+    assert press(mut view, mut s, 303.0, 180.0)
+    let home = current(s).space.items[1]
+    assert home.live_url == "https://pin.test/a"
+    assert !home.loaded
+    assert home.archived == 0
+    assert press(mut view, mut s, 303.0, 180.0)
+    assert session.find(current(s).space, pin) == .None
+}
+
+test "collapsed nested folders hide descendants and expanded rows indent by sixteen" {
+    let s = blank()
+    send(mut s, .Open { kind: .Folder, url: "", title: "A", source: .None, little: false })
+    send(mut s, .Open { kind: .Folder, url: "", title: "B", source: .None, little: false })
+    send(mut s, .Open { kind: .Pinned, url: "pin", title: "C", source: .None, little: false })
+    let p = current(s).space
+    let a = p.items[0].id
+    let b = p.items[1].id
+    let c = p.items[2].id
+    send(mut s, .Move { item: b, space: p.id, parent: .Some(a), index: 1 })
+    send(mut s, .Move { item: c, space: p.id, parent: .Some(b), index: 2 })
+    let view = State { bounds: Rect { width: 1280.0, height: 800.0 } }
+    assert hit_test(view, current(s), 52.0, 230.0) == .TabRow { item: c }
+    let found = false
+    for part in scene(view, current(s)) {
+        if part.decoration && part.target == (HitTarget.TabRow { item: c }) {
+            check_rect(part.rect, 51.0, 223.0, 14.0, 14.0)
+            found = true
+        }
+    }
+    assert found
+    send(mut s, .Select { item: a })
+    assert hit_test(view, current(s), 52.0, 230.0) != .TabRow { item: c }
+}
+
+test "control space restores selection and theme and denies a stale bar" {
+    let s = blank()
+    let a = open_page(mut s, "a")
+    let profile = current(s).space.profile
+    send(mut s, .AddSpace { profile, name: "Work", theme: session.Theme { dark: true } })
+    let view = State { bounds: Rect { width: 1280.0, height: 800.0 } }
+    assert !sample(mut view, mut s, .KeyPress { key: .CmdT })
+    assert !sample(mut view, mut s, .Text { query: "Work", composing: false })
+    assert sample(mut view, mut s, .KeyPress { key: .Return })
+    assert current(s).space.theme.dark
+    assert current(s).space.selected == .None
+    assert !sample(mut view, mut s, .KeyPress { key: .CmdT })
+    assert !sample(mut view, mut s, .Text { query: "old", composing: false })
+    assert sample(mut view, mut s, .KeyPress { key: .CtrlSpace { number: 1 } })
+    assert current(s).space.selected == .Some(a)
+    assert !sample(mut view, mut s, .KeyPress { key: .Return })
+    assert current(s).space.items.len() == 1
+}
+
+test "Cra excludes the current tab and puts a named command then typed row before a space" {
+    let s = blank()
+    let profile = current(s).space.profile
+    send(mut s, .AddSpace { profile, name: "Clear", theme: session.Theme {} })
+    let item = open_page(mut s, "https://clear.test")
+    let snap = current(s)
+    let rows = choices(Bar { owner: .NewTab, revision: snap.revision, query: "clear" }, snap)
+    assert snap.space.selected == .Some(item)
+    assert rows.len() == 3
+    assert rows[0] == .Shortcut { key: .CmdShiftK }
+    assert rows[1] == .Address { url: "clear" }
+    assert rows[2] == .Action { action: .Switch { space: snap.destinations[1].id } }
+}
+
+test "sidebar pointer resize clamps then double click resets to 236" {
+    let view = State { bounds: Rect { width: 1280.0, height: 800.0 } }
+    let s = blank()
+    assert !sample(mut view, mut s, .Pointer { phase: .Down, x: 328.0, y: 300.0 })
+    assert !sample(mut view, mut s, .Pointer { phase: .Move, x: 550.0, y: 300.0 })
+    assert view.side.width == 500.0
+    assert !sample(mut view, mut s, .Pointer { phase: .Up, x: 550.0, y: 300.0 })
+    assert !sample(mut view, mut s, .Pointer { phase: .DoubleClick, x: 500.0, y: 300.0 })
+    assert view.side.width == 236.0
+    assert current(s).revision == 0
+}

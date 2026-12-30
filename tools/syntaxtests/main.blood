@@ -1,0 +1,147 @@
+/// Test262 INTERPRETING.md at 3bdf15a6. No test code or harness is executed.
+namespace syntaxtests
+
+@derive(Copy)
+priv struct Totals {
+    accepted: u64 = 0
+    false_reject: u64 = 0
+    rejected: u64 = 0
+    false_accept: u64 = 0
+    unavailable: u64 = 0
+}
+
+/// Only top-level flags and the negative mapping affect parsing in this pin.
+priv fn goals(source: str) -> (Vec<str>, bool) fails { std.Malformed } {
+    let parts = source.splitn("/*---", 2)
+    if parts.len() != 2 { fail std.Malformed { at: 0 } }
+    let header = parts[1].splitn("---*/", 2)
+    if header.len() != 2 { fail std.Malformed { at: 0 } }
+    let flags = ""
+    let negative = false
+    let phase = ""
+    for line in header[0].lines() {
+        if line.trim().is_empty() { continue }
+        if !line.starts_with(" ") {
+            negative = line.starts_with("negative:")
+            if line.starts_with("flags:") { flags = line.trim().clone() }
+        } else if negative && line.trim().starts_with("phase:") {
+            phase = line.splitn(":", 2)[1].trim().clone()
+        }
+    }
+    let modes: Vec<str> = if flags.contains("module") { ["module"] }
+        else if flags.contains("onlyStrict") { ["strict"] }
+        else if flags.contains("raw") || flags.contains("noStrict") { ["script"] }
+        else { ["script", "strict"] }
+    (modes, phase == "parse")
+}
+
+priv fn measure(path: str, source: str, mut row: Totals, mut failures: str)
+    fails { std.Malformed } {
+    let (modes, negative) = goals(source)?
+    let units = std.utf16.utf8_to_utf16(source)
+    for goal in modes {
+        let mode: syntax.Mode = match goal {
+            "strict" => .Strict
+            "module" => .Module
+            _ => .Script
+        }
+        match try syntax.parse(units, mode) {
+            .Ok(_) => if negative {
+                row.false_accept += 1
+                failures.push("    $path | $goal | wrongly accepted\n")
+            } else { row.accepted += 1 }
+            .Err(e) => if e.reason == "unavailable" || e.reason == "limit" {
+                row.unavailable += 1
+                failures.push("    $path | $goal | ${e.reason}\n")
+            } else if negative { row.rejected += 1 } else {
+                row.false_reject += 1
+                failures.push("    $path | $goal | wrongly rejected ${e.at} ${e.reason}\n")
+            }
+        }
+    }
+}
+
+priv fn report(dir: str, r: Totals) -> str {
+    let pos = "${r.accepted} ${r.false_reject}"
+    "    $dir $pos ${r.rejected} ${r.false_accept} ${r.unavailable}\n"
+}
+
+/// Reject incomplete walks, links, malformed UTF-8 and unexpected file sizes.
+priv fn run(root: str) needs { std.sys.Fs, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed } {
+    let pending: Vec<str> = ["language", "built-ins"]
+    let rows = "    directory accepted wrongly-rejected rejected wrongly-accepted unavailable\n"
+    let failures = ""
+    let total = Totals {}
+    let files: u64 = 0
+    let invalid = std.sys.io(.Invalid, "test inventory")
+    for _ in 0..16384 {
+        let dir = pending.pop() ?? break
+        let base = "$root/test/$dir"
+        if std.sys.Fs.lstat(base)?.kind != .Dir { fail invalid }
+        let names: Vec<str> = []
+        for item in std.sys.Fs.list(base)? {
+            if item.kind != .Dir && item.kind != .File { fail invalid }
+            if item.name.contains("\n") || item.name.len() > 512 { fail invalid }
+            names.push(item.name.clone())
+        }
+        names.sort()
+        let row = Totals {}
+        let start = files
+        for name in names {
+            let path = "$dir/$name"
+            let full = "$root/test/$path"
+            let stat = std.sys.Fs.lstat(full)?
+            if stat.kind == .Dir { pending.push(path) }
+            else if name.ends_with(".js") && !name.contains("_FIXTURE") {
+                if stat.kind != .File || stat.len > 8388608 { fail std.sys.io(.Invalid, full) }
+                let text = std.sys.Fs.read_text(full)?
+                try { measure(path, text, mut row, mut failures)? } catch {
+                    std.Malformed { .. } => fail std.sys.io(.Invalid, path)
+                }
+                files += 1
+            }
+            if pending.len() > 16384 || files > 100000 { fail invalid }
+        }
+        if start < files { rows.push(report(dir, row)) }
+        total.accepted += row.accepted
+        total.false_reject += row.false_reject
+        total.rejected += row.rejected
+        total.false_accept += row.false_accept
+        total.unavailable += row.unavailable
+    }
+    if !pending.is_empty() || files == 0 { fail invalid }
+    rows.push(report("total", total))
+    if !std.sys.Fs.exists("out")? { std.sys.Fs.create_dir_mode("out", 0o700)? }
+    std.sys.write_text("out/syntax.md", "$rows\n$failures")?
+    std.sys.Stdio.write_out("$files files; out/syntax.md\n${report("total", total)}")?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() == 1 && args[0] == "--stress" { return stress() }
+        if args.len() == 2 && args[0] == "--unicode" { return generate(args[1]) }
+        try {
+            if args.len() == 2 && args[0] == "--libraries" { libraries(args[1])? }
+            else if args.len() == 1 { run(args[0])? }
+            else { return 2 }
+        } catch {
+            std.sys.IoError { path, .. } => {
+                std.sys.Stdio.eprintln("cannot read $path")
+                return 2
+            }
+            std.Malformed { .. } => return 2
+        }
+    }
+    0
+}
+
+test "only parse negatives count as syntax failures" {
+    let (modes, neg) = goals("/*---\nflags: [module]\nnegative:\n  phase: parse\n---*/")?
+    assert modes == ["module"]
+    assert neg
+    let (both, runtime) = goals("/*---\nnegative:\n  phase: runtime\n---*/")?
+    assert both == ["script", "strict"]
+    assert !runtime
+}

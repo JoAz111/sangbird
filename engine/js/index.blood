@@ -1,0 +1,69 @@
+/// Each large environment or object owns a secondary index into its ordered descriptors.
+/// The 128-byte descriptor charge covers 64-byte bindings plus at most four u32 buckets
+/// per binding. No duplicate keys or GC handles are stored in this table.
+namespace js
+
+priv const LINEAR_MAX: u64 = 12
+
+/// Zero denotes an unused bucket. Descriptor positions are encoded one-based.
+priv fn place(mut cell: Cell, position: u64) {
+    let count = cell.buckets.len()
+    assert position < cell.names.len()
+    assert cell.names.len() <= count / 2
+    let start = std.hash.wyhash(cell.names[position].name, 0) % count
+    for probe in 0..count {
+        let bucket = (start + probe) % count
+        if cell.buckets[bucket] == 0 {
+            cell.buckets[bucket] = (position + 1).to_u32()
+            return
+        }
+    }
+    assert false
+}
+
+/// Rebuild after compaction or capacity growth. Small activation records need no table.
+priv fn rebuild(mut cell: Cell) {
+    let n = cell.names.len()
+    assert n <= PROPERTIES_MAX
+    cell.shape = 0
+    for entry in cell.names { cell.shape = std.hash.wyhash(entry.name, cell.shape) }
+    if n <= LINEAR_MAX {
+        cell.buckets = []
+        return
+    }
+    let size: u64 = 32
+    // Ends: double to at least twice the descriptor count, bounded by PROPERTIES_MAX.
+    while size < n * 2 { size *= 2 }
+    assert size < 4 * n
+    cell.buckets = Vec.filled(size, 0u32)
+    for j in 0..n { place(mut cell, j) }
+}
+
+/// All descriptor additions, including intrinsic installation, use the same insertion path.
+priv fn added(mut cell: Cell) {
+    let n = cell.names.len()
+    assert n > 0
+    cell.shape = std.hash.wyhash(cell.names[n - 1].name, cell.shape)
+    if n <= LINEAR_MAX { return }
+    if n * 2 > cell.buckets.len() { rebuild(mut cell) }
+    else { place(mut cell, n - 1) }
+    assert cell.buckets.len() >= n * 2
+}
+
+/// Compare full keys on collisions. An empty bucket terminates a miss because deletion rebuilds.
+priv fn indexed(cell: Cell, key: str) -> Option<u64> {
+    let count = cell.buckets.len()
+    if count == 0 {
+        assert cell.names.len() <= LINEAR_MAX
+        for j in 0..cell.names.len() { if cell.names[j].name == key { return .Some(j) } }
+        return .None
+    }
+    let start = std.hash.wyhash(key, 0) % count
+    for probe in 0..count {
+        let entry = cell.buckets[(start + probe) % count].to_u64()
+        if entry == 0 { break }
+        assert entry <= cell.names.len()
+        if cell.names[entry - 1].name == key { return .Some(entry - 1) }
+    }
+    .None
+}

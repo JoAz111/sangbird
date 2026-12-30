@@ -1,0 +1,94 @@
+/// Exercise the installed hooks on a disposable repository. No commits, network or real index.
+namespace scenarios
+
+/// Isolate Git state and the Blood version selector, even when called from another hook.
+priv fn git(root: str, args: Vec<str>) -> std.sys.Output needs { std.sys.Process } fails {
+    std.sys.IoError
+} {
+    let cmd = std.sys.command("env")
+    cmd.cwd = root.clone()
+    cmd.args = [
+        "-u", "GIT_DIR", "-u", "GIT_WORK_TREE", "-u", "GIT_INDEX_FILE", "-u", "GIT_COMMON_DIR",
+        "-u", "GIT_CONFIG_PARAMETERS", "-u", "GIT_OBJECT_DIRECTORY", "-u", "GIT_TEMPLATE_DIR",
+        "-u", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "-u", "BLOOD_TOOLCHAIN_ACTIVE",
+        "GIT_CONFIG_COUNT=0", "BLOOD_OFFLINE=1", "GIT_CONFIG_GLOBAL=/dev/null",
+        "GIT_CONFIG_NOSYSTEM=1",
+        "git", "-c", "core.hooksPath=.githooks",
+    ]
+    cmd.args.append_move(args.clone())
+    cmd.timeout_ns = 180_000_000_000
+    std.sys.Process.run_status(cmd)?
+}
+
+/// Copy only regular files in the checked tree, preserving hook executable bits.
+priv fn prepare(root: str) -> bool needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let files = git("", ["ls-files", "-z", "-co", "--exclude-standard"])?
+    if files.status != (.Code { code: 0 }) { return false }
+    for path in files.stdout.split("\0") {
+        if path.is_empty() || !std.sys.Fs.exists(path)? { continue }
+        let stat = std.sys.Fs.lstat(path)?
+        if stat.kind != .File || stat.len > 1 << 20 { return false }
+        let dest = "$root/$path"
+        let parent = std.path.parent(dest) ?? return false
+        std.sys.Fs.make_dir_all(parent)?
+        let _ = std.sys.Fs.copy_file(path, dest)?
+    }
+    let init = git(root, ["init", "--quiet"])?
+    if init.status != (.Code { code: 0 }) { return false }
+    let staged = git(root, ["add", "--all"])?
+    staged.status == .Code { code: 0 }
+}
+
+/// Match both exit status and diagnostic. A build error cannot stand in for an expected rejection.
+priv fn expect(root: str, args: Vec<str>, success: bool, needle: str) -> bool needs {
+    std.sys.Process, std.sys.Stdio
+} fails { std.sys.IoError } {
+    let result = git(root, args)?
+    let passed = result.status == std.sys.Exit.Code { code: 0 }
+    let log = "${result.stdout}${result.stderr}"
+    if passed == success && log.contains(needle) { return true }
+    std.sys.Stdio.eprintln("expected ${std.text.join(args, " ")} to report '$needle':\n$log")
+    false
+}
+
+/// Check real policy, compiler-resolved calls, staged content and commit messages in isolation.
+priv fn run(root: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails {
+    std.sys.IoError
+} {
+    if !prepare(root)? { return false }
+    let pre: Vec<str> = ["hook", "run", "pre-commit"]
+    let message: Vec<str> = ["hook", "run", "commit-msg", "--", ".git/message"]
+    if !expect(root, pre, true, "our rules: ok")? { return false }
+    std.sys.write_text("$root/.git/message", "Keep package edges explicit\n")?
+    if !expect(root, message, true, "")? { return false }
+    std.sys.write_text("$root/.git/message", "Co-Authored-By: Claude <a@example.com>\n")?
+    if !expect(root, message, false, "machine_credit")? { return false }
+    if !exercise_graph(root, pre)? { return false }
+    if !expect(root, pre, true, "our rules: ok")? { return false }
+    std.sys.write_text("$root/note.md", "TO<join>DO".replace("<join>", ""))?
+    if !expect(root, ["add", "note.md"], true, "")? { return false }
+    std.sys.write_text("$root/note.md", "clean\n")?
+    if !expect(root, pre, false, "staged file differs")? { return false }
+    std.sys.Stdio.write_out("hooks: clean, message, graph, repair and partial staging verified\n")?
+    true
+}
+
+/// Always close the linear temporary directory, even when a child process or file operation fails.
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try {
+            let folder = std.r#test.TempDir.new()?
+            let result = try run(folder.path())
+            folder.close()?
+            if result is .Ok(true) { 0 } else {
+                std.sys.Stdio.eprintln("scenarios: repository setup or hook check failed")
+                1
+            }
+        } catch {
+            std.sys.IoError { path, .. } => {
+                std.sys.Stdio.eprintln("scenarios: cannot use $path")
+                2
+            }
+        }
+    }
+}

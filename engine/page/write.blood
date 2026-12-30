@@ -1,0 +1,68 @@
+/// HTML dfb63a41:151801–151848. Insert before unread source without recursing into the VM.
+namespace page
+
+/// A nested script pauses tokenization. Its suffix precedes future network input.
+priv fn inserted(mut state: Page, source: str) fails { Problem } {
+    assert !state.loaded
+    if state.pending_script.is_some() {
+        state.remainder.push(source)
+        return
+    }
+    try {
+        for i in 0..source.len() {
+            let event = web_html.push(mut state.parser, mut state.doc, source.byte(i))?
+            if event is .More { continue }
+            if event is .Script { source: script } {
+                assert source.byte(i) == '>'
+                state.pending_script = .Some(script.clone())
+                state.remainder = source[i + 1..].clone()
+                return
+            }
+            publish(mut state, event)?
+        }
+    } catch {
+        web_html.Invalid { reason } => fail Problem { reason }
+        dom.Invalid { reason } => fail Problem { reason }
+        _ => ?
+    }
+}
+
+/// Bound all generated input together. Never retry a partially consumed insertion.
+priv fn write_input(mut state: Page, args: Vec<js.Value>) fails { Problem, js.Fault } {
+    if !state.insertion || state.loaded { fail Problem { reason: "InvalidStateError" } }
+    assert state.written <= INPUT_BYTES_MAX
+    let source = ""
+    for arg in args {
+        let text = std.utf16.utf16_to_utf8_lossy(js.stringify(arg)?)
+        if text.len() > INPUT_BYTES_MAX - state.written { fail Problem { reason: "write bytes" } }
+        state.written += text.len()
+        source.push(text)
+    }
+    assert source.len() <= state.written
+    inserted(mut state, source)?
+}
+
+/// The VM starts top-level code only when idle. Drain nested scripts in source order.
+priv fn parser_script(mut state: Page, source: str) fails { Problem, bindings.Rejected } {
+    assert !state.insertion
+    assert state.pending_script.is_none()
+    state.pending_script = .Some(source.clone())
+    let tails: Vec<str> = []
+    // Each turn starts a script or consumes a suffix. Cap generated work per parser pause.
+    for _ in 0..8192 {
+        if state.pending_script is .Some(_) {
+            let job = state.pending_script.take() ?? fail Problem { reason: "write queue" }
+            if !state.remainder.is_empty() {
+                tails.push(state.remainder.clone())
+                state.remainder = ""
+            }
+            state.insertion = true
+            execute(mut state, job)?
+            state.insertion = false
+        } else {
+            let suffix = tails.pop() ?? return
+            inserted(mut state, suffix)?
+        }
+    }
+    fail Problem { reason: "write turns" }
+}

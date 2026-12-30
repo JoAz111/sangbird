@@ -1,0 +1,321 @@
+/// Streaming RFC 7932 state machine. Like Google Brotli v1.1.0 c/dec/decode.c,
+/// suspend inserts and overlapping backward copies independently of input availability.
+namespace web_brotli
+
+@derive(Copy)
+priv enum State { Window, Meta, Skip, Raw, Groups, Maps, Trees, Command, Insert, Distance,
+    Copy, Word, Pad, Done, Failed }
+
+/// Input staging holds a partial syntax unit. History grows lazily to at most 2^24 bytes.
+pub struct Decoder {
+    priv state: State = .Window
+    priv limit: u64
+    priv history: Vec<u8> = []
+    priv mask: u64 = 0
+    priv total: u64 = 0
+    priv feed: Vec<u8> = []
+    priv bit: u64 = 0
+    priv eof: bool = false
+    priv drain: bool = false
+    priv last: bool = false
+    priv left: u64 = 0
+    priv groups: Vec<Group> = []
+    priv modes: Vec<u8> = []
+    priv index: u64 = 0
+    priv postfix: u64 = 0
+    priv direct: u64 = 0
+    priv cache: [u64; 4] = [4, 11, 15, 16]
+    priv implicit: bool = false
+    priv insert: u64 = 0
+    priv copy: u64 = 0
+    priv distance: u64 = 0
+    priv word: Vec<u8> = []
+}
+
+/// Limit the entire decoded stream independently of window size.
+pub fn decoder(output_bytes_max: u64) -> Decoder { Decoder { limit: output_bytes_max } }
+/// True when the next call must provide an empty input slice.
+pub fn draining(d: Decoder) -> bool { d.drain }
+/// The transport boundary and final padding must agree.
+pub fn finished(d: Decoder) -> bool { d.eof && d.state is .Done }
+
+/// RFC 7932 §9.1. Exclude the reserved large-window extension.
+priv fn window(src: [u8], mut pos: u64) -> u64 fails { Error } {
+    assert pos == 0
+    if bits(src, mut pos, 1)? == 0 { return 16 }
+    let high = bits(src, mut pos, 3)?
+    assert high <= 7
+    if high > 0 { return 17 + high }
+    let low = bits(src, mut pos, 3)?
+    if low == 1 { fail .Invalid }
+    if low == 0 { return 17 }
+    low + 8
+}
+
+/// Alignment bits must all be zero, including after the final block.
+priv fn align(src: [u8], mut pos: u64) fails { Error } {
+    let n = (8 - pos % 8) % 8
+    assert n < 8
+    if bits(src, mut pos, n)? != 0 { fail .Invalid }
+    assert pos % 8 == 0
+}
+
+/// Decode a meta-block header before allocating any trees or accepting output.
+priv fn meta(mut d: Decoder, mut p: u64) fails { Error } {
+    assert d.total <= d.limit
+    assert d.mask >= 1023
+    d.last = bits(d.feed, mut p, 1)? == 1
+    if d.last && bits(d.feed, mut p, 1)? == 1 {
+        d.state = .Pad
+        return
+    }
+    let n = bits(d.feed, mut p, 2)? + 4
+    if n == 7 {
+        if bits(d.feed, mut p, 1)? != 0 { fail .Invalid }
+        let size = bits(d.feed, mut p, 2)?
+        let raw = bits(d.feed, mut p, size * 8)?
+        if size > 1 && raw >> ((size-1)*8) == 0 { fail .Invalid }
+        align(d.feed, mut p)?
+        d.left = if size == 0 { 0 } else { raw + 1 }
+        d.state = .Skip
+        return
+    }
+    let raw = bits(d.feed, mut p, n*4)?
+    if n > 4 && raw >> ((n-1)*4) == 0 { fail .Invalid }
+    d.left = raw + 1
+    if d.left > d.limit - d.total { fail .Limit }
+    if !d.last && bits(d.feed, mut p, 1)? == 1 {
+        align(d.feed, mut p)?
+        d.state = .Raw
+    } else {
+        d.groups.clear()
+        d.state = .Groups
+    }
+}
+
+/// Commit one group, map or prefix tree at a time. At most 256 trees per category.
+priv fn setup(mut d: Decoder, mut p: u64) fails { Error } {
+    assert d.groups.len() <= 3
+    assert d.left > 0
+    if d.groups.len() < 3 {
+        d.groups.push(group(d.feed, mut p)?)
+        return
+    }
+    if d.state is .Groups {
+        d.postfix = bits(d.feed, mut p, 2)?
+        d.direct = bits(d.feed, mut p, 4)? << d.postfix
+        d.modes.clear()
+        for _ in 0..d.groups[0].types { d.modes.push(bits(d.feed, mut p, 2)?.to_u8()) }
+        d.groups[1].count = d.groups[1].types
+        d.index = 0
+        d.state = .Maps
+    } else if d.state is .Maps {
+        let i = d.index
+        let n = types(d.feed, mut p)?
+        let size = d.groups[i].types * (if i == 0 { 64 } else { 4 })
+        d.groups[i].map = context_map(d.feed, mut p, size, n)?
+        d.groups[i].count = n
+        if i == 0 { d.index = 2 } else {
+            d.index = 0
+            d.state = .Trees
+        }
+    } else {
+        let i = d.index
+        let size: u64 = match i {
+            0 => 256
+            1 => 704
+            _ => 16 + d.direct + (48u64 << d.postfix)
+        }
+        d.groups[i].trees.push(tree(d.feed, mut p, size)?)
+        if d.groups[i].trees.len() == d.groups[i].count { d.index += 1 }
+        if d.index == 3 { d.state = .Command }
+    }
+}
+
+/// Resolve a short distance relative to the cache or read a direct/postfix distance.
+priv fn resolve(d: Decoder, code: u64, mut p: u64) -> u64 fails { Error } {
+    assert d.postfix <= 3
+    assert d.direct <= 120
+    if code < 4 { return d.cache[code] }
+    if code < 16 {
+        let delta = SHORT_DELTA[(code-4)%6].to_i64()
+        let distance = d.cache[(code-4)/6].to_i64() + delta
+        if distance <= 0 { fail .Invalid }
+        return distance.to_u64()
+    }
+    if code < 16 + d.direct { return code - 15 }
+    let n = code - 16 - d.direct
+    let high = n >> d.postfix
+    let extra = 1 + (high >> 1)
+    let base = ((2 + (high & 1)) << extra) - 4
+    let value = base + bits(d.feed, mut p, extra)?
+    (value << d.postfix) + (n % (1u64 << d.postfix)) + d.direct + 1
+}
+
+/// Back references update the recent-distance cache; dictionary transforms do not.
+priv fn distance(mut d: Decoder, mut p: u64) fails { Error } {
+    assert d.copy >= 2
+    assert d.groups.len() == 3
+    let code: u64 = 0
+    if !d.implicit {
+        let g = d.groups[2]
+        let id = g.map[g.current*4 + std.num.min(d.copy-2, 3)]
+        code = symbol(d.feed, mut p, g.trees[id])?
+    }
+    let dist = resolve(d, code, mut p)?
+    if !d.implicit { d.groups[2].left -= 1 }
+    let available = std.num.min(d.total, d.mask-15)
+    if dist > available {
+        d.word = dictionary(dist-available-1, d.copy)?
+        d.copy = d.word.len()
+        d.state = .Word
+    } else {
+        if code != 0 { d.cache = [dist, d.cache[0], d.cache[1], d.cache[2]] }
+        d.distance = dist
+        d.state = .Copy
+    }
+    if d.copy > d.left { fail .Invalid }
+}
+
+/// Preserve two bytes of context across block boundaries and ring wrap.
+priv fn previous(d: Decoder, back: u64) -> u8 {
+    assert back > 0
+    assert back <= d.mask
+    if d.total < back { return 0 }
+    d.history[(d.total-back) & d.mask]
+}
+
+/// Commit one output byte against the length reserved at the meta-block header.
+priv fn put(mut d: Decoder, mut out: Vec<u8>, b: u8) {
+    assert d.left > 0
+    assert d.total < d.limit
+    assert out.len() < 16384
+    let i = d.total & d.mask
+    if i == d.history.len() { d.history.push(b) } else { d.history[i] = b }
+    out.push(b)
+    d.total += 1
+    d.left -= 1
+}
+
+/// Decode one command or literal. A command may end the block immediately after insertion.
+priv fn command(mut d: Decoder, mut p: u64, mut out: Vec<u8>) fails { Error } {
+    assert d.groups.len() == 3
+    assert d.modes.len() == d.groups[0].types
+    let i: u64 = if d.state is .Insert { 0 } else if d.state is .Command { 1 } else { 2 }
+    if d.groups[i].left == 0 && !(i == 2 && d.implicit) {
+        switch_type(d.feed, mut p, mut d.groups[i])?
+        return
+    }
+    if i == 2 {
+        distance(mut d, mut p)?
+        return
+    }
+    let current = d.groups[i].current
+    if i == 0 {
+        let ctx = context(d.modes[current], previous(d, 1), previous(d, 2))
+        let index = d.groups[0].map[current*64+ctx]
+        let byte = symbol(d.feed, mut p, d.groups[0].trees[index])?
+        put(mut d, mut out, byte.to_u8())
+        d.insert -= 1
+        if d.insert == 0 { d.state = .Distance }
+    } else {
+        let id = symbol(d.feed, mut p, d.groups[1].trees[current])?
+        let a = CMD_INSERT_BASE[id/64].to_u64() + (id/8)%8
+        let b = CMD_COPY_BASE[id/64].to_u64() + id%8
+        d.insert = INSERT_OFF[a].to_u64() + bits(d.feed, mut p, INSERT_EXTRA[a].to_u64())?
+        d.copy = COPY_OFF[b].to_u64() + bits(d.feed, mut p, COPY_EXTRA[b].to_u64())?
+        if d.insert > d.left { fail .Invalid }
+        d.implicit = id < 128
+        d.state = if d.insert == 0 { .Distance } else { .Insert }
+    }
+    d.groups[i].left -= 1
+}
+
+/// Advance one atomic syntax unit, or copy bytes up to the consumer's remaining credit.
+priv fn step(mut d: Decoder, mut p: u64, mut out: Vec<u8>) fails { Error } {
+    assert p <= d.feed.len()*8
+    assert out.len() < 16384
+    match d.state {
+        .Window => {
+            d.mask = (1u64 << window(d.feed, mut p)?) - 1
+            d.state = .Meta
+        }
+        .Meta => meta(mut d, mut p)?
+        .Groups | .Maps | .Trees => setup(mut d, mut p)?
+        .Command | .Insert | .Distance => command(mut d, mut p, mut out)?
+        .Skip => {
+            let count = std.num.min(d.left, d.feed.len()-p/8)
+            if count == 0 && d.left > 0 { fail .Short }
+            d.left -= count
+            p += count * 8
+        }
+        .Raw => {
+            let b = bits(d.feed, mut p, 8)?
+            put(mut d, mut out, b.to_u8())
+        }
+        .Copy | .Word => {
+            for _ in 0..std.num.min(d.copy, 16384-out.len()) {
+                let b = if d.state is .Word { d.word[d.word.len()-d.copy] }
+                    else { previous(d, d.distance) }
+                put(mut d, mut out, b)
+                d.copy -= 1
+            }
+            if d.copy == 0 { d.state = .Command }
+        }
+        .Pad => {
+            align(d.feed, mut p)?
+            d.state = .Done
+        }
+        .Failed | .Done => fail .Invalid
+    }
+    if d.left == 0 && !(d.state is .Window) && !(d.state is .Done) {
+        d.state = if d.last { .Pad } else { .Meta }
+    }
+}
+
+/// Accept one transport window. A short unit retains its uncommitted bits until the next
+/// call. Bound work even on empty metadata or transforms that produce zero bytes.
+pub fn push(mut d: Decoder, src: [u8], end: bool) -> Vec<u8> fails { Error } {
+    let out = push_prefix(mut d, src, end)?
+    if d.state is .Done && !d.feed.is_empty() { fail .Invalid }
+    out
+}
+
+/// Decode one padded stream, leaving any suffix staged for a caller that discards it.
+pub fn push_prefix(mut d: Decoder, src: [u8], end: bool) -> Vec<u8> fails { Error } {
+    if d.state is .Failed || ((d.eof || d.drain) && src.len != 0) { fail .Invalid }
+    if src.len > 16384 || d.feed.len()+src.len > 65536 { fail .Limit }
+    d.feed.push_bytes(src)
+    d.eof = d.eof || end
+    let out: Vec<u8> = []
+    d.drain = true
+    for _ in 0..65536 {
+        if d.state is .Done {
+            d.drain = false
+            break
+        }
+        if out.len() == 16384 { break }
+        let pos = d.bit
+        match try step(mut d, mut pos, mut out) {
+            .Ok(_) => d.bit = pos
+            .Err(.Short) => {
+                if d.eof { fail .Short }
+                d.drain = false
+                break
+            }
+            .Err(e) => {
+                d.state = .Failed
+                fail e
+            }
+        }
+    }
+    d.feed.drop_front(d.bit/8)
+    d.bit %= 8
+    assert d.total <= d.limit
+    assert d.history.len() <= d.mask+1
+    assert out.len() <= 16384
+    out
+}
+
+/// Final padding has been checked, independently of the surrounding message boundary.
+pub fn complete(d: Decoder) -> bool { d.state is .Done && !d.drain }

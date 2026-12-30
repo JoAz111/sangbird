@@ -1,0 +1,155 @@
+/// Tie each source to one namespace and measure assertion density per logic package.
+namespace check
+
+/// Keep literal values only in manifests. A string in a function cannot count as an assertion.
+pub struct Source {
+    pub path: str
+    pub code: str
+    priv manifest: str = ""
+}
+
+/// Prepare one Blood file for rules spanning more than one line or package.
+pub fn source(path: str, text: str) -> Source {
+    let manifest = path == "workspace.blood" || path.ends_with("/package.blood")
+    let body = if manifest { compact(text) } else { "" }
+    Source { path: path.clone(), code: mask(text), manifest: body }
+}
+
+/// Package and namespace components use lowercase ASCII snake case.
+priv fn identifier(name: str) -> bool {
+    if name.is_empty() || name.ends_with("_") || name.contains("__") { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b >= 'a' && b <= 'z' { continue }
+        if i == 0 || (b != '_' && (b < '0' || b > '9')) { return false }
+    }
+    true
+}
+
+/// Only a path below a declared member can contain source. No overlapping ownership.
+priv fn owner(path: str, members: Vec<Member>) -> Option<u64> {
+    let index: Option<u64> = .None
+    for i in 0..members.len() {
+        if !path.starts_with("${members[i].path}/") { continue }
+        if index.is_some() { return .None }
+        index = .Some(i)
+    }
+    index
+}
+
+/// Require one namespace, rooted at the package and extended by each directory below it.
+priv fn belongs(s: Source, m: Member) -> bool {
+    let relative: str = s.path[m.path.len() + 1..].clone()
+    let parts = relative.split("/")
+    let expected = "namespace ${m.name}"
+    for i in 0..parts.len() - 1 {
+        if !identifier(parts[i]) { return false }
+        expected.push(".${parts[i]}")
+    }
+    let file = parts[parts.len() - 1]
+    if !identifier(file[..file.len() - 6]) { return false }
+    let seen = false
+    for line in s.code.lines() {
+        if line.trim().is_empty() { continue }
+        if !seen && line.trim() != expected { return false }
+        if seen && line.trim_start().starts_with("namespace ") { return false }
+        seen = true
+    }
+    seen
+}
+
+/// Validate the inventory Git sees, independently of what Blood chose to compile.
+priv fn inspect_tree(sources: Vec<Source>, members: Vec<Member>) -> Vec<Finding> {
+    let found = inspect_policy(members)
+    let manifests: Vec<bool> = Vec.filled(members.len(), false)
+    let populated: Vec<bool> = Vec.filled(members.len(), false)
+    let workspace = false
+    for s in sources {
+        if s.path == "workspace.blood" {
+            workspace = s.manifest == workspace_manifest(members)
+            continue
+        }
+        let .Some(i) = owner(s.path, members) else {
+            report(mut found, .UnknownPackage, s.path, 0)
+            continue
+        }
+        let m = members[i]
+        if s.path == "${m.path}/package.blood" {
+            manifests[i] = true
+            if s.manifest != package_manifest(m, members) {
+                report(mut found, .Authority, s.path, 0)
+            }
+        } else if s.path.ends_with("/package.blood") || s.path.ends_with("/workspace.blood") {
+            report(mut found, .UnknownPackage, s.path, 0)
+        } else {
+            if !belongs(s, m) { report(mut found, .WrongNamespace, s.path, 0) }
+            if !s.path.ends_with("_tests.blood") { populated[i] = true }
+        }
+    }
+    if !workspace { report(mut found, .BadWorkspace, "workspace.blood", 0) }
+    for i in 0..members.len() {
+        if !manifests[i] || !populated[i] {
+            report(mut found, .BadWorkspace, members[i].path, 0)
+        }
+    }
+    found
+}
+
+/// Include methods inside implementations. A declaration without a body has no obligations.
+priv fn starts_function(line: str) -> bool {
+    if line.trim_end().ends_with(";") { return false }
+    line.trim_start().starts_with("test ") || declaration(line).is_some()
+}
+
+/// Match the declaration's indentation. `} {` separates a contract from the function body.
+priv fn ends_function(line: str, indent: u64) -> bool {
+    let code = line.trim_start()
+    line.len() - code.len() == indent && code.starts_with("}") && !code.trim_end().ends_with("{")
+}
+
+/// Accumulate contracts across the production functions of a single package.
+@derive(Copy)
+priv struct Density { functions: u64 = 0, claims: u64 = 0 }
+
+/// Predicates and tests cannot dilute or inflate the count. Measure contracts as well as asserts.
+priv fn accumulate(mut density: Density, code: str) {
+    let active = false
+    let indent: u64 = 0
+    for line in code.lines() {
+        let first = starts_function(line)
+        if first {
+            indent = line.len() - line.trim_start().len()
+            active = !line.trim_start().starts_with("test ") && !line.contains(" -> bool")
+            if active { density.functions += 1 }
+        }
+        if !active { continue }
+        for word in ["assert ", "requires ", "ensures "] {
+            if line.trim().starts_with(word) || line.contains(" $word") { density.claims += 1 }
+        }
+        if ends_function(line, indent) || (first && line.trim_end().ends_with("}")) {
+            active = false
+        }
+    }
+}
+
+/// Keep engine/html and engine/dom separate even in small, synthetic checker samples.
+pub fn inspect_together(sources: Vec<Source>) -> Vec<Finding> {
+    let densities = Map.new<str, Density>()
+    for s in sources {
+        if !is_logic(s.path) || s.path.ends_with("_tests.blood") { continue }
+        let parts = s.path.split("/")
+        if parts.len() < 3 { continue }
+        let path = "${parts[0]}/${parts[1]}"
+        let density = densities.get_cloned(path) ?? Density {}
+        accumulate(mut density, s.code)
+        densities.insert(path, density)
+    }
+    let found: Vec<Finding> = []
+    for path in densities.keys_view() {
+        let density = densities.get_cloned(path) ?? Density {}
+        if density.claims < density.functions * ASSERTS_PER_FUNCTION_MIN {
+            report(mut found, .FewAsserts, path, 0)
+        }
+    }
+    found
+}

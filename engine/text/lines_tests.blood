@@ -1,0 +1,38 @@
+/// WPT css/css-text/white-space/white-space-normal-011.html (268d47fe0e5c) and hard breaks.
+namespace web_text
+
+test "spaces tabs and segment breaks collapse before fitting the next word" {
+    let text = " Lorem ipsum.        Dolor\n   sit\tamet. "
+    assert collapse_whitespace(text, false) == "Lorem ipsum. Dolor sit amet."
+    assert collapse_whitespace(" a \r\n\t b\n\n c ", true) == "a\nb\n\nc"
+    let lines = wrap_lines(text, 32, 384)
+    assert lines.len() == 2
+    assert lines[0].text == "Lorem ipsum."
+    assert lines[1].text == "Dolor sit amet."
+    assert wrap_lines("ab-cde", 8, 24)[0].text == "ab-"
+    assert wrap_lines("😀文", 16, 0).len() == 2
+}
+
+test "wrapping preserves all non-space scalars within capacity" (seed: u64, mut t: std.Tape) {
+    let size = t.uint_span(1, 256)
+    let width = t.pick(600)
+    let input = t.utf8(128)
+    input.push(" 😀-\t文\r\n a b-c")
+    let normal = collapse_whitespace(input, false)
+    assert collapse_whitespace(normal, false) == normal
+    assert !normal.contains("  ")
+    let lines = wrap_lines(input, size, width)
+    assert lines.len() <= std.text.char_count(normal)
+    let joined = ""
+    for line in lines {
+        let step = advance_px(65, size)
+        assert std.bytes.is_valid_utf8(line.text)
+        assert line.width == std.text.char_count(line.text) * step
+        assert line.width <= std.num.max(step, width)
+        assert line.height >= size
+        assert !line.text.is_empty()
+        joined.push(line.text)
+    }
+    let content = input.replace("\t", "").replace("\r", "").replace("\n", "")
+    assert joined.replace(" ", "") == content.replace("\u{c}", "").replace(" ", "")
+}

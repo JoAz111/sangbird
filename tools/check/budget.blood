@@ -1,0 +1,34 @@
+/// Measure shipping code, including generated source, without imposing an unapproved ceiling.
+namespace check
+
+/// Lines of code in the browser. `code` has its comments and strings blanked out already, so
+/// a line with nothing left on it is empty, a comment, or the inside of a long string.
+pub fn code_lines(sources: Vec<Source>) -> u64 {
+    let count: u64 = 0
+    for source in sources {
+        if !is_browser(source.path) { continue }
+        for line in source.code.lines() { if !line.trim().is_empty() { count += 1 } }
+    }
+    count
+}
+
+/// Tools and manifests are separate from the code that ships.
+priv fn is_browser(path: str) -> bool {
+    !path.starts_with("tools/") && !path.ends_with("/package.blood")
+        && path != "workspace.blood"
+}
+
+/// Print package totals in the same order as the reviewed dependency policy.
+priv fn counts(sources: Vec<Source>, members: Vec<Member>) -> str {
+    let out = ""
+    for m in members {
+        let lines: u64 = 0
+        for s in sources {
+            if !s.path.starts_with("${m.path}/") || s.path.ends_with("/package.blood") { continue }
+            for line in s.code.lines() { if !line.trim().is_empty() { lines += 1 } }
+        }
+        out.push("${m.path}: $lines lines\n")
+    }
+    out.push("browser: ${code_lines(sources)} lines (tools excluded)\n")
+    out
+}

@@ -1,0 +1,40 @@
+/// Measure launch through validated paint and wheel dispatch through subsequent paint.
+namespace isolation
+
+/// Report the two middle observations and nearest-rank p95 for fifty samples.
+priv fn stats(label: str, mut ns: Vec<u64>) needs { std.sys.Stdio } {
+    assert ns.len() == 50
+    ns.sort()
+    let median = (ns[24] + ns[25]) / 2000
+    let p95 = ns[47] / 1000
+    std.sys.Stdio.eprintln("$label n=50 median=${median}us p95=${p95}us")
+}
+
+/// Identical visible geometry with increasing numbers of offscreen boxes.
+priv fn latency() -> bool needs { std.sys.Process, std.sys.Clock, std.sys.Stdio, sandbox.Guard }
+    fails { renderers.Failure } {
+    for n in [16u64, 256u64, 512u64, 1024u64] {
+        let source = "<style>div{height:32px;background:red}</style>"
+        for i in 0..n { source.push("<div>Row $i</div>") }
+        let loads: Vec<u64> = []
+        let scrolls: Vec<u64> = []
+        for i in 0..50 {
+            let route = channel.Route { renderer: i + 1, document: i + 2 }
+            let start = std.sys.Clock.now()
+            let live = renderers.launch("./out/renderer", route, source, 320, 240)?
+            defer { let _ = renderers.dispose(move live) }
+            let .Painted(first) = next(mut live)? else { return false }
+            let middle = std.sys.Clock.now()
+            if !live.queue.offer(.Scroll(90)) { return false }
+            let .Painted(second) = next(mut live)? else { return false }
+            scrolls.push(std.sys.Clock.now() - middle)
+            loads.push(middle - start)
+            if first.frame == second.frame { return false }
+            renderers.close(mut live)
+            if !(next(mut live)? is .Closed) { return false }
+        }
+        stats("rows=$n navigation", mut loads)
+        stats("rows=$n scroll", mut scrolls)
+    }
+    true
+}

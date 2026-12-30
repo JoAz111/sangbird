@@ -1,0 +1,74 @@
+/// OpenType 1.9.1 cmap: Unicode BMP segments and supplementary groups.
+namespace fonts
+
+priv fn unicode_map(data: [u8]) -> Vec<u8> fails { Invalid } {
+    let n = word(data,2)?
+    if n > 128 || word(data,0)? != 0 { fail Invalid {} }
+    let best = 0u64
+    let start = 0u64
+    let end = 0u64
+    for i in 0..n {
+        let at = 4+i*8
+        let platform = word(data,at)?
+        let enc = word(data,at+2)?
+        if platform != 0 && !(platform == 3 && (enc == 1 || enc == 10)) { continue }
+        let pos = long(data,at+4)?
+        let kind = word(data,pos)?
+        if kind <= best || (kind != 4 && kind != 12) { continue }
+        let size = if kind == 4 { word(data,pos+2)? } else { long(data,pos+4)? }
+        if size < 16 || pos+size > data.len { fail Invalid {} }
+        start = pos
+        end = pos+size
+        best = kind
+    }
+    if best == 0 { fail Invalid {} }
+    assert start < end
+    assert end <= data.len
+    let map = data[start..end]
+    if best == 4 {
+        let twice = word(map,6)?
+        if twice%2 != 0 || twice == 0 || 16+4*twice > map.len { fail Invalid {} }
+    } else if 16+12*long(map,12)? > map.len { fail Invalid {} }
+    map.to_vec()
+}
+
+priv fn mapped(map: [u8], cp: u64) -> u64 fails { Invalid } {
+    let bmp = word(map,0)? == 4
+    if bmp && cp > 65535 { return 0 }
+    let n = if bmp { word(map,6)?/2 } else { long(map,12)? }
+    let lo = 0u64
+    let hi = n
+    // Ends: binary search strictly reduces the remaining segment interval.
+    while lo < hi {
+        let mid = (lo+hi)/2
+        let end = if bmp { word(map,14+2*mid)? } else { long(map,20+12*mid)? }
+        if end < cp { lo = mid+1 } else { hi = mid }
+    }
+    if lo == n { return 0 }
+    assert lo < n
+    assert lo == hi
+    if !bmp {
+        let start = long(map,16+12*lo)?
+        if cp < start { return 0 }
+        return long(map,24+12*lo)?+cp-start
+    }
+    let pos = 16+2*n+2*lo
+    let start = word(map,pos)?
+    if cp < start { return 0 }
+    let delta = word(map,pos+2*n)?
+    let cell = pos+4*n
+    let offset = word(map,cell)?
+    if offset == 0 { return (cp+delta)%65536 }
+    let id = word(map,cell+offset+2*(cp-start))?
+    if id == 0 { 0 } else { (id+delta)%65536 }
+}
+
+/// Missing characters and bad range offsets resolve to .notdef.
+pub fn glyph(face: Face, scalar: u32) -> u64 {
+    if scalar < 128 && !face.ascii.is_empty() { return face.ascii[scalar.to_u64()] }
+    let id = try { mapped(face.cmap,scalar.to_u64())? } catch { Invalid {} => 0u64 }
+    if id >= face.advances.len() { return 0 }
+    assert id < 65535
+    assert id+1 < face.offsets.len()
+    id
+}

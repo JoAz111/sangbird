@@ -1,0 +1,207 @@
+/// A single service owner admits bounded work and advances one operation per active stream.
+namespace network
+
+@derive(Copy, Eq)
+pub enum Priority { Document, Style, Script, Image }
+
+priv struct Job { id: u64, url: address.Address, priority: Priority, request: Request }
+priv linear struct Active { job: Job, exchange: Exchange, paused: bool = false }
+/// A nonfinal body is provisional until the checksum and framing both succeed.
+pub struct Event { pub id: u64, pub result: Result<Response, Failure>, pub last: bool = true }
+pub linear struct Pool {
+    priv waiting: Vec<Job> = []
+    priv active: Vec<Active> = []
+    priv idle: Vec<Idle> = []
+    priv shared: Vec<SharedConnection> = []
+    priv errors: Vec<Event> = []
+    priv turn: u64 = 0
+    priv origin_cursor: u64 = 0
+    priv single: bool = false
+    priv times: Timeouts = Timeouts {}
+    priv limits: Limits = Limits {}
+    priv serial: u64 = 0
+    priv turns: u64 = 0
+    priv cursor: u64 = 0
+}
+
+/// Bind a pool to one backend and one immutable trust configuration for its lifetime.
+pub fn pool() -> Pool { Pool {} }
+
+/// Configure each phase independently for the lifetime of this client.
+pub fn timed_pool(times: Timeouts) -> Pool { Pool { times } }
+
+/// Bound retained URLs before allocating a non-reusable request identity.
+pub fn enqueue(mut p: Pool, url: address.Address, priority: Priority) -> u64 fails { Failure } {
+    schedule(mut p, url, priority, Request {})?
+}
+
+/// Validate the complete request head before queueing or dialing.
+pub fn schedule(mut p: Pool, url: address.Address, priority: Priority, r: Request)
+    -> u64 fails { Failure } {
+    validate(r)?
+    if p.waiting.len() >= 256 || p.serial == std.u64.MAX { fail .Limit }
+    let _ = request(url)?
+    p.serial += 1
+    p.waiting.push(Job { id: p.serial, url: url.clone(), priority, request: r.clone() })
+    p.serial
+}
+
+/// Remove a single pending job or cancel only its owned stream.
+pub fn withdraw(mut p: Pool, id: u64) -> bool needs { transport.Backend } {
+    if binding(p, id) is .Some(pair) {
+        let (i, j) = pair
+        let link = p.shared[i].jobs.swap_remove(j) ?? return false
+        if link.stream == 0 {
+            let conn = p.shared.swap_remove(i) ?? return false
+            release(move conn)
+        } else if (try reset(mut p.shared[i].session, link.stream)) is .Err(_) {
+            p.shared[i].session.failed = true
+        }
+        return true
+    }
+    for i in 0..p.waiting.len() {
+        if p.waiting[i].id == id {
+            let _ = p.waiting.remove(i) ?? return false
+            return true
+        }
+    }
+    for i in 0..p.active.len() {
+        if p.active[i].job.id == id {
+            let a = p.active.swap_remove(i) ?? return false
+            let Active { exchange, .. } = move a
+            cancel(move exchange)
+            return true
+        }
+    }
+    false
+}
+
+/// FIFO within each class. Every fourth admission picks the oldest eligible job globally.
+priv fn choose(p: Pool) -> Option<u64> {
+    let best: Option<u64> = .None
+    let rank: u64 = 3
+    for i in 0..p.waiting.len() {
+        let job = p.waiting[i]
+        let weight: u64 = match job.priority {
+            .Document => 0
+            .Style | .Script => 1
+            .Image => 2
+        }
+        if weight >= rank { continue }
+        let count: u64 = 0
+        for j in 0..p.active.len() {
+            if p.active[j].job.url.hostname() == job.url.hostname() { count += 1 }
+        }
+        if !eligible(p, job, count) { continue }
+        best = .Some(i)
+        rank = weight
+        if rank == 0 || p.turns == 3 { break }
+    }
+    best
+}
+
+/// Fill free slots up to the global cap. A failed dial completes only its own request.
+priv fn admit(mut p: Pool) -> Option<Event>
+    needs { transport.Backend, std.sys.Clock } {
+    for _ in 0..p.waiting.len() {
+        let i = choose(p) ?? break
+        let job = p.waiting.remove(i) ?? break
+        p.turns = (p.turns + 1) % 4
+        match try dispatch(mut p, job) {
+            .Ok(_) => {}
+            .Err(e) => return .Some(Event { id: job.id, result: .Err(e) })
+        }
+    }
+    .None
+}
+
+/// Grant another window only after this consumer accepts its previous piece.
+pub fn resume(mut p: Pool, id: u64) -> bool {
+    if binding(p, id) is .Some(pair) {
+        let (i, j) = pair
+        let stream = p.shared[i].jobs[j].stream
+        return grant(mut p.shared[i].session, stream)
+    }
+    for i in 0..p.active.len() {
+        if p.active[i].job.id == id && p.active[i].paused {
+            p.active[i].paused = false
+            return true
+        }
+    }
+    false
+}
+
+/// Round robin: resume at the next slot, returning one piece or completion at a time.
+pub fn step(mut p: Pool) -> Option<Event> needs { transport.Backend, std.sys.Clock } {
+    if (try p.errors.pop()) is .Ok(event) { return .Some(event.clone()) }
+    expire(mut p)
+    if admit(mut p) is .Some(event) { return .Some(event) }
+    p.turn = (p.turn+1)%2
+    if p.turn == 1 {
+        if drive_shared(mut p) is .Some(event) { return .Some(event) }
+        return drive_plain(mut p)
+    }
+    if drive_plain(mut p) is .Some(event) { return .Some(event) }
+    drive_shared(mut p)
+}
+
+/// HTTP/1.1 sockets get alternating first choice with multiplexed origins.
+priv fn drive_plain(mut p: Pool) -> Option<Event> needs { transport.Backend, std.sys.Clock } {
+    for _ in 0..p.active.len() {
+        let i = p.cursor % p.active.len()
+        p.cursor = i + 1
+        if p.active[i].paused && !expired(p.active[i].exchange, std.sys.Clock.now()) {
+            continue
+        }
+        let result = try read_piece(mut p.active[i].exchange)
+        if result is .Err(.WouldBlock) { continue }
+        if result is .Ok(bytes) {
+            if !p.active[i].exchange.done {
+                if bytes.is_empty() { continue }
+                p.active[i].paused = true
+                let d = p.active[i].exchange.received
+                let page = response(d, bytes.clone())
+                return .Some(Event { id: p.active[i].job.id, result: .Ok(page), last: false })
+            }
+            p.active[i].exchange.output = bytes.clone()
+        }
+        let a = p.active.swap_remove(i) ?? break
+        let Active { job, exchange } = move a
+        match result {
+            .Ok(_) => {
+                let response = try recycle(mut p, job.url, move exchange)
+                return .Some(Event { id: job.id, result: response })
+            }
+            .Err(e) => {
+                let retry = job.request.method == .Get && exchange.reused && !exchange.seen &&
+                    (e == .Reset || e == .Truncated)
+                let start = exchange.start
+                cancel(move exchange)
+                if retry {
+                    match try fresh(job.url, p.times) {
+                        .Ok(next) => {
+                            next.start = start
+                            prepare(mut next, job, p.limits)
+                            p.active.push(Active { job, exchange: move next })
+                            return .None
+                        }
+                        .Err(reason) => return .Some(Event { id: job.id, result: .Err(reason) })
+                    }
+                }
+                return .Some(Event { id: job.id, result: .Err(e) })
+            }
+        }
+    }
+    .None
+}
+
+/// Drain all linear ownership before removing the provider.
+pub fn shutdown(move p: Pool) needs { transport.Backend } {
+    let Pool { active, idle, shared, .. } = move p
+    shared.drain_with { move item => release(move item) }
+    idle.drain_with { move item => retire(move item) }
+    active.drain_with { move a =>
+        let Active { exchange, .. } = move a
+        cancel(move exchange)
+    }
+}

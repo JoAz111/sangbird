@@ -1,0 +1,112 @@
+/// Synthetic peer controls for RFC 9113 §§4–6 and 10.5, including independent progress.
+namespace network
+
+/// A different connection must still decode a padded, continued response after each refusal.
+priv fn unaffected() fails { Failure } {
+    let m = Mux { configured: true, next: 3, lanes: [Lane { id: 1, deadline: 10 }] }
+    accept_frame(mut m, Frame { kind: 1, flags: 8, id: 1, data: [1, 136, 0] })?
+    accept_frame(mut m, Frame { kind: 9, flags: 4, id: 1, data: [] })?
+    accept_frame(mut m, Frame { kind: 0, flags: 9, id: 1, data: [1, 42, 0] })?
+    let event = deliver(mut m, 1)? ?? fail .Invalid
+    let .Ok(response) = event.result else { fail .Invalid }
+    assert response.body == [42]
+    assert event.last
+}
+
+test "RFC 9113 sections 6.4, 6.5, 6.7 and 10.5 reset settings ping flood limits" {
+    for kind in [3u8, 4u8, 6u8] {
+        let m = Mux { configured: true, next: 3, lanes: [Lane { id: 1 }] }
+        let limit: u64 = if kind == 4 { 16 } else { 32 }
+        let n: u64 = if kind == 3 { 4 } else if kind == 4 { 0 } else { 8 }
+        let id: u32 = if kind == 3 { 1 } else { 0 }
+        let f = Frame { id, kind, flags: 0, data: Vec.filled<u8>(n, 0) }
+        for _ in 0..limit { accept_frame(mut m, f)? }
+        assert (try accept_frame(mut m, f)) == .Err(.Limit)
+        unaffected()?
+    }
+}
+
+test "RFC 9113 sections 4.3 and 6.10 forbid interleaving and bound empty continuations" {
+    let m = Mux { configured: true, next: 3, lanes: [Lane { id: 1 }] }
+    accept_frame(mut m, Frame { id: 1, kind: 1, flags: 0, data: [136] })?
+    let ping = Frame { id: 0, kind: 6, flags: 0, data: Vec.filled<u8>(8, 0) }
+    assert (try accept_frame(mut m, ping)) == .Err(.Invalid)
+    let more = Frame { id: 1, kind: 9, flags: 0, data: [] }
+    for _ in 0..15 { accept_frame(mut m, more)? }
+    assert (try accept_frame(mut m, more)) == .Err(.Limit)
+    unaffected()?
+}
+
+test "RFC 7541 sections 4 and 7.4 compressed repetitions exceed field credit" {
+    let h = Pack {}
+    let block: Vec<u8> = [64, 1, 120, 127, 129, 7]
+    block.append_move(Vec.filled<u8>(1024, 65))
+    block.append_move(Vec.filled<u8>(64, 190))
+    assert (try unpack(mut h, block)) is .Err(.Limit)
+    assert h.used == 1057
+    unaffected()?
+}
+
+test "RFC 9113 section 6.9 zero window stalls expire independently" {
+    let m = Mux { next: 3, lanes: [Lane { id: 1, deadline: 5000 }] }
+    accept_frame(mut m, Frame { id: 0, kind: 4, flags: 0, data: [0, 4, 0, 0, 0, 0] })?
+    assert m.lanes[0].tx == 0
+    assert deliver(mut m, 4999)?.is_none()
+    let event = deliver(mut m, 5000)? ?? fail Failure.Invalid
+    assert event.result is .Err(.Timeout)
+    unaffected()?
+}
+
+test "RFC 9113 sections 6.8 and 6.9 GOAWAY drains lower streams and windows reject overflow" {
+    let m = Mux { next: 5, configured: true, lanes: [Lane { id: 1 }, Lane { id: 3 }] }
+    accept_frame(mut m, Frame { kind: 7, id: 0, flags: 0, data: [0,0,0,1,0,0,0,0] })?
+    assert m.draining
+    assert !m.lanes[0].reset
+    assert m.lanes[1].reset
+    let f = Frame { kind: 8, flags: 0, id: 1, data: [127,255,255,255] }
+    assert (try accept_frame(mut m, f)) == .Err(.Invalid)
+    unaffected()?
+}
+
+test "RFC 9113 section 5.2 paused stream holds its own credit while another finishes" {
+    let m = Mux { next: 5, configured: true,
+        lanes: [Lane { id: 1, deadline: 20 }, Lane { id: 3, deadline: 20 }] }
+    for id in [1u32, 3u32] {
+        accept_frame(mut m, Frame { kind: 1, flags: 4, id, data: [136] })?
+    }
+    let data = Frame { kind: 0, flags: 0, id: 1, data: Vec.filled<u8>(16384, 42) }
+    accept_frame(mut m, data)?
+    let first = deliver(mut m, 1)? ?? fail Failure.Invalid
+    assert !first.last
+    assert m.lanes[0].paused
+    accept_frame(mut m, data)?
+    assert m.rx == 65535
+    assert m.lanes[0].rx == 32767
+    accept_frame(mut m, Frame { kind: 0, flags: 1, id: 3, data: [43] })?
+    let second = deliver(mut m, 2)? ?? fail Failure.Invalid
+    assert second.id == 3
+    assert second.last
+    assert deliver(mut m, 3)?.is_none()
+    assert m.lanes[0].rx == 32767
+    m.lanes[0].paused = false
+    assert deliver(mut m, 4)?.is_some()
+    m.lanes[0].paused = false
+    assert deliver(mut m, 5)?.is_none()
+    assert m.lanes[0].rx == 65535
+}
+
+test "RFC 9113 sections 4 and 6 random frame payloads stay bounded" (seed: u64, mut t: std.Tape) {
+    let m = Mux { configured: true, next: 3, lanes: [Lane { id: 1 }] }
+    for _ in 0..32 {
+        let data: Vec<u8> = []
+        for _ in 0..t.pick(128) { data.push(t.pick(256).to_u8()) }
+        let f = Frame {
+            kind: t.pick(11).to_u8(), flags: t.pick(256).to_u8(),
+            id: (seed % 2).to_u32(), data
+        }
+        if (try accept_frame(mut m, f)) is .Err(_) { break }
+    }
+    assert m.output.len() <= 65536
+    assert m.header.len() <= 32768
+    unaffected()?
+}

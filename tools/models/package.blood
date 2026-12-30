@@ -1,0 +1,16 @@
+/// Exhaust small dependency graphs using the real cycle detector.
+Package {
+    name: "models"
+    version: "0.0.1"
+    entry: "models.main"
+    caps: [.Env, .Fs, .Process, .Stdio]
+    deps: [
+        Dep { name: "address", caps: [] }
+        Dep { name: "browser_navigation", caps: [] }
+        Dep { name: "check", caps: [.Env, .Fs, .Process, .Stdio] }
+        Dep { name: "identity", caps: [] }
+        Dep { name: "navigation", caps: [] }
+        Dep { name: "policy", caps: [] }
+        Dep { name: "verify", source: .Blood, caps: [] }
+    ]
+}

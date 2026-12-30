@@ -1,0 +1,301 @@
+/// Nonblocking stop-and-wait transport. One process owns one immutable route until disposal.
+namespace renderers
+
+pub struct Queue { priv items: Vec<channel.Message> = [] }
+
+/// Each pane begins with independent input credit.
+pub fn queue() -> Queue { Queue {} }
+
+/// A delivered frame may have further work queued behind it.
+pub fn settled(live: Live) -> bool { live.phase is .Idle && live.queue.items.is_empty() }
+
+/// Report pending UI input without exposing the queue's storage.
+pub fn queued(queue: Queue) -> bool { !queue.items.is_empty() }
+
+/// Transfer bounded pane input into the transport, preserving its coalescing barriers.
+pub fn submit(mut live: Live, mut queue: Queue) -> bool {
+    for command in queue.items {
+        if !live.queue.offer(command.clone()) { return false }
+    }
+    queue.items.clear()
+    true
+}
+
+/// A load has crossed the pipe but its first paint has not been consumed.
+pub fn awaiting_paint(live: Live) -> bool { live.loading && live.phase is .Reading }
+
+/// Preserve input order; a wheel event is a delta, so sum unsent movement on replacement.
+pub fn Queue.offer(mut queue: Queue, move msg: channel.Message) -> bool {
+    let count = queue.items.len()
+    for back in 0..count {
+        let i = count - 1 - back
+        if queue.items[i] is .Input { .. } { break }
+        match msg {
+            .Scroll(dy) => if queue.items[i] is .Scroll(old) {
+                queue.items[i] = .Scroll(old.saturating_add(dy))
+                return true
+            }
+            .Resize { .. } => if queue.items[i] is .Resize { .. } {
+                queue.items[i] = move msg
+                return true
+            }
+            .Tick(_) => if queue.items[i] is .Tick(_) {
+                queue.items[i] = move msg
+                return true
+            }
+            .Input { .. } => break
+            _ => return false
+        }
+    }
+    if count >= 32 { return false }
+    queue.items.push(move msg)
+    true
+}
+
+@derive(Copy)
+priv enum Phase { Startup, Writing, Reading, Waiting, Font, Idle, Ending, Done }
+pub struct Live {
+    priv child: std.sys.IoChild
+    priv watch: Watch = Watch {}
+    priv stopping: bool = false
+    priv out: channel.Route
+    priv incoming: channel.Route
+    priv phase: Phase = .Startup
+    priv bytes: Vec<u8>
+    priv sent: u64 = 0
+    priv read: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv width: u64
+    priv height: u64
+    priv closing: bool = false
+    priv close_sent: bool = false
+    priv eof: bool = false
+    priv loading: bool = true
+    priv clicked: bool = false
+    priv requests: u64 = 0
+    priv installed: bool = false
+    priv attempts: Vec<u64> = []
+    priv approved: Vec<u64> = []
+    priv font_bytes: u64 = 0
+    priv remaining: u64 = resources.DOCUMENT_BYTES_MAX
+    pub queue: Queue = Queue {}
+}
+
+/// Never release the retained load until the helper has acknowledged confinement.
+pub fn launch(program: str, route: channel.Route, html: [u8], width: u64, height: u64)
+    -> Live needs { std.sys.Process, sandbox.Guard } fails { Failure } {
+    launch_with_fonts(program, route, html, width, height, .None)?
+}
+
+/// An optional scoped descriptor is selected by the launcher, never by a document.
+pub fn launch_with_fonts(program: str, route: channel.Route, html: [u8], width: u64,
+    height: u64, descriptor: Option<i32>) -> Live needs { std.sys.Process, sandbox.Guard }
+    fails { Failure } {
+    if html.len > channel.HTML_BYTES_MAX || route.next != 1 { fail Failure.Protocol }
+    let cmd = std.sys.command(program)
+    prepare(mut cmd)?
+    if descriptor is .Some(fd) {
+        if fd < 3 { fail Failure.Policy }
+        cmd.args = ["--font-map", "$fd"]
+    }
+    cmd.timeout_ns = 0
+    let options = std.sys.SpawnOptions.piped()
+    options.stderr = .Null
+    let load = channel.Message.Load { width, height, html: std.slice.to_vec(html) }
+    let bytes = channel.encode(route, load) ?? fail Failure.Protocol
+    let .Ok(child) = try std.sys.spawn_io(cmd, options) else { fail Failure.Launch }
+    Live {
+        child: move child, out: route, incoming: route, width, height, bytes,
+        installed: descriptor.is_some()
+    }
+}
+
+/// The PID is diagnostic only. Always dispose through the owned process handle.
+pub fn pid(live: Live) -> u32 { live.child.pid() }
+
+/// Match both generations, independent of the two stream sequence numbers.
+pub fn current(live: Live, route: channel.Route) -> bool {
+    live.out.renderer == route.renderer && live.out.document == route.document
+}
+
+/// Close has reserved credit and bypasses all unsent work.
+pub fn close(mut live: Live) {
+    live.queue.items.clear()
+    live.closing = true
+}
+
+/// No command can enter the pipe while an earlier frame is outstanding.
+priv fn dispatch(mut live: Live) -> bool fails { Failure } {
+    let command = if live.closing {
+        live.close_sent = true
+        channel.Message.Close
+    } else {
+        live.queue.items.remove(0) ?? return false
+    }
+    if command is .Resize { width, height } {
+        live.width = width
+        live.height = height
+    }
+    live.clicked = command is .Input { .. }
+    live.bytes = channel.encode(live.out, command) ?? fail Failure.Protocol
+    live.sent = 0
+    live.phase = .Writing
+    true
+}
+
+/// At most one nonblocking system write. Retry a full pipe on a later turn.
+priv fn write_step(mut live: Live) -> bool fails { Failure } {
+    match try live.child.write_some(live.bytes[live.sent..]) {
+        .Err(e) => {
+            if e.kind == .WouldBlock { return false }
+            fail Failure.Transport
+        }
+        .Ok(n) => {
+            if n == 0 { fail Failure.Transport }
+            live.sent += n
+            if live.sent == live.bytes.len() {
+                live.bytes = []
+                live.out.next += 1
+                live.phase = .Reading
+            }
+            true
+        }
+    }
+}
+
+/// Treat the advertised length as a bound only; allocate by actual bytes received.
+priv fn complete(data: [u8]) -> bool fails { Failure } {
+    if data.len < 8 { return false }
+    let end = 8 + std.bytes.load_u32_be(data, 4).to_u64()
+    if end > channel.PACKET_BYTES_MAX || data.len > end { fail Failure.Flood }
+    data.len == end
+}
+
+/// Never wait on a process. A zero deadline requests a single read attempt.
+priv fn read_step(mut live: Live) -> bool fails { Failure } {
+    match try live.child.read_stdout_within(mut live.read, 0) {
+        .Err(e) => {
+            if e.kind == .TimedOut { return false }
+            fail Failure.Transport
+        }
+        .Ok(n) => {
+            if n != 0 { return true }
+            if live.phase is .Startup { fail Failure.Policy }
+            if live.read.len() > 0 { fail Failure.Truncated }
+            fail Failure.Crash
+        }
+    }
+}
+
+/// EOF plus successful wait proves the terminal reply was the last observation.
+priv fn ending(mut live: Live) -> bool fails { Failure } {
+    if !live.eof {
+        match try live.child.read_stdout_within(mut live.read, 0) {
+            .Err(e) => {
+                if e.kind == .TimedOut { return false }
+                fail Failure.Transport
+            }
+            .Ok(n) => if n != 0 { fail Failure.Flood }
+        }
+        live.eof = true
+    }
+    let .Ok(status) = try live.child.try_wait() else { fail Failure.Transport }
+    let .Some(exit) = status else { return false }
+    if exit != (.Code { code: 0 }) { fail Failure.Crash }
+    live.phase = .Done
+    true
+}
+
+pub enum Progress { Pending, Idle, Demand(resources.Demand), Painted(Reply), Closed, Font(u64) }
+
+/// Only the browser may supply an approved body. Refusals consume a request too.
+pub fn answer(mut live: Live, slot: u64, move body: Option<Vec<u8>>) fails { Failure } {
+    if !(live.phase is .Waiting) || slot != live.requests - 1 { fail Failure.Protocol }
+    let accepted = body.is_some()
+    let bytes = body ?? []
+    if bytes.len() > live.remaining { fail Failure.Flood }
+    live.remaining -= bytes.len()
+    let msg = channel.Message.Answer { request: live.requests, accepted, bytes }
+    live.bytes = channel.encode(live.out, msg) ?? fail Failure.Protocol
+    live.sent = 0
+    live.phase = .Writing
+}
+
+/// One poll has sixteen I/O operations at most and publishes at most one validated frame.
+pub fn poll(mut live: Live) -> Progress fails { Failure } {
+    for _ in 0..16 {
+        match live.phase {
+            .Startup => {
+                if !read_step(mut live)? { return .Pending }
+                started(live.read)?
+                live.read.clear()
+                live.phase = .Writing
+            }
+            .Writing => if !write_step(mut live)? { return .Pending }
+            .Reading => {
+                if !read_step(mut live)? { return .Pending }
+                if !complete(live.read)? { continue }
+                let value = channel.receive(mut live.incoming, live.read, .Events)
+                    ?? fail Failure.Protocol
+                if live.close_sent {
+                    if !(value is .Exit(0)) { fail Failure.Protocol }
+                    live.read.clear()
+                    live.phase = .Ending
+                    continue
+                }
+                if value is .Face(id) { return need_font(mut live, id)? }
+                if value is .Resource { request, url, kind } {
+                    if !live.loading || request != live.requests + 1 { fail Failure.Protocol }
+                    live.requests = request
+                    live.read.clear()
+                    live.phase = .Waiting
+                    if live.closing {
+                        answer(mut live, request - 1, .None)?
+                        continue
+                    }
+                    let demand = resources.Demand {
+                        slot: request - 1, reference: url.clone(), kind
+                    }
+                    return .Demand(demand)
+                }
+                let .Paint { frame, title, link, deadline } = value else { fail Failure.Protocol }
+                for run in frame.text_runs {
+                    if run.face_id != 0 && !live.approved.contains(run.face_id) {
+                        fail Failure.Protocol
+                    }
+                }
+                if link.is_some() && !live.clicked { fail Failure.Protocol }
+                live.loading = false
+                if frame.width != live.width || frame.height != live.height {
+                    fail Failure.Protocol
+                }
+                let wire = std.slice.to_vec(live.read.view_of())
+                live.read.clear()
+                live.phase = .Idle
+                if !live.closing { return .Painted(Reply { frame, wire, title, link, deadline }) }
+            }
+            .Font => return .Pending
+            .Waiting => {
+                if !live.closing { return .Pending }
+                answer(mut live, live.requests - 1, .None)?
+            }
+            .Idle => {
+                if read_step(mut live)? { fail Failure.Flood }
+                if !dispatch(mut live)? { return .Idle }
+            }
+            .Ending => if ending(mut live)? { return .Closed } else { return .Pending }
+            .Done => return .Closed
+        }
+    }
+    .Pending
+}
+
+/// Consume the linear process exactly once, aborting unfinished work even on early errors.
+pub fn dispose(move live: Live) -> bool needs { std.sys.Process } {
+    let Live { child, phase, .. } = move live
+    if phase is .Done {
+        (try child.close_exit()) is .Ok(.Code { code: 0 })
+    } else {
+        child.abort()
+        false
+    }
+}

@@ -1,0 +1,210 @@
+/// Cra d0fc6914 PinnedNavigation and SplitPaneLimit. Navigation policy lives outside this UI.
+namespace session
+
+/// Compare the host of an already resolved hierarchical address, ignoring userinfo and port.
+pub fn host(url: str) -> str {
+    let parts = url.split("://")
+    if parts.len() < 2 || parts[0].is_empty() { return "" }
+    let authority = parts[1].split("/")[0].split("?")[0].split("#")[0]
+    let fields = authority.split("@")
+    assert !fields.is_empty()
+    let last = fields[fields.len() - 1]
+    let name = if last.starts_with("[") { last.split("]")[0] } else { last.split(":")[0] }
+    assert name.len() <= authority.len()
+    std.text.ascii_lower_str(name)
+}
+
+/// Non-hierarchical destinations do not imply a change of host.
+pub fn leaves_host(url: str, current: str) -> bool {
+    let target = host(url)
+    !target.is_empty() && target != host(current)
+}
+
+/// Dispatch a single edit inside the active space; no identity is allocated on failure.
+priv fn edit(mut p: Space, action: Action, rev: u64, now: u64, limit: u64) -> bool {
+    assert rev > 0
+    assert p.panes.len() <= limit
+    match action {
+        .Open { kind, url, title, source, little } => {
+            create(mut p, kind, url, title, source, little, rev, now)
+        }
+        .Navigate { url } => navigate(mut p, url, rev, now)
+        .Back => travel(mut p, true, rev, now)
+        .Forward => travel(mut p, false, rev, now)
+        .Reload => {
+            let .Some(id) = p.selected else { return false }
+            let .Some(i) = find(p, id) else { return false }
+            focus(mut p, i, rev, now)
+            true
+        }
+        .Rename { item, title } => {
+            let i = find(p, item) ?? return false
+            if title.trim().is_empty() || title.len() > 1024 { return false }
+            p.items[i].title = title.clone()
+            p.items[i].renamed = true
+            true
+        }
+        .Select { item } => {
+            let .Some(i) = find(p, item) else { return false }
+            if p.items[i].kind == .Folder {
+                p.items[i].expanded = !p.items[i].expanded
+            } else {
+                focus(mut p, i, rev, now)
+            }
+            true
+        }
+        .Audio { item, audible } => {
+            let .Some(i) = find(p, item) else { return false }
+            if !p.items[i].loaded { return false }
+            p.items[i].audible = audible
+            true
+        }
+        .Close { item, menu, prefer } => close(mut p, item, menu, prefer, rev, now)
+        .RowClose { item } => row_close(mut p, item, rev, now)
+        .Split { item, axis, index } => split(mut p, item, axis, index, rev, limit)
+        .Swap { first, second } => {
+            if first >= p.panes.len() || second >= p.panes.len() { return false }
+            p.panes.swap(first, second)
+            true
+        }
+        .Replace { item, index } => {
+            let .Some(i) = find(p, item) else { return false }
+            if index >= p.panes.len() || !p.items[i].loaded { return false }
+            for pane in p.panes { if pane.item == item { return false } }
+            p.panes[index].item = item
+            if p.focused_pane == .Some(p.panes[index].id) { focus(mut p, i, rev, now) }
+            true
+        }
+        _ => false
+    }
+}
+
+/// Keep each opener's link order separate from physical sidebar order.
+priv fn create(
+    mut p: Space, kind: Kind, url: str, title: str, source: Option<ItemId>, little: bool,
+    rev: u64, now: u64
+) -> bool {
+    if p.items.len() >= 512 || url.len() > 4096 || title.len() > 1024 { return false }
+    if kind != .Folder && url.is_empty() { return false }
+    let id = ItemId { value: rev }
+    if source is .Some(from) {
+        let .Some(k) = find(p, from) else { return false }
+        if !p.items[k].loaded || p.items[k].opened_items.len() >= 512 { return false }
+        p.items[k].opened_items.push(id)
+    }
+    let i: u64 = if kind == .Today { 0 } else { p.items.len() }
+    p.items.insert(i, Item {
+        id, tab: TabId { value: rev }, kind, title: title.clone(), saved_url: url.clone(),
+        live_url: url.clone(), referrer_item: source, little
+    }) ?? return false
+    if kind != .Folder { focus(mut p, i, rev, now) }
+    assert p.items[i].saved_url == url
+    assert p.items[i].referrer_item == source
+    assert p.items.len() <= 512
+    true
+}
+
+/// Typing another host into a pin opens Today without rewriting its home.
+priv fn navigate(mut p: Space, url: str, rev: u64, now: u64) -> bool {
+    if url.is_empty() || url.len() > 4096 { return false }
+    let .Some(id) = p.selected else { return false }
+    let .Some(i) = find(p, id) else { return false }
+    let page = p.items[i].live_url.clone()
+    if p.items[i].kind != .Today && leaves_host(url, page) {
+        return create(mut p, .Today, url, "", .Some(id), false, rev, now)
+    }
+    if p.items[i].back.len() >= 64 { return false }
+    p.items[i].back.push(page)
+    p.items[i].forward = []
+    p.items[i].live_url = url.clone()
+    focus(mut p, i, rev, now)
+    assert p.selected == .Some(id)
+    assert p.items[i].forward.is_empty()
+    true
+}
+
+/// History traversals preserve both the live tab identity and pinned destination.
+priv fn travel(mut p: Space, back: bool, rev: u64, now: u64) -> bool {
+    let .Some(id) = p.selected else { return false }
+    let .Some(i) = find(p, id) else { return false }
+    let old = p.items[i].live_url.clone()
+    if back {
+        let url = p.items[i].back.pop() ?? return false
+        p.items[i].forward.push(old)
+        p.items[i].live_url = url
+    } else {
+        let url = p.items[i].forward.pop() ?? return false
+        p.items[i].back.push(old)
+        p.items[i].live_url = url
+    }
+    focus(mut p, i, rev, now)
+    assert p.items[i].back.len() + p.items[i].forward.len() <= 64
+    assert p.selected == .Some(id)
+    true
+}
+
+/// Initial panes use the selected item's earlier creation revision and this commit's revision.
+priv fn split(
+    mut p: Space, item: ItemId, axis: Axis, index: u64, rev: u64, limit: u64
+) -> bool {
+    let .Some(id) = p.selected else { return false }
+    let .Some(i) = find(p, item) else { return false }
+    if !p.items[i].loaded || item == id || p.panes.len() >= limit { return false }
+    if p.panes.is_empty() {
+        p.axis = axis
+        let initial = PaneId { value: id.value }
+        p.panes.push(Pane { id: initial, item: id })
+        p.focused_pane = .Some(initial)
+    }
+    if p.axis != axis || p.focused_pane == .None { return false }
+    for pane in p.panes { if pane.item == item { return false } }
+    let pane = Pane { id: PaneId { value: rev }, item }
+    p.panes.insert(index, pane) ?? return false
+    assert p.panes.len() <= limit
+    assert p.panes[index].item == item
+    assert p.selected == .Some(id)
+    true
+}
+
+/// Walk at most one ancestor per row; cycles and non-folder destinations fail closed.
+priv fn valid_parent(p: Space, row: Item, parent: Option<ItemId>) -> bool {
+    if parent == .None { return true }
+    if row.kind != .Pinned && row.kind != .Folder { return false }
+    let cursor = parent
+    for i in 0..p.items.len() {
+        let .Some(id) = cursor else { return true }
+        if id == row.id { return false }
+        let .Some(k) = find(p, id) else { return false }
+        if p.items[k].kind != .Folder { return false }
+        cursor = p.items[k].parent
+    }
+    cursor == .None
+}
+
+/// Cross-profile moves require a fresh Open in the destination. Never transfer a live tab.
+priv fn relocate(
+    mut s: Session, item: ItemId, space: SpaceId, parent: Option<ItemId>, index: u64
+) -> bool {
+    let a = s.active
+    let .Some(i) = find(s.spaces[a], item) else { return false }
+    for k in 0..s.spaces.len() {
+        if s.spaces[k].id != space { continue }
+        if s.spaces[k].profile.id != s.spaces[a].profile.id { return false }
+        if k != a {
+            if s.spaces[k].items.len() >= 512 { return false }
+            for pane in s.spaces[a].panes { if pane.item == item { return false } }
+            for row in s.spaces[a].items { if row.parent == .Some(item) { return false } }
+            if s.spaces[a].selected == .Some(item) { s.spaces[a].selected = .None }
+        }
+        let row = s.spaces[a].items.remove(i) ?? return false
+        if !valid_parent(s.spaces[k], row, parent) { return false }
+        row.parent = parent
+        let saved = row.saved_url.clone()
+        s.spaces[k].items.insert(index, row) ?? return false
+        assert s.spaces[k].items[index].saved_url == saved
+        assert s.spaces[k].items[index].id == item
+        assert s.spaces[k].profile == s.spaces[a].profile
+        return true
+    }
+    false
+}

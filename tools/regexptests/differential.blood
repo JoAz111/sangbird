@@ -1,0 +1,115 @@
+/// Independent deterministic grammar samples. Output records can be replayed by an outside oracle.
+namespace regexptests
+
+/// A reproducible nonzero xorshift stream, independent of host entropy.
+priv fn pick(mut state: u64, size: u64) -> u64 {
+    state ^= state << 13
+    state ^= state >> 7
+    state ^= state << 17
+    state % size
+}
+
+/// Compose an ordered alternation, quantifiers, optional backreferences and assertions.
+priv fn pattern(mut state: u64, u: bool, v: bool) -> str {
+    let atoms: Vec<str> = ["a", "b", "[ab]", "[^c]", ".", "\\d", "\\w", "[a-c]", "(b)?a",
+        "(?:aa|b)", "(a|ab)", "(?i:k)", "😀", "(?:ba|a)", "[\\sA]", "[A-Z]", "(c?)"]
+    if u { atoms.push("\\p{Letter}") }
+    if v { atoms.push("[[a-c]--b]") }
+    let q: Vec<str> = ["", "?", "*", "+", "{1,3}", "{0,2}?", "+?", "*?"]
+    let prefix: Vec<str> = ["", "", "^", "\\b", "(?=.)", "(?!c)", "(?<=a)", "(?<!b)"]
+    let suffix: Vec<str> = ["", "", "$", "\\1", "\\b", "(?=a)", "(?!b)", "|a", "b?"]
+    let pre = prefix[pick(mut state, prefix.len())]
+    let a = atoms[pick(mut state, atoms.len())]
+    let b = atoms[pick(mut state, atoms.len())]
+    let c = atoms[pick(mut state, atoms.len())]
+    let x = q[pick(mut state, q.len())]
+    let y = q[pick(mut state, q.len())]
+    let end = suffix[pick(mut state, suffix.len())]
+    "$pre($a$x|$b)($c)$y$end"
+}
+
+/// Serialize every capture as two UTF-16 offsets. Undefined has its own marker.
+priv fn verdict(p: regexp.Program, s: [u16], start: u64, threshold: u64) -> str {
+    let b = regexp.Budget { steps: 1000000, bytes: 8388608, threshold }
+    match regexp.exec(p, s, start, mut b) {
+        .Miss => "miss"
+        .Exhausted => "budget"
+        .Hit(ranges) => {
+            let text = ""
+            for (a, z) in ranges {
+                if a == regexp.NONE { text.push("-;") } else { text.push("$a,$z;") }
+            }
+            text
+        }
+    }
+}
+
+/// TSV uses a restricted alphabet; ~ encodes LF so every case occupies one line.
+priv fn differential() needs { std.sys.Fs } fails { std.sys.IoError } {
+    let state: u64 = 384792323
+    let letters: Vec<str> = ["a", "a", "b", "b", "c", "A", "2", "K", "K", "ſ", " ", "😀", "~"]
+    let rows = ""
+    for _ in 0..120000 {
+        let flags = ""
+        for flag in ["d", "g", "i", "m", "s", "y"] {
+            if pick(mut state, 2) == 1 { flags.push(flag) }
+        }
+        let mode = pick(mut state, 3)
+        if mode == 1 { flags.push("u") }
+        if mode == 2 { flags.push("v") }
+        let src = pattern(mut state, mode > 0, mode == 2)
+        let input = ""
+        let encoded = ""
+        for _ in 0..pick(mut state, 14) {
+            let c = letters[pick(mut state, letters.len())]
+            encoded.push(c)
+            if c == "~" { input.push("\n") } else { input.push(c) }
+        }
+        let start = pick(mut state, 4)
+        let result = match try regexp.compile(std.utf16.utf8_to_utf16(src), flags) {
+            .Ok(p) => {
+                let units = std.utf16.utf8_to_utf16(input)
+                let result = verdict(p, units, start, 1024)
+                let forced = verdict(p, units, start, 0)
+                if result != forced { "divergent:$result:$forced" } else { result }
+            }
+            .Err(_) => "invalid"
+        }
+        rows.push("$src\t$flags\t$encoded\t$start\t$result\n")
+    }
+    std.sys.write_text("out/regexp.tsv", rows)?
+}
+
+/// Exercise the exact retained programs in module originals. Never persist third-party text.
+priv fn libraries(root: str) needs { std.sys.Stdio, std.sys.Fs }
+    fails { std.sys.IoError, std.Malformed } {
+    let dir = "$root/test/language/real"
+    let input = std.utf16.utf8_to_utf16("https://test.invalid/abc/42?x=1\nα😀")
+    let files: u64 = 0
+    let count: u64 = 0
+    let hits: u64 = 0
+    let exhausted: u64 = 0
+    for file in std.sys.Fs.list(dir)? {
+        if file.kind != .File || !file.name.starts_with("lib")
+            || !file.name.ends_with("_module.js") { continue }
+        let path = "$dir/${file.name}"
+        if std.sys.Fs.lstat(path)?.len > 8388608 { fail std.sys.io(.Invalid, path) }
+        let source = std.utf16.utf8_to_utf16(std.sys.Fs.read_text(path)?)
+        match try syntax.parse(source, .Module) {
+            .Err(e) => std.sys.Stdio.write_out("${file.name} ${e.at} ${e.reason}\n")?
+            .Ok(tree) => {
+                files += 1
+                for program in tree.patterns {
+                    count += 1
+                    let b = regexp.Budget { steps: 100000, bytes: 4194304 }
+                    match regexp.exec(program, input, 0, mut b) {
+                        .Hit(_) => hits += 1
+                        .Exhausted => exhausted += 1
+                        .Miss => {}
+                    }
+                }
+            }
+        }
+    }
+    std.sys.Stdio.write_out("$files modules $count literals $hits hits $exhausted exhausted\n")?
+}

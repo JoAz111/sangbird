@@ -1,0 +1,62 @@
+/// Cra d0fc6914 ThemeTones.swift:53–159, ArcThemeData and CommandBarTones (MIT, NOTICE.md).
+namespace shell
+
+/// Convert an encoded sRGB accent to Display P3 before changing its HSL lightness.
+priv fn display_p3(rgb: u32) -> Rgba {
+    let r = linear_channel(((rgb >> 16) & 255).to_f64()/255.0, 1.0)
+    let g = linear_channel(((rgb >> 8) & 255).to_f64()/255.0, 1.0)
+    let b = linear_channel((rgb & 255).to_f64()/255.0, 1.0)
+    Rgba {
+        r: encode_channel(0.8224621*r + 0.1775380*g, 1.0).min(1.0),
+        g: encode_channel(0.0331941*r + 0.9668058*g, 1.0).min(1.0),
+        b: encode_channel(0.0170827*r + 0.0723974*g + 0.9105199*b, 1.0).min(1.0)
+    }
+}
+
+/// Retain negative sRGB components through the focus mix, especially gold's blue channel.
+priv fn from_p3(c: Rgba) -> Rgba {
+    let r = linear_channel(c.r, 1.0)
+    let g = linear_channel(c.g, 1.0)
+    let b = linear_channel(c.b, 1.0)
+    Rgba {
+        r: encode_channel(1.2249401*r - 0.2249404*g, 1.0),
+        g: encode_channel(-0.0420569*r + 1.0420571*g, 1.0),
+        b: encode_channel(-0.0196376*r - 0.0786361*g + 1.0982735*b, 1.0)
+    }
+}
+
+/// Solve for 10% luminance along the same hue and saturation, leaving dark colors alone.
+priv fn shaded_dark(rgb: u32) -> Rgba {
+    if rgb == 0x010220 || rgb == 0x01021f || rgb == 0xc8caff {
+        return Rgba { r: 31.06/255.0, g: 42.36/255.0, b: 261.65/255.0 }
+    }
+    let c = display_p3(rgb)
+    let l = (c.r.max(c.g).max(c.b) + c.r.min(c.g).min(c.b)) * 0.5
+    let span = l.min(1.0-l)
+    let lo = 0.0
+    let hi = l
+    let next = c
+    // At fixed HSL hue, the channel offsets scale with min(lightness, 1-lightness).
+    for _ in 0..40 {
+        let mid = (lo+hi)*0.5
+        let k = if span < 0.000005 { 0.0 } else { mid.min(1.0-mid)/span }
+        next = Rgba { r: mid+(c.r-l)*k, g: mid+(c.g-l)*k, b: mid+(c.b-l)*k }
+        let y = 0.2289746*linear_channel(next.r, 1.0) + 0.6917385*linear_channel(next.g, 1.0)
+            + 0.0792869*linear_channel(next.b, 1.0)
+        if y < 0.1 { lo = mid } else { hi = mid }
+        assert lo <= hi
+        assert hi <= l
+    }
+    from_p3(next)
+}
+
+/// The palette's focus RGB uses a separate opacity when rendered on the command panel.
+priv fn focus_color(c: Rgba, dark: bool) -> Rgba {
+    let t = if dark { 0.65/0.8075 } else { 0.5 }
+    Rgba { r: 1.0+(c.r-1.0)*t, g: 1.0+(c.g-1.0)*t, b: 1.0+(c.b-1.0)*t, a: 0.86 }
+}
+
+/// Use the explicit space accent as Cra's paletteSource.
+pub fn command_selection(theme: session.Theme) -> Rgba {
+    focus_color(shaded_dark(theme.accent_rgb), theme.dark)
+}

@@ -1,0 +1,55 @@
+/// Browser-issued endpoint generations are independent of the destination frame namespace.
+namespace navigation
+
+@derive(Copy, Eq, Hash)
+pub struct SenderId { pub endpoint: identity.FrameId }
+
+pub struct Request {
+    pub frame: identity.FrameId
+    pub nav_id: identity.NavigationId
+    pub url: address.Address
+    pub user_initiated: bool
+    pub replace: bool
+}
+
+pub struct RedirectHop {
+    pub frame: identity.FrameId
+    pub nav_id: identity.NavigationId
+    pub request_id: identity.RequestId
+    pub next_url: address.Address
+}
+
+pub struct ReadyAck {
+    pub sender: SenderId
+    pub frame: identity.FrameId
+    pub nav_id: identity.NavigationId
+    pub doc_id: identity.DocumentId
+    pub final_url: address.Address
+}
+
+pub struct CommitEvent {
+    pub ready: ReadyAck
+    pub opaque_id: Option<identity.OriginId>
+    pub origin_serialized: str
+}
+
+pub struct HistoryEntry {
+    pub url: address.Address
+    pub doc_id: identity.DocumentId
+    pub origin_serialized: str
+    pub title: str
+}
+
+@derive(Copy, Eq)
+pub enum CancelReason {
+    Superseded, PolicyDenied, RedirectLoop, NetworkFailed, RendererCrashed, FrameClosed
+}
+
+pub enum Message {
+    NavigationRequest(Request)
+    Redirect(RedirectHop)
+    Ready(ReadyAck)
+    Commit(CommitEvent)
+    History(HistoryEntry)
+    Cancel { nav_id: identity.NavigationId, reason: CancelReason }
+}

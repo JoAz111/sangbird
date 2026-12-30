@@ -1,0 +1,202 @@
+/// List upstream references offline, populate missing checkouts or verify local copies.
+namespace refs
+
+@derive(cli.Command)
+@cli.Command(name: "refs")
+priv struct Options {
+    @cli.Command(help: "Fetch missing snapshots from GitHub, then verify them")
+    fetch: bool,
+    @cli.Command(help: "Verify installed snapshots without network access")
+    verify: bool,
+    @cli.Command(help: "Select one name from references/pins.txt")
+    only: Option<str>,
+    @cli.Command(help: "Search the local W3C directory by short name or title")
+    spec: Option<str>,
+    @cli.Command(help: "Validate the pin file only; no checkouts required")
+    check: bool,
+    @cli.Command(help: "Compare std.url with the measured WPT snapshot, offline")
+    probe_url: bool,
+}
+
+/// Research checkouts never inherit our Git index, hooks or submodule settings.
+priv fn git_command(root: str, args: Vec<str>, online: bool) -> std.sys.Command {
+    let cmd = std.sys.command("env")
+    cmd.cwd = root.clone()
+    cmd.args = [
+        "-u", "GIT_DIR", "-u", "GIT_WORK_TREE", "-u", "GIT_INDEX_FILE", "-u", "GIT_COMMON_DIR",
+        "-u", "GIT_CONFIG_PARAMETERS", "-u", "GIT_OBJECT_DIRECTORY", "-u", "GIT_TEMPLATE_DIR",
+        "-u", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "-u", "GIT_CONFIG", "GIT_CONFIG_COUNT=0",
+        "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1", "GIT_TERMINAL_PROMPT=0",
+        "GIT_NO_REPLACE_OBJECTS=1",
+        if online { "GIT_NO_LAZY_FETCH=0" } else { "GIT_NO_LAZY_FETCH=1" },
+        if online { "GIT_ALLOW_PROTOCOL=https" } else { "GIT_ALLOW_PROTOCOL=" },
+        "git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
+        "-c", "pack.threads=1", "-c", "submodule.recurse=false",
+    ]
+    cmd.args.append_move(args.clone())
+    cmd.timeout_ns = 600_000_000_000
+    cmd
+}
+
+priv fn git(root: str, args: Vec<str>, online: bool) -> str needs { std.sys.Process } fails {
+    std.sys.IoError, std.sys.Nonzero
+} {
+    std.sys.Process.run(git_command(root, args, online))?.stdout
+}
+
+/// Bound each pipe while Git runs. Truncated data must never reach a decoder.
+priv fn read_blob(path: str, object: str, limit: u64) -> str needs { std.sys.Process } fails {
+    std.sys.IoError
+} {
+    if limit == 0 { fail std.sys.io(.Invalid, object) }
+    let cmd = git_command(path, ["cat-file", "blob", object.clone()], false)
+    let result = std.sys.run_bytes(cmd, limit)?
+    if result.truncated { fail std.sys.io(.Invalid, "$object exceeds $limit bytes") }
+    if result.timed_out || result.spawn.is_some() || result.status != (.Code { code: 0 }) {
+        fail std.sys.io(.Invalid, "$path: cannot read $object offline")
+    }
+    result.stdout.to_str() ?? fail std.sys.io(.Invalid, "$object: expected UTF-8")
+}
+
+priv fn directory(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.lstat(path)?.kind != .Dir { fail std.sys.io(.Invalid, path) }
+}
+
+/// A clean checkout may contain extra sparse paths requested by a reader.
+priv fn verify_pin(pin: Pin, path: str) needs { std.sys.Fs, std.sys.Process } fails {
+    std.sys.IoError, std.sys.Nonzero
+} {
+    directory(path)?
+    directory("$path/.git")?
+    let url = git(path, ["config", "--local", "--get", "remote.origin.url"], false)?
+    let head = git(path, ["rev-parse", "HEAD"], false)?
+    if url.trim() != remote(pin) || head.trim() != pin.commit {
+        fail std.sys.io(.Invalid, "$path: wrong origin or revision")
+    }
+    let entry = git(path, ["ls-files", "-v", "--stage", "--", pin.entry.clone()], false)?
+    if !(entry.starts_with("H 100644 ") || entry.starts_with("H 100755 "))
+        || !entry.ends_with(" 0\t${pin.entry}\n")
+        || std.sys.Fs.lstat("$path/${pin.entry}")?.kind != .File {
+        fail std.sys.io(.Invalid, "$path/${pin.entry}")
+    }
+    if pin.sparse.is_empty() {
+        let config: Vec<str> = [
+            "config", "--bool", "--default=false", "--get", "core.sparseCheckout",
+        ]
+        if git(path, config, false)?.trim() != "false" {
+            fail std.sys.io(.Invalid, "$path: expected a full checkout")
+        }
+    } else {
+        let patterns = git(path, ["sparse-checkout", "list"], false)?.lines()
+        for pattern in pin.sparse {
+            if !patterns.contains(pattern) { fail std.sys.io(.Invalid, "$path: missing $pattern") }
+        }
+    }
+    let status = git(path, ["status", "--porcelain", "-uno", "--ignore-submodules=all"], false)?
+    if !status.is_empty() { fail std.sys.io(.Invalid, "$path: tracked files changed") }
+}
+
+/// Publish only after checkout succeeds. Never reset, delete or repurpose an existing tree.
+priv fn install(pin: Pin, path: str) needs { std.sys.Fs, std.sys.Process } fails {
+    std.sys.IoError, std.sys.Nonzero
+} {
+    let staging = "$path.incoming"
+    std.sys.Fs.create_dir_mode(staging, 0o700)?
+    let args: Vec<str> = [
+        "clone", "--quiet", "--depth=1", "--no-tags", "--revision=${pin.commit}",
+    ]
+    if !pin.sparse.is_empty() { args.append_move(["--filter=blob:none", "--no-checkout"]) }
+    args.append_move([remote(pin), staging.clone()])
+    let _ = git("", args, true)?
+    if !pin.sparse.is_empty() {
+        let select: Vec<str> = ["sparse-checkout", "set", "--no-cone"]
+        select.append_move(pin.sparse.clone())
+        let _ = git(staging, select, true)?
+        let _ = git(staging, ["checkout", "--quiet", "--detach", pin.commit.clone()], true)?
+    }
+    verify_pin(pin, staging)?
+    if std.sys.Fs.exists(path)? { fail std.sys.io(.Exists, path) }
+    std.sys.Fs.rename(staging, path)?
+}
+
+priv fn ensure(pin: Pin, path: str, fetch: bool) needs {
+    std.sys.Fs, std.sys.Process, std.sys.Stdio
+} fails { std.sys.IoError, std.sys.Nonzero } {
+    if fetch && !std.sys.Fs.exists(path)? {
+        std.sys.Stdio.write_out("fetch ${pin.name}\n")?
+        install(pin, path)?
+    } else { verify_pin(pin, path)? }
+}
+
+/// In a complete installation the separate V8 checkout must match Chromium's gitlink.
+priv fn check_v8(pins: Vec<Pin>) needs { std.sys.Process } fails {
+    std.sys.IoError, std.sys.Nonzero
+} {
+    let link = git("$ROOT/chromium", ["ls-tree", "HEAD", "--", "v8"], false)?
+    for pin in pins {
+        if pin.name == "v8" && link == "160000 commit ${pin.commit}\tv8\n" { return }
+    }
+    fail std.sys.io(.Invalid, "$CATALOG: V8 revision differs from Chromium")
+}
+
+priv fn run(options: Options) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails {
+    std.sys.IoError, std.sys.Nonzero, std.Malformed, std.json.Bad
+} {
+    if options.fetch && options.verify { fail std.sys.io(.Invalid, "choose --fetch or --verify") }
+    directory("references")?
+    let info = std.sys.Fs.lstat(CATALOG)?
+    if info.kind != .File || info.len > 1 << 20 { fail std.sys.io(.Invalid, CATALOG) }
+    let pins = parse_pins(std.sys.Fs.read_text(CATALOG)?)?
+    required_projects(pins)?
+    if options.check || options.spec.is_some() || options.probe_url {
+        if options.fetch || options.verify || options.only.is_some()
+            || (options.check && (options.spec.is_some() || options.probe_url))
+            || (options.probe_url && options.spec.is_some()) {
+            fail std.sys.io(.Invalid, "use --check, --spec or --probe-url alone")
+        }
+        if options.spec is .Some(query) { return search(pins, query)? }
+        if options.probe_url { return probe_urls(pins)? }
+        std.sys.Stdio.write_out("${pins.len()} reference pins\n")?
+        return
+    }
+    if options.fetch { std.sys.Fs.make_dir_all(ROOT)? }
+    if options.fetch || options.verify { directory(ROOT)? }
+    let count: u64 = 0
+    for pin in pins {
+        if options.only is .Some(name) && pin.name != name { continue }
+        let path = "$ROOT/${pin.name}"
+        if options.fetch || options.verify { ensure(pin, path, options.fetch)? }
+        std.sys.Stdio.write_out("${pin.name} ${pin.commit} $path/${pin.entry}\n")?
+        count += 1
+    }
+    if count == 0 { fail std.sys.io(.Invalid, "unknown reference; run without --only to list") }
+    if options.only.is_none() && (options.fetch || options.verify) { check_v8(pins)? }
+    std.sys.Stdio.write_out("$count references\n")?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try {
+            run(cli.parse<Options>(std.os.args())?)?
+            0
+        } catch {
+            std.sys.IoError { path, .. } => {
+                std.sys.Stdio.eprintln("refs: cannot use $path")
+                1
+            }
+            std.sys.Nonzero { output } => {
+                std.sys.Stdio.eprintln("refs: git failed: ${output.stderr}")
+                1
+            }
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("refs: invalid UTF-8 in catalog or reference data")
+                1
+            }
+            std.json.Bad { .. } => {
+                std.sys.Stdio.eprintln("refs: invalid specification or test data")
+                1
+            }
+            u => cli.report(u)
+        }
+    }
+}

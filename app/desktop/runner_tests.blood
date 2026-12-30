@@ -1,0 +1,113 @@
+/// Headless Metal and real sandboxed processes share the interactive polling path.
+namespace desktop
+
+/// Decode Window.read_pixels' BGRA8 bytes into the compositor's packed RGBA convention.
+priv fn pixel(data: [u8], x: u64, y: u64) -> u32 {
+    let i = (1280 * y + x) * 4
+    (data[i + 2].to_u32() << 24) | (data[i + 1].to_u32() << 16)
+        | (data[i].to_u32() << 8) | data[i + 3].to_u32()
+}
+
+/// Read the entire 1x backing target after presentation, failing on an absent GPU.
+priv fn pixels(mut r: ui.app.Runner<ui.app.Main, Msg>) -> Vec<u8> needs { ui.WindowHost } {
+    let data = Vec.filled<u8>(1280 * 800 * 4, 0)
+    let ok = r.with_window(ui.app.MAIN) { mut w =>
+        assert w.pixel_size().w == 1280
+        assert w.pixel_size().h == 800
+        assert w.read_pixels(mut data) == 1280 * 800 * 4
+    }
+    assert ok
+    data
+}
+
+/// Route raw input through the controls declared in the last presented frame.
+priv fn inject(
+    mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: State, event: ui.Input
+) -> bool {
+    let ix = r.find_slot(ui.app.MAIN) ?? return false
+    let leased = r.take_slot(ix)
+    let .Some(slot) = move leased else { return false }
+    slot.session.scene.input_with(mut s, event, draw, { mut state, move msg, move commands =>
+        on(mut state, move msg, mut commands)
+        move commands
+    })
+    r.restore_slot(ix, move slot)
+    r.invalidate(ui.app.MAIN)
+    true
+}
+
+/// Keep normal generation assignment while substituting an eight-pixel synthetic page.
+priv fn live_card(mut s: State, mut ids: navigation.Routes, html: str)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Net } {
+    let i = s.cards.len()
+    let key = source(s.snap.space, shell.panes(s.view, s.snap)[i], i) ?? return
+    key.width = 8
+    key.height = 8
+    s.cards.push(Card {})
+    present(mut s, i, key, .None, mut ids)
+    s.cards[i].html = .Some(std.bytes.of_str(html))
+}
+
+/// Inspect dirty flags before texture upload without advancing the document clock.
+priv fn drained(mut s: State, mut ids: navigation.Routes, mut pool: Vec<renderers.Live>)
+    -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Process, sandbox.Guard, sandbox.Monitor } {
+    let start = std.sys.Clock.now()
+    // Ends: every command settles or the monotonic deadline expires.
+    while std.sys.Clock.now() - start < 6000000000 {
+        let _ = pump(mut s, mut ids, mut pool, "./out/renderer")
+        let done = pool.len() == s.cards.len() && !s.cards.is_empty()
+        for i in 0..pool.len() { if !renderers.settled(pool[i]) { done = false } }
+        if done { return true }
+    }
+    false
+}
+
+/// Wait for all pending navigations and commands, including a link raised by a click.
+/// Pump the upload and presentation turns before inspecting backing pixels.
+priv fn settle(mut s: State, mut r: ui.app.Runner<ui.app.Main, Msg>, mut ids: navigation.Routes,
+    mut pool: Vec<renderers.Live>) -> bool needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Process, ui.WindowHost,
+    sandbox.Guard, sandbox.Monitor
+} {
+    r.set_idle_wait_ms(0)
+    let start = std.sys.Clock.now()
+    // Ends: all frames have been presented, a page fails, or the wall deadline expires.
+    while std.sys.Clock.now().saturating_sub(start) < 10000000000 {
+        if !turn(mut s, mut r, mut ids) { return false }
+        if pump(mut s, mut ids, mut pool, "./out/renderer") { r.invalidate(ui.app.MAIN) }
+        let done = s.request.is_none() && pool.len() == s.cards.len()
+        for card in s.cards {
+            if !card.problem.is_empty() { return false }
+            if card.image.is_none() || card.dirty || card.pending.is_some() { done = false }
+        }
+        for i in 0..pool.len() { if !renderers.settled(pool[i]) { done = false } }
+        if done { return turn(mut s, mut r, mut ids) }
+    }
+    false
+}
+
+/// Run a single fixture through the actual browser broker and compositor.
+priv fn fixture(path: str) -> Card needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Process, ui.WindowHost,
+    sandbox.Guard, sandbox.Monitor
+} fails { navigation.Exhausted } {
+    let r = ui.app.Runner.open_headless<ui.app.Main, Msg>(.Scale1x)
+    defer r.close()
+    let ids = navigation.Routes.open()
+    defer navigation.Routes.dispose(move ids)
+    let pool = Vec.new_linear<renderers.Live>()
+    defer shutdown(move pool)
+    let s = start(.Some(path.clone()))
+    assert settle(mut s, mut r, mut ids, mut pool)
+    s.cards.pop() ?? fail navigation.Exhausted {}
+}
+
+test "The showcase depends on guest mutation and the positioned page paints its accent" {
+    provide { std.sys.Host, ui.WindowHost, std.Unsafe, sandbox_macos.Host } {
+        let dashboard = fixture(WELCOME)?.surface ?? fail navigation.Exhausted {}
+        assert dashboard.pixels.contains(0xf27360ff)
+        let layout = fixture(FLEX)?.surface ?? fail navigation.Exhausted {}
+        assert layout.pixels.contains(0x49447fff)
+        assert layout.pixels.contains(0x42b2a7ff)
+    }
+}

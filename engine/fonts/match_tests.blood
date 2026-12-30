@@ -1,0 +1,38 @@
+/// CSS Fonts 4 #font-style-matching: width precedes style, which precedes weight.
+namespace fonts
+
+test "family precedence and asymmetric weight search" {
+    let list: Vec<Description> = [
+        Description { id: 1, family: "Test", weight: 300 },
+        Description { id: 2, family: "Test", weight: 500 },
+        Description { id: 3, family: "Test", weight: 700 },
+        Description { id: 4, family: "Test", width: 3, style: .Italic },
+    ]
+    let q = Request { families: ["Absent","serif"] }
+    let g = Generics { serif: "TEST" }
+    assert select(list,q,g)?.id == 2
+    q.weight = 501.0
+    assert select(list,q,g)?.id == 3
+    q.weight = 399.0
+    assert select(list,q,g)?.id == 1
+    q.stretch = 90.0
+    assert select(list,q,g)?.id == 4
+}
+
+test "prefer actual italic bold before synthesizing" {
+    let q = Request { families: ["family"], weight: 700.0, style: .Italic }
+    let list: Vec<Description> = [Description { id: 1, family: "Family" }]
+    let c = select(list,q,Generics {})?
+    assert c.synthetic_bold
+    assert c.synthetic_angle == 14.0
+    let face = parse(composite())?
+    let dst = graphics.surface(32,32,[255,255,255,255])
+    let a = draw_choice(mut face,mut dst,"😀",32.0,0.0,16,[0,0,0,255],c)?
+    assert a.skipped == 0
+    assert dst.pixels[14*32+7][0] < 255
+    list.push(Description { id: 2, family: "Family", weight: 700, style: .Italic })
+    let real = select(list,q,Generics {})?
+    assert real.id == 2
+    assert !real.synthetic_bold
+    assert real.synthetic_angle == 0.0
+}

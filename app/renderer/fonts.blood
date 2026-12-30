@@ -1,0 +1,94 @@
+/// Resolve trusted metadata locally. File selection and all host I/O stay in the browser.
+namespace renderer
+
+/// Check a length-prefixed table before advancing into the next record.
+priv fn field(mut reader: std.bytes.Reader, max: u64) -> [u8] fails { std.sys.IoError } {
+    let n = reader.u32_be() ?? fail std.sys.io(.Invalid, "font table")
+    if n.to_u64() > max { fail std.sys.io(.Invalid, "table length") }
+    reader.take(n.to_u64()) ?? fail std.sys.io(.Invalid, "table data")
+}
+
+/// Generic aliases and the ordered fallback list contain UTF-8, never paths.
+priv fn family(mut reader: std.bytes.Reader) -> str fails { std.sys.IoError } {
+    std.text.from_utf8_slice(field(mut reader, 1024)?) ?? fail std.sys.io(.Invalid, "family")
+}
+
+/// Only the parent creates the directory. Decode it once per renderer generation.
+priv fn directory(view: sandbox_macos.FontView) -> page.Catalog needs { sandbox_macos.Darwin }
+    fails { std.sys.IoError } {
+    let err = std.sys.io(.Invalid, "catalog")
+    let header = sandbox_macos.extract(view, 0, 8) ?? fail err
+    let length = std.bytes.load_u64_be(header, 0)
+    if length > 16777216 { fail err }
+    let data = sandbox_macos.extract(view, 8, length) ?? fail err
+    let r = std.bytes.Reader.new(data)
+    let catalog = page.catalog([])
+    catalog.serif = family(mut r)?
+    catalog.sans = family(mut r)?
+    catalog.mono = family(mut r)?
+    catalog.interface_family = family(mut r)?
+    let n = r.u16_be() ?? fail err
+    if n > 256 { fail err }
+    for _ in 0..n.to_u64() { catalog.fallback.push(family(mut r)?) }
+    let count = r.u16_be() ?? fail err
+    if count > 4096 { fail err }
+    for _ in 0..count.to_u64() {
+        let id = r.u64_be() ?? fail err
+        let index = r.u8() ?? fail err
+        let variable = r.u8() ?? fail err
+        if variable > 1 || id == 0 { fail err }
+        let names = field(mut r, 262144)?
+        let os = field(mut r, 64)?
+        let head = field(mut r, 54)?
+        page.register(mut catalog, id, index.to_u64(), names, os, head, variable == 1)
+    }
+    if r.remaining() != 0 { fail err }
+    catalog
+}
+
+@derive(Copy)
+priv struct Exchange { input: channel.Route, output: channel.Route, failed: bool = false }
+
+/// A font demand suspends only this renderer. Preserve command/reply sequence across fetches.
+priv fn request(mut state: Exchange, view: sandbox_macos.FontView, id: u64) -> Option<Vec<u8>>
+    needs { std.sys.Stdio, sandbox_macos.Darwin } {
+    if state.failed { return .None }
+    state.failed = true
+    let wire = channel.encode(state.output, .Face(id)) ?? return .None
+    if (try std.sys.Stdio.write_out(wire)) is .Err(_) { return .None }
+    state.output.next += 1
+    let data = packet() ?? return .None
+    let reply = channel.receive(mut state.input, data, .Commands)
+    let .Some(.FaceRange { id: actual, offset, length }) = reply else { return .None }
+    if actual != id { return .None }
+    state.failed = false
+    if length == 0 { return .None }
+    sandbox_macos.extract(view, offset, length)
+}
+
+/// Only the callback for a requested integer ID can consume a range reply.
+priv layer Reader(state: Mutex<Exchange>, view: sandbox_macos.FontView): page.FontBytes
+    needs { std.sys.Stdio, sandbox_macos.Darwin } {
+    fn fetch_face(id: u64) -> Option<Vec<u8>> {
+        state.with { mut x: Exchange => request(mut x, view, id) }
+    }
+}
+
+/// Lend the exchange only for the synchronous callback lifetime.
+priv fn bind_reader(mut doc: page.Page, catalog: page.Catalog, view: sandbox_macos.FontView,
+    state: Mutex<Exchange>) needs { std.sys.Stdio, sandbox_macos.Darwin } {
+    provide { Reader(state, view) } { page.resolve_fonts(mut doc, catalog) }
+}
+
+/// Page revision checks skip discovery on scrolling and unchanged timer turns.
+priv fn resolve(mut doc: page.Page, catalog: page.Catalog, view: sandbox_macos.FontView,
+    mut route: channel.Route, mut reply: channel.Route)
+    needs { std.sys.Stdio, sandbox_macos.Darwin }
+    fails { std.sys.IoError } {
+    let state = Mutex.new(Exchange { input: route, output: reply })
+    bind_reader(mut doc, catalog, view, state)
+    let result = state.into_inner()
+    if result.failed { fail std.sys.io(.Invalid, "font reply") }
+    route = result.input
+    reply = result.output
+}

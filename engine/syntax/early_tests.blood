@@ -1,0 +1,157 @@
+/// ECMA-262 §13–16 cover grammar and early errors, independent of any runtime.
+namespace syntax
+
+priv fn rejects(text: str) -> bool {
+    (try parse(std.utf16.utf8_to_utf16(text), .Script)) is .Err(_)
+}
+
+test "targets and formal parameter early errors" {
+    for s in ["const x;", "a?.b = 1", "[...x,] = a", "(a+b)++", "import()",
+        "function f(...a,b){}", "({get x(a){}})", "function f(x=1){'use strict';}"] {
+        assert rejects(s)
+    }
+    for s in ["let [a,,...b] = x;", "({x=1}=obj)", "({get x(){return 1}})",
+        "for (const [x] of xs) { (()=>x)() }", "class A { #x; f(){ return this.#x } }"] {
+        assert !rejects(s)
+    }
+}
+
+test "duplicate bindings across a block and hoisted var are rejected" {
+    assert rejects("{let x; { var x; }}")
+    assert rejects("(a,a)=>a")
+    assert !rejects("function f(a,a){var a;return a}")
+    assert !rejects("{let x; {let x;}}")
+}
+
+test "computed method key functions belong to the enclosing scope" {
+    let src = "({[(()=>1)()](){let x;}})"
+    assert !rejects(src)
+}
+
+test "private names see the class body but not its own heritage" {
+    assert rejects("class C extends obj.#x { #x; }")
+    assert rejects("class C { #x; static #x; }")
+    assert rejects("class C { static 'prototype'; }")
+    assert rejects("class C { constructor(){ super() } }")
+    assert !rejects("class C { m(){return this.#x} get #x(){} set #x(v){} }")
+}
+
+test "module exports require an existing local and unique exported name" {
+    for s in ["export {absent};", "export var x; export {x};", "export {x as a, x as a} from 'm'"] {
+        assert (try parse(std.utf16.utf8_to_utf16(s), .Module)) is .Err(_)
+    }
+    let tree = parse(std.utf16.utf8_to_utf16("export {x as y}; let x;"), .Module)?
+    assert tree.bindings.len() == 1
+}
+
+test "declaration lexical goal and nested labels" {
+    assert !rejects("class C {}/1/; function f(){}/2/g;")
+    assert rejects("while(false) a:b:function f(){}")
+    assert rejects("class C {static { (await=>0) }}")
+    assert !rejects("const f=function(){} / 2;")
+}
+
+test "cover restrictions and directive prologues" {
+    assert rejects("function f(a=1){'hello';'use strict';}")
+    assert rejects("function f(a,a){'hello';'use strict';}")
+    assert rejects("({x+1})")
+    assert rejects("a?.b.c++")
+    assert rejects("let {x+y}=o")
+    assert rejects("const a = `x$${}y`;")
+    assert rejects("a() = 3; 'use strict'; const x;")
+    assert !rejects("function f(a=1){'use strict' + 'x';}")
+}
+
+test "malformed token sequences preserve source and tree bounds" (seed: u64, mut t: std.Tape) {
+    let pieces: Vec<str> = ["if", "class", "let", "*", "/", "()=>", "x", "function", "{}",
+        "[", "]", "()", "this", "=", "+", "#x", "...", "0", "(`x`)", "?", ":", "\n", "=>",
+        "return", "async", "await", "yield", "for", ";", "{", "}", "export", "import", ","]
+    let src = ""
+    let size = t.uint_span(1, 32)
+    for _ in 0..size {
+        src.push(pieces[t.pick(pieces.len())])
+        if t.bool() { src.push(" ") }
+    }
+    let units = std.utf16.utf8_to_utf16(src)
+    let mode: Mode = if t.bool() { .Module } else { .Script }
+    match try parse(units, mode) {
+        .Err(e) => assert e.at <= units.len()
+        .Ok(tree) => {
+            assert tree.edges.len() + 1 == tree.nodes.len()
+            for i in 0..tree.nodes.len() {
+                let n = tree.nodes[i]
+                assert n.end.to_u64() <= units.len()
+                assert n.at <= n.end
+                for j in 0..n.count.to_u64() {
+                    let id = child(tree, n, j)
+                    assert id < i
+                    assert tree.nodes[id].parent.to_u64() == i
+                }
+            }
+        }
+    }
+}
+
+test "parser chooses slash after statements versus division" {
+    for src in ["if(ok){ xs=[1] }/^\\d{4}$/.test(x)", "yield / 2 / g", "l: {} /r/.test(x)",
+        "for(;;){if(x){continue}/^[-+*/]$/.test(c);break}", "a = {} / 2", "x /= 3",
+        "`a$${{x:/}/}.x}\\x20$${1 / 2}`", "<!-- hide\n/re/", "(a=(b=(c=0)))=>a"] {
+        assert !rejects(src)
+    }
+    assert rejects("(a+b)=>0")
+    assert rejects("(x,)")
+    assert rejects("function* f(){yield / 2 / g}")
+}
+
+test "hashed identifiers preserve escapes and longest punctuator" {
+    let tree = parse_with_tokens(
+        std.utf16.utf8_to_utf16("let abc=0; \\u0061bc >>>= 1; abc?.x"), .Script)?
+    assert tree.tokens[1].id == tree.tokens[5].id
+    assert tree.tokens[6].code == .UShrAssign
+    assert tree.names[tree.tokens[6].id] == ">>>="
+    assert tree.tokens[10].code == .Optional
+    assert tree.tokens[0].code == .KLet
+    assert !rejects("a?.5:2")
+}
+
+test "token retention is opt in and preserves node ordinals" {
+    let input = std.utf16.utf8_to_utf16("const f = (x,y)=>x+y; f(2,3)")
+    let lean = parse(input, .Script)?
+    assert lean.tokens.is_empty()
+    let logged = parse_with_tokens(input, .Script)?
+    assert lean.nodes.len() == logged.nodes.len()
+    for n in lean.nodes {
+        let tok = logged.tokens[n.token.to_u64()]
+        assert n.code == tok.code
+        assert n.token_kind == tok.kind
+    }
+}
+
+test "an uninitialized binding cannot continue as a call member or division" {
+    for s in ["let b\n[a,b]=c", "var b\n[a,b]=c", "let b\n({a}=c)", "let b\n(a)",
+        "var b\n/re/g.x", "let a,b\n[1]", "var b/*\n*/(a)"] {
+        let tree = parse(std.utf16.utf8_to_utf16(s), .Script)?
+        assert tree.nodes[tree.root].count == 2
+    }
+    assert rejects("let b(a)")
+    assert rejects("const b\n(a)")
+    assert !rejects("let b\n= f\n(a)")
+}
+
+test "object rest assignment accepts a grouped simple target only" {
+    assert !rejects("({...(a)} = {})")
+    assert !rejects("({...((a.b))} = {})")
+    assert rejects("let {...(a)} = {}")
+    assert rejects("({...(a+b)} = {})")
+    assert rejects("({...([a])} = {})")
+}
+
+test "literal programs survive token disposal and invalid patterns reject" {
+    assert rejects("const re = /(?<x>a)(?<x>b)/u")
+    assert rejects("let re = /[a--]/v")
+    let tree = parse(std.utf16.utf8_to_utf16("/x/g; /(?<x>a)|(?<x>b)/d"), .Script)?
+    assert tree.patterns.len() == 2
+    assert tree.patterns[0].flags.global
+    assert tree.patterns[1].flags.indices
+    assert tree.patterns[1].captures == 2
+}

@@ -1,0 +1,112 @@
+/// Clamp-to-edge texture filtering in premultiplied space; normalized coordinates.
+namespace graphics
+
+@derive(Copy, Eq)
+pub enum Filter { Nearest, Linear, Mipmap }
+
+pub struct Texture { priv levels: Vec<Surface> = [] }
+
+/// Reduce each valid 2x2 footprint. Odd dimensions retain their final row or column.
+priv fn reduce(s: Surface) -> Surface {
+    assert ready(s)
+    let out = surface((s.width+1)/2, (s.height+1)/2, [0,0,0,0])
+    assert ready(out)
+    for i in 0..out.pixels.len() {
+        let x = (i%out.width)*2
+        let y = (i/out.width)*2
+        let sum: [u64; 4] = [0,0,0,0]
+        let count = 0u64
+        for j in y..std.num.min(y+2,s.height) {
+            for k in x..std.num.min(x+2,s.width) {
+                for c in 0..4 { sum[c] += s.pixels[j*s.width+k][c].to_u64() }
+                count += 1
+            }
+        }
+        assert count >= 1
+        assert count <= 4
+        for c in 0..4 { out.pixels[i][c] = ((sum[c]+count/2)/count).to_u8() }
+    }
+    out
+}
+
+pub fn texture(move src: Surface) -> Texture {
+    if !ready(src) { return Texture {} }
+    let levels: Vec<Surface> = [src]
+    for i in 0..14 {
+        if levels[i].width == 1 && levels[i].height == 1 { break }
+        let smaller = reduce(levels[i])
+        levels.push(smaller)
+    }
+    assert levels[levels.len()-1].width == 1
+    assert levels[levels.len()-1].height == 1
+    Texture { levels }
+}
+
+pub fn sample(tex: Texture, uv: Point, filter: Filter, lod: f64) -> [u8; 4] {
+    if tex.levels.is_empty() || !valid(uv) || !(lod.abs() <= 1e6) { return [0,0,0,0] }
+    let last = tex.levels.len()-1
+    let level = if filter == .Mipmap { std.num.min((lod.max(0.0)+0.5).to_u64(),last) }
+        else { 0u64 }
+    let w = tex.levels[level].width
+    let h = tex.levels[level].height
+    let x = (uv.x*w.to_f64()-0.5).max(0.0).min((w-1).to_f64())
+    let y = (uv.y*h.to_f64()-0.5).max(0.0).min((h-1).to_f64())
+    assert x.to_u64() < w
+    assert y.to_u64() < h
+    if filter == .Nearest {
+        return tex.levels[level].pixels[(y+0.5).to_u64()*w+(x+0.5).to_u64()]
+    }
+    let a = x-x.floor()
+    let b = y-y.floor()
+    let left = x.to_u64()
+    let right = std.num.min(left+1,w-1)
+    let top = y.to_u64()*w
+    let bottom = std.num.min(y.to_u64()+1,h-1)*w
+    let out: [u8; 4] = [0,0,0,0]
+    for c in 0..4 {
+        let p = tex.levels[level].pixels[top+left][c].to_f64()*(1.0-a)
+        let q = tex.levels[level].pixels[top+right][c].to_f64()*a
+        let r = tex.levels[level].pixels[bottom+left][c].to_f64()*(1.0-a)
+        let s = tex.levels[level].pixels[bottom+right][c].to_f64()*a
+        out[c] = byte((p+q)*(1.0-b)+(r+s)*b)
+    }
+    out
+}
+
+/// Separable normalized Gaussian. Transparent exterior; caller pads for outward spread.
+pub fn blur(mut s: Surface, sigma: f64) -> bool {
+    if !ready(s) || !(sigma >= 0.0 && sigma <= 64.0) { return false }
+    if sigma < 0.01 { return true }
+    let radius = (sigma*3.0).ceil().to_u64()
+    if s.pixels.len()*(2*radius+1) > 134217728 { return false }
+    let weights: Vec<f64> = []
+    let total = 0.0
+    for i in 0..(2*radius+1) {
+        let x = (i.to_f64()-radius.to_f64())/sigma
+        let v = (-0.5*x*x).exp()
+        total += v
+        weights.push(v)
+    }
+    let tmp = Vec.filled<f64>(s.pixels.len(),0.0)
+    for c in 0..4 {
+        for i in 0..s.pixels.len() {
+            let value = 0.0
+            for j in 0..weights.len() {
+                let x = i%s.width+j
+                if x < radius || x >= s.width+radius { continue }
+                value += weights[j]*s.pixels[i+j-radius][c].to_f64()
+            }
+            tmp[i] = value/total
+        }
+        for i in 0..s.pixels.len() {
+            let value = 0.0
+            for j in 0..weights.len() {
+                let y = i/s.width+j
+                if y < radius || y >= s.height+radius { continue }
+                value += weights[j]*tmp[(y-radius)*s.width+i%s.width]
+            }
+            s.pixels[i][c] = byte(value/total)
+        }
+    }
+    true
+}

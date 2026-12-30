@@ -1,0 +1,106 @@
+/// Independently attack the channel reader and direct compositor boundary.
+namespace isolation
+
+/// Blood 0.0.25 accepts partial struct patterns, including without `..`. Compare the
+/// complete declared field set with each encoder pattern and decoder literal at the gate.
+priv fn complete(schema: str, codec: str, name: str) -> bool {
+    let parts = schema.split("pub struct $name {")
+    let uses = codec.split("display.$name {")
+    if parts.len() != 2 || uses.len() != 3 { return false }
+    let fields = parts[1].split("}")[0].split("pub ")
+    if fields.len() < 2 { return false }
+    for index in 1..3 {
+        let names: Vec<str> = []
+        for field in uses[index].split("}")[0].split(",") {
+            if !field.trim().is_empty() { names.push(field.split(":")[0].trim()) }
+        }
+        if names.len() + 1 != fields.len() { return false }
+        for i in 1..fields.len() {
+            if !names.contains(fields[i].split(":")[0].trim()) { return false }
+        }
+    }
+    true
+}
+
+test "a new defaulted display field or omitted decoding field requires codec changes" {
+    provide { std.sys.Host } {
+        let schema = std.sys.Fs.read_text("protocol/display/frame.blood")?
+        let codec = std.sys.Fs.read_text("protocol/channel/frame.blood")?
+        for name in ["Frame", "Fill", "TextRun", "ImageBlit"] {
+            assert complete(schema, codec, name)
+            let start = "pub struct $name {"
+            assert !complete(schema.replace(start, "$start\n    pub extra: bool = false"), codec,
+                name)
+        }
+        assert !complete(schema, codec.replace("underline: flag == 1", ""), "TextRun")
+    }
+}
+
+/// Mutate a valid frame after encoding to exercise the hostile sender path.
+priv fn reject_at(wire: Vec<u8>, offset: u64, value: u64) {
+    let route = channel.Route { renderer: 2, document: 3 }
+    let bytes = wire.clone()
+    bytes.put_u64_be(offset, value)
+    assert channel.receive(mut route, bytes, .Events).is_none()
+    assert route.next == 1
+}
+
+test "extreme coordinates counts and source lengths never reach a surface" {
+    let route = channel.Route { renderer: 2, document: 3 }
+    let edge = 16777216u64
+    let frame = display.Frame {
+        width: 1, height: 1,
+        fills: [display.Fill { x: edge, y: edge, width: edge, height: edge, color: 0 }],
+        text_runs: [display.TextRun {
+            x: edge, y: edge, font_size: display.FONT_PX_MAX, color: 0,
+            text: "A", offset_x: edge, offset_y: edge
+        }],
+        images: [display.ImageBlit {
+            x: edge, y: edge, width: edge, height: edge,
+            src_width: 1, src_height: 1, rgba: [1, 2, 3, 4]
+        }]
+    }
+    let wire = channel.encode(route, .Frame(frame.clone())) ?? []
+    // 32-byte envelope, 53-byte frame prefix, 36-byte fill, 85-byte run, 92-byte blit.
+    assert wire.len() == 298
+    for offset in [33u64, 41, 61, 69, 77, 85, 93, 101, 109, 121, 129, 137, 149, 157,
+                   165, 173, 181, 206, 214, 222, 230, 238, 246, 254, 262, 270, 278, 286] {
+        reject_at(wire, offset, std.u64.MAX)
+    }
+    reject_at(wire, 61, display.FILLS_MAX + 1)
+    reject_at(wire, 69, display.TEXT_RUNS_MAX + 1)
+    reject_at(wire, 77, display.IMAGES_MAX + 1)
+    let .Some(.Frame(valid)) = channel.receive(mut route, wire, .Events)
+        else { fail display.Invalid { reason: "valid clipped frame rejected" } }
+    assert compositor.raster(valid)?.pixels == [0xffffffffu32]
+    frame.images[0].src_width = std.u64.MAX
+    assert (try compositor.raster(frame)) is .Err(_)
+    frame.images.clear()
+    frame.text_runs[0].font_size = std.u64.MAX
+    assert (try compositor.raster(frame)) is .Err(_)
+    frame.text_runs.clear()
+    frame.fills[0].x = std.u64.MAX
+    assert (try compositor.raster(frame)) is .Err(_)
+    frame.width = std.u64.MAX
+    assert (try compositor.raster(frame)) is .Err(_)
+}
+
+test "one pixel over the complete overdraw budget is refused" {
+    let route = channel.Route { renderer: 2, document: 3 }
+    let fill = display.Fill { x: 0, y: 0, width: 1024, height: 1024, color: 0 }
+    let count = display.WRITES_MAX / display.PIXELS_MAX
+    let frame = display.Frame { width: 1024, height: 1024, fills: Vec.filled(count, fill) }
+    let bytes = channel.encode(route, .Frame(frame.clone())) ?? []
+    let .Some(.Frame(valid)) = channel.receive(mut route, bytes, .Events)
+        else { fail display.Invalid { reason: "exact write budget rejected" } }
+    assert compositor.raster(valid)?.pixels.len() == display.PIXELS_MAX
+    frame.fills.push(display.Fill { x: 0, y: 0, width: 1, height: 1, color: 0 })
+    assert (try compositor.raster(frame)) is .Err(_)
+    bytes.put_u64_be(61, count + 1)
+    for n in [0u64, 0, 1, 1] { bytes.push_u64_be(n) }
+    bytes.push_u32_be(0)
+    bytes.put_u32_be(4, (bytes.len() - 8).to_u32())
+    let first = channel.Route { renderer: 2, document: 3 }
+    assert channel.receive(mut first, bytes, .Events).is_none()
+    assert first.next == 1
+}

@@ -1,0 +1,98 @@
+/// Cra d0fc6914 TypedURL.swift (MIT, see NOTICE.md). Classification never grants navigation.
+namespace shell
+
+/// DNS words may contain hyphens and underscores; a suffix must contain a letter.
+priv fn letters(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = std.text.ascii_lower(s.byte(i))
+        if (b >= 'a' && b <= 'z') || b >= 128 { return true }
+    }
+    false
+}
+
+/// Reject signs, empty components and overflowing decimal values before accumulating.
+priv fn decimal(s: str, limit: u64) -> Option<u64> {
+    if s.is_empty() { return .None }
+    let n = 0u64
+    assert limit <= 65535
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { return .None }
+        n = n * 10 + (b - '0').to_u64()
+        if n > limit { return .None }
+    }
+    assert n <= limit
+    .Some(n)
+}
+
+/// Distinguish an intranet host with a port from a scheme with numeric data.
+priv fn intranet(host: str, parts: Vec<str>, text: str) -> bool {
+    if !letters(host) { return false }
+    if parts.len() == 1 { return text.ends_with("/") }
+    for scheme in ["tel", "sms", "callto", "facetime", "facetime-audio", "mailto",
+        "about", "data", "file", "javascript", "blob", "view-source"] {
+        if host == scheme { return false }
+    }
+    parts[1].len() <= 5 && (decimal(parts[1], 65535) ?? 0) > 0
+}
+
+/// Accept only an anchored scheme. A query parameter can itself contain ://.
+priv fn explicit_scheme(text: str) -> bool {
+    let first = std.text.ascii_lower(text.byte(0))
+    if first < 'a' || first > 'z' { return false }
+    for i in 1..text.len() {
+        let b = std.text.ascii_lower(text.byte(i))
+        if b == ':' { return text[i..].starts_with("://") }
+        if b == '+' || b == '-' || b == '.' || (b >= '0' && b <= '9') { continue }
+        if b < 'a' || b > 'z' { return false }
+    }
+    false
+}
+
+/// Native paths are left intact for the desktop's address.from_path boundary.
+pub fn typed_address(raw: str) -> Option<str> {
+    let t = raw.trim()
+    if t.is_empty() || t.len() > 4096 { return .None }
+    if t.starts_with("/") || t.starts_with("./") || t.starts_with("../") { return .Some(t) }
+    if t.contains(" ") { return .None }
+    if explicit_scheme(t) || t.starts_with("about:") || t.starts_with("file:")
+        || t.starts_with("data:") || t.starts_with("view-source:") { return .Some(t) }
+    let authority = t.split("/")[0].split("?")[0].split("#")[0]
+    if authority.starts_with("[") {
+        if authority.contains("@") || authority.ends_with(":") { return .None }
+        let _ = std.url.parse("http://$t") ?? return .None
+        return .Some("http://$t")
+    }
+    let parts = authority.split(":")
+    assert !parts.is_empty()
+    if parts.len() > 2 { return .None }
+    let host = std.text.ascii_lower_str(parts[0])
+    let local = host == "localhost" || host == "localhost."
+    if parts.len() == 2 && !(local && parts[1].is_empty()) {
+        if decimal(parts[1], 65535).is_none() { return .None }
+    }
+    if local { return .Some("http://$t") }
+    let name = if host.ends_with(".") { host[..host.len()-1].clone() } else { host }
+    let labels = name.split(".")
+    assert !labels.is_empty()
+    let ip = labels.len() == 4 && !host.ends_with(".")
+    for label in labels {
+        if label.is_empty() { return .None }
+        if label.len() > 3 || decimal(label, 255).is_none() { ip = false }
+        for i in 0..label.len() {
+            let b = label.byte(i)
+            if !word_byte(b) && b != '-' && b != '_' { return .None }
+        }
+    }
+    if labels.len() == 1 {
+        if intranet(host, parts, t) { return .Some("http://$t") }
+        return .None
+    }
+    if ip { return .Some("http://$t") }
+    let last = labels[labels.len()-1]
+    if last.len() < 2 || !letters(last) { return .None }
+    if last == "local" || last == "lan" || name.ends_with(".home.arpa") {
+        return .Some("http://$t")
+    }
+    .Some("https://$t")
+}

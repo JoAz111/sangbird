@@ -1,0 +1,27 @@
+/// Preserve event ordering across input barriers and invalidate superseded frames.
+namespace renderers
+
+test "partial bytes never extend an outstanding turn deadline" {
+    let watch = Watch {}
+    assert within_budget(mut watch, 100, 42)
+    assert within_budget(mut watch, 100 + TURN_NS_MAX - 1, RESIDENT_BYTES_MAX)
+    assert !within_budget(mut watch, 100 + TURN_NS_MAX, 42)
+    watch = Watch {}
+    assert !within_budget(mut watch, 0, RESIDENT_BYTES_MAX + 1)
+}
+
+test "coalesce pending resizes scroll deltas and timer updates before dispatch" {
+    let queue = Queue {}
+    for i in 1..200 {
+        assert queue.offer(.Resize { width: i, height: 30 })
+        assert queue.offer(.Scroll(1))
+        assert queue.offer(.Tick(i))
+    }
+    assert queue.offer(.Input { x: 2, y: 3 })
+    assert queue.offer(.Scroll(-5))
+    assert queue.items.len() == 5
+    assert queue.items[0] == .Resize { width: 199, height: 30 }
+    assert queue.items[1] == .Scroll(199)
+    assert queue.items[2] == .Tick(199)
+    assert queue.items[4] == .Scroll(-5)
+}

@@ -1,0 +1,45 @@
+/// Browser-owned budgets. No time or memory report comes from guest code.
+namespace renderers
+
+pub const TURN_NS_MAX: u64 = 5000000000
+pub const RESIDENT_BYTES_MAX: u64 = 256 * 1024 * 1024
+@derive(Copy)
+priv struct Watch { since: Option<u64> = .None }
+
+/// Only a completed command resets the deadline, including for a suspended document load.
+priv fn within_budget(mut watch: Watch, now: u64, bytes: u64) -> bool {
+    let start = watch.since ?? now
+    watch.since = .Some(start)
+    bytes <= RESIDENT_BYTES_MAX && now.saturating_sub(start) < TURN_NS_MAX
+}
+
+/// Poll the trusted OS before accepting bytes. A lost accounting handle fails closed.
+pub fn supervised(mut live: Live, now: u64) -> Progress needs { sandbox.Monitor }
+    fails { Failure } {
+    if live.stopping { fail Failure.Crash }
+    let .Some(bytes) = sandbox.Monitor.resident(pid(live)) else {
+        // An exited child can leave a malformed packet in the pipe. Preserve the
+        // more precise protocol error but never publish an unaccounted result.
+        let _ = poll(mut live)?
+        fail Failure.Crash
+    }
+    if !within_budget(mut live.watch, now, bytes) {
+        if bytes > RESIDENT_BYTES_MAX { fail Failure.Memory }
+        fail Failure.Timeout
+    }
+    let result = poll(mut live)?
+    if result is .Idle || result is .Painted(_) { live.watch = Watch {} }
+    result
+}
+
+/// Signal once before reaping. A positive PID is never reused after try_wait succeeds.
+pub fn retire(mut live: Live) -> bool needs { sandbox.Monitor } {
+    if !live.stopping {
+        live.stopping = true
+        let target = pid(live)
+        if target != 0 && !sandbox.Monitor.stop(target) { live.stopping = false }
+    }
+    let .Ok(.Some(_)) = try live.child.try_wait() else { return false }
+    live.phase = .Done
+    true
+}

@@ -1,0 +1,182 @@
+/// Only the compiler can construct code. Each script and function has a separate operand stack.
+namespace js
+
+@derive(Eq)
+pub enum Value {
+    Undefined
+    Null
+    Boolean { value: bool }
+    Number { value: f64 }
+    Text { units: Vec<u16> }
+    Host { id: u64 }
+    Native { name: str }
+    Function { body: u64, scope: u64, serial: u64 }
+    Object { handle: u64 }
+    Builtin { name: str }
+}
+
+priv enum Op {
+    Push { value: Value }
+    Constant { index: u64 }
+    Load { name: str }
+    Store { name: str }
+    Parameter { index: u64, write: bool }
+    Closure { body: u64 }
+    Binary { operator: Binary }
+    Unary { operator: Unary }
+    TypeOf { name: str }
+    Dup
+    Read { keep: u64 }
+    Set { post: bool }
+    Delete
+    Create { array: bool }
+    Call { method: bool, count: u64, construct: bool }
+    Short { operator: str, target: u64 }
+    Throw
+    Catch { name: str }
+    Finally
+    Enter { block: u64 }
+    Leave
+    Renew
+    Initialize { name: str }
+    Transfer { target: u64, levels: u64 }
+    Branch { target: u64 }
+    Jump { target: u64 }
+    Drop
+    Return
+}
+
+priv struct Body {
+    constants: Vec<Stored> = []
+    direct: bool = false
+    heights: Vec<Option<u64>> = []
+    feedback: Vec<Feedback> = []
+    params: Vec<str> = []
+    vars: Vec<str> = []
+    declarations: Vec<(str, u64)> = []
+    ops: Vec<Op> = []
+    blocks: Vec<Vec<(str, bool)>> = [[]]
+    handlers: Vec<Handler> = []
+    arrow: bool = false
+    name: str = ""
+}
+
+/// Half-open protected ranges; absent arms use the end of the whole statement.
+@derive(Copy)
+priv struct Handler {
+    try_start: u64
+    try_end: u64 = 0
+    catch_pc: u64 = 0
+    finally_pc: u64 = 0
+    end: u64 = 0
+    levels: u64
+}
+
+priv const STACK_MAX: u64 = 256
+priv const BODIES_MAX: u64 = 8192
+priv const ARGS_MAX: u64 = 16
+priv const NAMES_MAX: u64 = 1024
+
+priv struct Flow { depths: Vec<Option<u64>>, pending: Vec<u64> = [] }
+
+/// Queue each destination once, checking all additional incoming edges for agreement.
+priv fn join_depth(mut flow: Flow, pc: u64, depth: u64) fails { Fault } {
+    assert !flow.depths.is_empty()
+    if pc >= flow.depths.len() || depth > STACK_MAX { fail Fault { reason: "bytecode bounds" } }
+    if flow.depths[pc] is .Some(old) {
+        if old != depth { fail Fault { reason: "bytecode join" } }
+        return
+    }
+    flow.depths[pc] = .Some(depth)
+    flow.pending.push(pc)
+    assert flow.pending.len() <= flow.depths.len()
+}
+
+/// Reject underflow, invalid closures, jumps and fallthrough before any script can run.
+priv fn stack_map(body: Body, bodies: u64) -> Vec<Option<u64>> fails { Fault } {
+    let bad = Fault { reason: "invalid bytecode" }
+    if body.ops.is_empty() { fail bad }
+    let flow = Flow { depths: Vec.filled(body.ops.len(), .None) }
+    join_depth(mut flow, 0, 0)?
+    for (_, target) in body.declarations { if target >= bodies { fail bad } }
+    for h in body.handlers {
+        if h.try_start >= h.try_end || h.try_end >= h.catch_pc { fail bad }
+        if h.catch_pc > h.finally_pc || h.finally_pc > h.end || h.end >= body.ops.len() {
+            fail bad
+        }
+        if h.catch_pc == h.end || h.levels >= body.blocks.len() { fail bad }
+        if !(body.ops[h.try_end] is .Jump { .. }) { fail bad }
+        if h.catch_pc < h.finally_pc {
+            if !(body.ops[h.catch_pc] is .Enter { .. }) { fail bad }
+            join_depth(mut flow, h.catch_pc, 0)?
+        }
+        if h.finally_pc < h.end {
+            if !(body.ops[h.end - 1] is .Finally) { fail bad }
+            join_depth(mut flow, h.finally_pc, 0)?
+        }
+    }
+    for _ in 0..body.ops.len() {
+        let pc = flow.pending.pop() ?? break
+        let depth = flow.depths[pc] ?? fail bad
+        assert depth <= STACK_MAX
+        let op = body.ops[pc]
+        let (take, give) = effect(op)?
+        if depth < take { fail bad }
+        match op {
+            .Constant { index } => { if index >= body.constants.len() { fail bad } }
+            .Parameter { index, .. } => {
+                if !body.direct || index >= body.params.len() { fail bad }
+            }
+            .Closure { body: index } => { if index >= bodies { fail bad } }
+            .Enter { block } => { if block >= body.blocks.len() { fail bad } }
+            .Branch { target } => {
+                join_depth(mut flow, target, depth - 1)?
+            }
+            .Short { target, .. } => join_depth(mut flow, target, depth)?
+            .Jump { target } | .Transfer { target, .. } => {
+                join_depth(mut flow, target, depth)?
+                continue
+            }
+            .Return | .Throw => {
+                if depth != 1 { fail bad }
+                continue
+            }
+            _ => {}
+        }
+        join_depth(mut flow, pc + 1, depth - take + give)?
+    }
+    assert flow.pending.is_empty()
+    flow.depths
+}
+
+/// Validate synthetic bytecode without retaining the compiler's stack map.
+priv fn validate(body: Body, bodies: u64) fails { Fault } {
+    let heights = stack_map(body, bodies)?
+    assert heights.len() == body.ops.len()
+    assert heights[0] == .Some(0)
+}
+
+/// Each pair describes required operands and results on the normal fallthrough edge.
+priv fn effect(op: Op) -> (u64, u64) fails { Fault } {
+    match op {
+        .Constant { .. } => (0, 1)
+        .Parameter { write, .. } => if write { (1, 0) } else { (0, 1) }
+        .Push { .. } | .Load { .. } | .Create { .. } | .Closure { .. } | .TypeOf { .. } => (0, 1)
+        .Binary { .. } | .Delete => (2, 1)
+        .Read { keep } => {
+            if keep > 2 { fail Fault { reason: "read operands" } }
+            (2, keep + 1)
+        }
+        .Set { post } => if post { (4, 1) } else { (3, 1) }
+        .Unary { .. } => (1, 1)
+        .Dup => (1, 2)
+        .Call { count, method, .. } => {
+            if count > ARGS_MAX { fail Fault { reason: "arguments" } }
+            (count + if method { 2 } else { 1 }, 1)
+        }
+        .Drop | .Store { .. } | .Initialize { .. } | .Branch { .. } | .Short { .. } |
+        .Return | .Throw => (1, 0)
+        .Jump { .. } | .Transfer { .. } | .Enter { .. } | .Leave | .Catch { .. } |
+        .Finally | .Renew => (0, 0)
+    }
+}

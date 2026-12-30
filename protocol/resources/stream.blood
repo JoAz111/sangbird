@@ -1,0 +1,186 @@
+/// Per-stream producer credit. The owner retains this ledger through terminal delivery.
+namespace resources
+
+@derive(Copy, Eq)
+pub enum Method { Get, Head, Post, Put, Delete, Options }
+pub struct Header { priv name: str, priv value: str }
+pub struct ResourceRequest {
+    pub id: identity.RequestId
+    pub url: address.Address
+    pub method: Method
+    pub headers: Vec<Header>
+}
+pub struct ResponseHead {
+    pub status: u16
+    pub headers: Vec<Header>
+    pub content_type: str
+    pub opaque: bool
+}
+
+/// HTTP token names and single-line field values. No folding or embedded controls.
+pub fn valid_header(name: str, value: str) -> bool {
+    if name.is_empty() || name.len() > 256 || value.len() > 8192 { return false }
+    for b in std.bytes.of_str(name) {
+        if std.text.is_ascii_digit(b) || (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') {
+            continue
+        }
+        let allowed = false
+        for token in std.bytes.of_str("!#$%&'*+-.^_`|~") {
+            if b == token { allowed = true }
+        }
+        if !allowed { return false }
+    }
+    for b in std.bytes.of_str(value) {
+        if (b < 32 && b != 9) || b == 127 { return false }
+    }
+    true
+}
+
+/// Limit total metadata before routing even when individual fields are legal.
+pub fn valid_headers(fields: Vec<Header>) -> bool {
+    if fields.len() > 128 { return false }
+    let bytes: u64 = 0
+    for field in fields {
+        if !valid_header(field.name, field.value) { return false }
+        bytes += field.name.len() + field.value.len()
+        if bytes > 65536 { return false }
+    }
+    true
+}
+
+/// Seal validated bytes before they can be retained in a request or response.
+pub fn Header.new(name: str, value: str) -> Option<Header> {
+    if !valid_header(name, value) { return .None }
+    let field = Header { name: name.clone(), value: value.clone() }
+    assert !field.name.contains(":")
+    assert !field.value.contains("\n")
+    assert !field.value.contains("\r")
+    .Some(move field)
+}
+
+/// Expose a validated field as an owned pair for the transport.
+pub fn Header.parts(field: Header) -> (str, str) {
+    assert valid_header(field.name, field.value)
+    assert field.name.len() + field.value.len() <= 8448
+    (field.name.clone(), field.value.clone())
+}
+
+/// The owner checks aggregate header limits at the receiving boundary.
+pub fn valid_response(head: ResponseHead) -> bool {
+    head.status >= 100 && head.status <= 599 && valid_headers(head.headers) &&
+        valid_header("content-type", head.content_type)
+}
+
+@derive(Copy, Eq)
+pub enum StreamState { AwaitingHeaders, Streaming, Done, Failed, Canceled }
+
+pub struct StreamBudget {
+    pub state: StreamState = .AwaitingHeaders
+    pub compressed_bytes: u64 = 0
+    pub decompressed_bytes: u64 = 0
+    pub decoded_bytes: u64 = 0
+    pub retained_bytes: u64 = 0
+    pub credit_bytes: u64
+    pub items_max: u64
+    pub in_flight: u64 = 0
+    priv capacity: u64
+    priv stage_bytes_max: u64
+    priv reservations: Vec<u64> = []
+}
+
+/// Reconcile outstanding items independently of completion order.
+priv fn balanced(b: StreamBudget) -> bool {
+    if b.in_flight > b.items_max || b.reservations.len() > b.items_max { return false }
+    if b.retained_bytes > b.capacity || b.credit_bytes != b.capacity - b.retained_bytes {
+        return false
+    }
+    let left = b.retained_bytes
+    for n in b.reservations {
+        if n > left { return false }
+        left -= n
+    }
+    left == 0
+}
+
+/// Zero credit is a valid control-only stream.
+pub fn StreamBudget.new(bytes: u64, items: u64, stage_limit: u64) -> StreamBudget
+    ensures { b => balanced(b) }
+    ensures { b => !can_free(b) }
+{
+    StreamBudget {
+        credit_bytes: bytes, capacity: bytes, items_max: items, stage_bytes_max: stage_limit
+    }
+}
+
+/// A single validated response head opens the data path.
+pub fn headers(mut b: StreamBudget) -> bool {
+    if b.state != .AwaitingHeaders { return false }
+    assert b.in_flight == 0
+    assert b.reservations.is_empty()
+    b.state = .Streaming
+    true
+}
+
+/// Reserve an entire work item before dispatch; rejection leaves all counters intact.
+pub fn reserve(mut b: StreamBudget, bytes: u64) -> bool {
+    if b.state != .Streaming || bytes == 0 || bytes > b.credit_bytes { return false }
+    if b.reservations.len() >= b.items_max || b.in_flight >= b.items_max { return false }
+    assert balanced(b)
+    b.reservations.push(bytes)
+    b.in_flight += 1
+    b.credit_bytes -= bytes
+    b.retained_bytes += bytes
+    assert balanced(b)
+    true
+}
+
+/// Charge actual stage output once, independently of the reusable queue allowance.
+pub fn account(mut b: StreamBudget, compressed: u64, expanded: u64, decoded: u64) -> bool {
+    if b.state != .Streaming || b.in_flight == 0 { return false }
+    if compressed > b.stage_bytes_max - b.compressed_bytes { return false }
+    if expanded > b.stage_bytes_max - b.decompressed_bytes { return false }
+    if decoded > b.stage_bytes_max - b.decoded_bytes { return false }
+    b.compressed_bytes += compressed
+    b.decompressed_bytes += expanded
+    b.decoded_bytes += decoded
+    assert b.compressed_bytes <= b.stage_bytes_max
+    assert b.decompressed_bytes <= b.stage_bytes_max
+    assert b.decoded_bytes <= b.stage_bytes_max
+    true
+}
+
+/// Consumption or disposal returns one whole reservation, including after cancellation.
+pub fn release(mut b: StreamBudget, bytes: u64) -> bool {
+    for i in 0..b.reservations.len() {
+        if b.reservations[i] != bytes { continue }
+        assert b.retained_bytes >= bytes
+        let _ = b.reservations.remove(i) ?? return false
+        b.retained_bytes -= bytes
+        b.credit_bytes += bytes
+        assert balanced(b)
+        return true
+    }
+    false
+}
+
+/// Only an actual producer stop releases the work slot.
+pub fn stopped(mut b: StreamBudget) -> bool {
+    if b.in_flight == 0 { return false }
+    b.in_flight -= 1
+    true
+}
+
+/// The state itself reserves the terminal slot, even if no headers ever arrived.
+pub fn finish(mut b: StreamBudget, terminal: StreamState) -> bool {
+    if b.state != .Streaming && b.state != .AwaitingHeaders { return false }
+    if terminal == .Streaming || terminal == .AwaitingHeaders { return false }
+    if terminal == .Done && b.state != .Streaming { return false }
+    b.state = terminal
+    true
+}
+
+/// A terminal result alone cannot authorize freeing the stream.
+pub fn can_free(b: StreamBudget) -> bool {
+    b.state != .AwaitingHeaders && b.state != .Streaming &&
+        b.in_flight == 0 && b.reservations.is_empty() && b.retained_bytes == 0
+}

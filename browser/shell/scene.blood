@@ -1,0 +1,309 @@
+/// One ordered list supplies hit regions and chrome fills; later overlays take precedence.
+namespace shell
+
+/// Cra SpaceListView.swift:798,949,1009,1041 (MIT): New Tab borrows the selection fill.
+pub fn placeholder(view: State) -> bool {
+    view.bar is .Some(bar) && bar.owner == .NewTab
+}
+
+pub struct Region {
+    pub rect: Rect
+    pub target: HitTarget
+    pub radius: f64 = 0.0
+    pub color: Option<u32> = .None
+    pub decoration: bool = false
+}
+
+/// Controls and decoration use logical coordinates through the entire layout pass.
+priv fn box(x: f64, y: f64, width: f64, height: f64) -> Rect {
+    assert x.is_finite()
+    assert y.is_finite()
+    Rect { x, y, width: width.max(0.0), height: height.max(0.0) }
+}
+
+/// Precompose Cra's light or dark fill with the opaque space backdrop.
+pub fn tone(theme: session.Theme, hovered: bool) -> u32 {
+    let weight: u32 = if theme.dark { 95 } else { 45 }
+    if hovered { weight = if theme.dark { 145 } else { 90 } }
+    let ink: u32 = if theme.dark { 255 } else { 0 }
+    let rgb: u32 = 0
+    for i in 0..3 {
+        let shift = (i * 8).to_u32()
+        let channel = (theme.base_rgb >> shift) & 255
+        let value = (channel * (1000 - weight) + ink * weight + 500) / 1000
+        assert value <= 255
+        rgb = rgb | (value << shift)
+    }
+    assert rgb <= 0xffffff
+    rgb
+}
+
+/// Standard 24-point center line and narrow 28-point navigation controls.
+priv fn header(mut out: Vec<Region>, view: State, r: Rect, theme: session.Theme) {
+    let narrow = r.width < 212.0
+    let size = if narrow { 28.0 } else { 32.0 }
+    let gap = if narrow { 0.0 } else { 2.0 }
+    let right = if narrow { 4.0 } else { 6.0 }
+    let first = r.width - right - 3.0 * size - 2.0 * gap
+    let toggle_x = (first - 34.0).min(77.0)
+    assert toggle_x > 0.0
+    assert first > toggle_x
+    let buttons: Vec<HitTarget> = [.SidebarToggle, .NavBack, .NavForward, .NavReload]
+    for i in 0..buttons.len() {
+        if view.toolbar && i > 0 { continue }
+        if narrow && i == 0 { continue }
+        let target = buttons[i]
+        let x = if i == 0 { toggle_x } else { first + (i - 1).to_f64() * (size + gap) }
+        let side = if i == 0 { 32.0 } else { size }
+        let rect = box(r.x + x, r.y + 23.0 - side / 2.0, side, side)
+        let color = tone(theme, view.hover_target == target)
+        out.push(Region { rect, target, color: .Some(color), radius: 5.0 })
+        mark(mut out, target, rect, theme.dark)
+    }
+    if view.toolbar { return }
+    let pill = box(r.x + 8.0, r.y + 48.0, r.width - 16.0, 36.0)
+    let fill = tone(theme, view.hover_target == .UrlPill)
+    out.push(Region { rect: pill, target: .UrlPill, color: .Some(fill), radius: 10.0 })
+}
+
+/// FavoritesLayout balances partial rows after computing the widest 47-point tile grid.
+pub fn columns(width: f64, count: u64) -> u64 {
+    let widest: u64 = 1
+    for n in 2..5 {
+        if n.to_f64() * 55.0 - 8.0 <= width { widest = n }
+    }
+    if count == 0 { return widest }
+    let rows = (count - 1) / widest + 1
+    let result = (count - 1) / rows + 1
+    assert result >= 1
+    assert result <= 4
+    result
+}
+
+/// Cra FavoritesLayout.frame: snap each origin independently and keep partial-row widths.
+pub fn tile_rect(width: f64, count: u64, i: u64) -> Rect {
+    let n = columns(width, count)
+    let pitch = (width + 8.0) / n.to_f64()
+    let x = ((i % n).to_f64() * pitch * 2.0).round() / 2.0
+    assert n >= 1
+    assert x >= 0.0
+    box(x, (i / n).to_f64() * 55.0, pitch - 8.0, 47.0)
+}
+
+/// Leave the last tile's trailing gap for the space header.
+priv fn favorites(mut out: Vec<Region>, view: State, r: Rect, p: session.Space) -> f64 {
+    let ids: Vec<session.ItemId> = []
+    for row in p.items {
+        if row.kind == .Favorite && row.archived == 0 { ids.push(row.id) }
+    }
+    let n = columns(r.width - 16.0, ids.len())
+    assert n > 0
+    // Without a grid the header follows the pill directly, with six points of clearance.
+    let base = if view.toolbar { r.y-36.0 } else { r.y }
+    if ids.is_empty() { return base + 90.0 }
+    for i in 0..ids.len() {
+        let tile = tile_rect(r.width - 16.0, ids.len(), i)
+        let x = r.x + 8.0 + tile.x
+        let y = base + 96.0 + tile.y
+        if y + 47.0 > r.y + r.height - 48.0 { break }
+        let rect = box(x, y, tile.width, tile.height)
+        let target = HitTarget.FavoriteTile { item: ids[i] }
+        let color = tone(p.theme, view.hover_target == target)
+        out.push(Region { rect, target, color: .Some(color), radius: 12.0 })
+        let icon = box(x + (tile.width - 14.0) / 2.0, y + 16.5, 14.0, 14.0)
+        out.push(Region {
+            rect: icon, target, color: .Some(0x888888), radius: 3.0, decoration: true
+        })
+    }
+    base + 96.0 + ((ids.len() + n - 1) / n).to_f64() * 55.0
+}
+
+/// Draw one visible row. Decorations never steal the parent's click.
+priv fn tab_row(
+    mut out: Vec<Region>, view: State, r: Rect, p: session.Space, i: u64, depth: u64
+) {
+    let row = p.items[i]
+    assert row.archived == 0
+    assert depth <= p.items.len()
+    let target = HitTarget.TabRow { item: row.id }
+    let color: Option<u32> = .None
+    if p.selected == .Some(row.id) && !placeholder(view) { color = .Some(p.theme.accent_rgb) }
+    if view.hover_target == target { color = .Some(tone(p.theme, true)) }
+    out.push(Region { rect: r, target, color, radius: 10.0 })
+    let indent = (depth.to_f64() * 16.0).min(r.width - 60.0)
+    let icon = box(r.x + 11.0 + indent, r.y + 13.0, 14.0, 14.0)
+    out.push(Region {
+        rect: icon, target, color: .Some(0x888888), radius: 3.0, decoration: true
+    })
+    if row.kind != .Folder {
+        let close = box(r.x + r.width - 28.0, r.y + 6.0, 28.0, 28.0)
+        out.push(Region { rect: close, target: .TabClose { item: row.id } })
+        close_mark(mut out, p, row, close, view.hover_target)
+    }
+}
+
+@derive(Copy)
+pub struct Entry { pub index: u64, pub depth: u64 }
+
+/// The session rejects cycles and each item has a single parent. Traverse iteratively.
+pub fn pinned_entries(p: session.Space) -> Vec<Entry> {
+    let entries: Vec<Entry> = []
+    let pending: Vec<Entry> = []
+    for k in 0..p.items.len() {
+        let i = p.items.len() - k - 1
+        let row = p.items[i]
+        if row.parent == .None && (row.kind == .Pinned || row.kind == .Folder) {
+            pending.push(Entry { index: i, depth: 0 })
+        }
+    }
+    for step_index in 0..p.items.len() {
+        let entry = pending.pop() ?? break
+        entries.push(entry)
+        let row = p.items[entry.index]
+        if row.kind != .Folder || !row.expanded { continue }
+        for k in 0..p.items.len() {
+            let i = p.items.len() - k - 1
+            if p.items[i].parent == .Some(row.id) {
+                pending.push(Entry { index: i, depth: entry.depth + 1 })
+            }
+        }
+        assert pending.len() <= p.items.len() - step_index - 1
+    }
+    assert entries.len() <= p.items.len()
+    entries
+}
+
+/// The native list and logical hit test use the same visible preorder and row pitch.
+priv fn rows(mut out: Vec<Region>, view: State, r: Rect, p: session.Space) {
+    // SpaceColumnView.place: 36 pt header, then two points before the first fill.
+    let y = favorites(mut out, view, r, p) + 38.0
+    let bottom = r.y + r.height - 48.0
+    for entry in pinned_entries(p) {
+        if y + 40.0 > bottom { return }
+        let rect = box(r.x + 8.0, y, r.width - 16.0, 40.0)
+        tab_row(mut out, view, rect, p, entry.index, entry.depth)
+        y += 41.0
+    }
+    if y + 68.0 > bottom { return }
+    let clear = box(r.x + r.width - 68.0, y, 60.0, 26.0)
+    out.push(Region { target: .Clear, rect: clear, color: .Some(tone(p.theme, false)) })
+    y += 28.0
+    let add = box(r.x + 8.0, y, r.width - 16.0, 40.0)
+    let fill = if placeholder(view) { p.theme.accent_rgb } else { tone(p.theme, false) }
+    out.push(Region { target: .NewTabRow, rect: add, color: .Some(fill) })
+    mark(mut out, .NewTabRow, add, p.theme.dark)
+    y += 41.0
+    for i in 0..p.items.len() {
+        if y + 40.0 > bottom { break }
+        if p.items[i].kind != .Today || p.items[i].archived != 0 { continue }
+        assert y >= r.y
+        tab_row(mut out, view, box(r.x + 8.0, y, r.width - 16.0, 40.0), p, i, 0)
+        y += 41.0
+    }
+}
+
+/// Anchor space dots independently of list height and reserve the divider above rows.
+priv fn sidebar(mut out: Vec<Region>, view: State, snap: session.Snapshot, mode: Mode) {
+    if mode == .Hidden && !view.side.floating { return }
+    let r = panel(view.bounds, view.side, mode)
+    let theme = snap.space.theme
+    let radius = if mode == .Docked { 0.0 } else { floating_corner(view.side, 6.0) }
+    out.push(Region { rect: r, target: .Empty, color: .Some(theme.base_rgb), radius })
+    let layout = view.clone()
+    layout.toolbar = has_toolbar(view, snap.space)
+    header(mut out, layout, r, theme)
+    rows(mut out, layout, r, snap.space)
+    let cells = dock_cells(r, snap)
+    for cell in cells {
+        out.push(Region { target: cell.target, rect: cell.rect })
+        let .SpaceDot { space } = cell.target else { continue }
+        let color = if space == snap.space.id {
+            theme.accent_rgb
+        } else { tone(theme, true) }
+        let rect = cell.rect
+        let size = cell.diameter.min(rect.width)
+        let x = rect.x + (rect.width - size) / 2.0
+        out.push(Region {
+            target: cell.target, rect: box(x, rect.y + 16.0 - size / 2.0, size, size),
+            radius: size / 2.0, color: .Some(color), decoration: true
+        })
+    }
+    if mode == .Docked {
+        let rect = box(r.width - 4.0, 0.0, 8.0, r.height)
+        out.push(Region { rect, target: .SidebarDivider })
+    }
+}
+
+/// Page surfaces precede all trusted overlays, including enlarged split hit regions.
+pub fn scene(view: State, snap: session.Snapshot) -> Vec<Region> {
+    let out: Vec<Region> = []
+    let cards = card_rects(view, snap)
+    let p = snap.space
+    let mode = presentation(view.side, p.selected != .None).mode
+    let focus: Option<Rect> = .None
+    let paper: u32 = if p.theme.dark { 0x282828 } else { 0xffffff }
+    assert !cards.is_empty()
+    assert cards.len() <= 8
+    for i in 0..cards.len() {
+        let pane = session.PaneId { value: 0 }
+        if cards.len() > 1 {
+            pane = p.panes[i].id
+            if p.focused_pane == .Some(pane) { focus = .Some(cards[i]) }
+        }
+        out.push(Region {
+            rect: cards[i], target: .PageCard { pane }, radius: 6.0, color: .Some(paper)
+        })
+    }
+    for i in 1..cards.len() {
+        let a = cards[i - 1]
+        let gap = inset(view.side).max(6.0) + 8.0
+        let rect = if p.axis == .Horizontal {
+            box(a.x + a.width - 4.0, a.y, gap, a.height)
+        } else { box(a.x, a.y + a.height - 4.0, a.width, gap) }
+        out.push(Region { rect, target: .SplitDivider { index: i - 1 } })
+    }
+    if view.drag is .Some(drag) { highlight(mut out, cards, drag, snap) }
+    if view.peek != .None {
+        let x = if mode == .Docked { sidebar_edge(view.side.width, false) } else { 0.0 }
+        let area = box(x, 0.0, view.bounds.width - x, view.bounds.height)
+        let peek = peek_rect(area)
+        out.push(Region { rect: area, target: .PeekVeil, color: .Some(tone(p.theme, true)) })
+        out.push(Region { rect: peek, target: .PeekCard, color: .Some(paper), radius: 8.0 })
+        out.push(Region {
+            rect: box(peek.x, peek.y, peek.width, 32.0), target: .PeekCard,
+            color: .Some(p.theme.accent_rgb), radius: 8.0
+        })
+    }
+    sidebar(mut out, view, snap, mode)
+    if view.bar is .Some(bar) {
+        let results = choices(bar, snap)
+        let r = command_rect(view.bounds, focus, view.bounds.width.min(766.0))
+        let end = std.num.min(results.len(), bar.first + 5)
+        let count = end.saturating_sub(bar.first)
+        r.height = if count == 0 { 64.0 } else { 78.0 + count.to_f64() * 50.0 }
+        out.push(Region { rect: r, target: .CommandBar, radius: 12.0, color: .Some(paper) })
+        for i in bar.first..end {
+            let y = r.y + 70.0 + (i - bar.first).to_f64() * 50.0
+            let color: Option<u32> = if bar.selected == i {
+                .Some(p.theme.accent_rgb)
+            } else { .None }
+            out.push(Region {
+                rect: box(r.x+10.0, y, (r.width-20.0).max(0.0), 46.0),
+                target: .CommandRow { index: i }, color
+            })
+        }
+    }
+    out
+}
+
+/// Use the last covering region, ignoring decoration and clicks outside the window.
+pub fn hit_test(view: State, snap: session.Snapshot, x: f64, y: f64) -> HitTarget {
+    if !contains(view.bounds, x, y) { return .Empty }
+    let target: HitTarget = .Empty
+    for part in scene(view, snap) {
+        assert part.rect.width >= 0.0
+        assert part.rect.height >= 0.0
+        if !part.decoration && contains(part.rect, x, y) { target = part.target }
+    }
+    target
+}

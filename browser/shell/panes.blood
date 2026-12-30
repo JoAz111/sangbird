@@ -1,0 +1,206 @@
+/// CraCore SplitPaneLayout and SplitDropProposal in top-left coordinates.
+namespace shell
+
+@derive(Copy, Eq)
+pub enum Zone { Left, Right, Top, Bottom, Replace }
+@derive(Copy, Eq)
+pub struct Drag {
+    pub item: session.ItemId
+    pub revision: u64
+    pub zone: Zone = .Replace
+    pub target: Option<u64> = .None
+}
+
+/// A lone card uses the nearest edge. Existing panes reserve a central replacement zone.
+pub fn drop_zone(r: Rect, x: f64, y: f64, axis: session.Axis, lone: bool) -> Zone {
+    let left = x - r.x
+    let top = y - r.y
+    let right = r.width - left
+    let bottom = r.height - top
+    assert r.width >= 0.0
+    assert r.height >= 0.0
+    if lone {
+        if left.min(right) <= top.min(bottom) {
+            return if left <= right { .Left } else { .Right }
+        }
+        return if top <= bottom { .Top } else { .Bottom }
+    }
+    if axis == .Horizontal {
+        if left < r.width * 0.2 { return .Left }
+        if right < r.width * 0.2 { return .Right }
+        if top < r.height * 0.25 { return .Top }
+        if bottom < r.height * 0.25 { return .Bottom }
+    } else {
+        if top < r.height * 0.2 { return .Top }
+        if bottom < r.height * 0.2 { return .Bottom }
+        if left < r.width * 0.25 { return .Left }
+        if right < r.width * 0.25 { return .Right }
+    }
+    .Replace
+}
+
+/// Snap an adjacent pair near equality; stacked panes count the following gap toward 220.
+pub fn divider(length: f64, proposed: f64, vertical: bool) -> f64 {
+    let mid = length / 2.0
+    if mid < 220.0 || (mid - proposed).abs() < 12.0 { return mid }
+    let low = if vertical { 210.0 } else { 220.0 }
+    let value = proposed.max(low).min(length - 220.0)
+    assert value >= low
+    assert value <= length - 220.0
+    value
+}
+
+/// Retain adjusted divider positions only for the layout that produced them.
+@derive(Copy)
+pub struct Adjustment {
+    pub index: u64
+    pub position: f64
+    pub count: u64
+    pub space: session.SpaceId
+}
+
+/// Quantize the running cursor at device scale horizontally and whole points vertically.
+pub fn card_rects(view: State, snap: session.Snapshot) -> Vec<Rect> {
+    let p = snap.space
+    let mode = presentation(view.side, p.selected != .None)
+    let area = card(view.bounds, view.side, mode.mode)
+    let n = p.panes.len()
+    if n < 2 || p.focused_pane == .None { return [area] }
+    assert n <= 8
+    let vertical = p.axis == .Vertical
+    let length = if vertical { area.height } else { area.width }
+    let gap = inset(view.side).max(6.0)
+    let scale = if vertical { 1.0 } else { view.scale.max(1.0) }
+    let share = (length - (n - 1).to_f64() * gap).max(0.0) / n.to_f64()
+    let cursor = 0.0
+    let result: Vec<Rect> = []
+    for i in 0..n {
+        let size = share
+        if view.adjustment is .Some(change) {
+            if change.space == p.id && change.count == n {
+                let offset = change.index.to_f64() * (share + gap)
+                let first = divider(2.0 * share, change.position - offset, vertical)
+                if i == change.index { size = first }
+                if i == change.index + 1 { size = 2.0 * share - first }
+            }
+        }
+        let start = (cursor * scale).round() / scale
+        let end = if i + 1 == n { length } else { ((cursor + size) * scale).round() / scale }
+        let r = area
+        if vertical {
+            r.y += start
+            r.height = (end - start).max(0.0)
+        } else {
+            r.x += start
+            r.width = (end - start).max(0.0)
+        }
+        assert r.width >= 0.0
+        assert r.height >= 0.0
+        result.push(r)
+        cursor += size + gap
+    }
+    assert result.len() == n
+    result
+}
+
+/// Cra ShellView.swift:296 and PaneBar.swift:8 (MIT): splits always have bars.
+pub fn has_toolbar(view: State, p: session.Space) -> bool {
+    !view.side.fullscreen && (view.toolbar || (p.focused_pane.is_some() && p.panes.len() > 1))
+}
+
+/// The renderer and input router share this page viewport, below the trusted toolbar.
+pub fn panes(view: State, snap: session.Snapshot) -> Vec<Rect> {
+    let rects = card_rects(view, snap)
+    if has_toolbar(view, snap.space) {
+        for i in 0..rects.len() {
+            let inset = rects[i].height.min(32.0)
+            rects[i].y += inset
+            rects[i].height -= inset
+        }
+    }
+    rects
+}
+
+/// Keep a proposal local until release; stale drags cannot be committed.
+priv fn preview(mut view: State, snap: session.Snapshot, x: f64, y: f64) {
+    let .Some(drag) = view.drag else { return }
+    if drag.revision != snap.revision {
+        view.drag = .None
+        return
+    }
+    let proposal = drag
+    proposal.target = .None
+    let cards = panes(view, snap)
+    for i in 0..cards.len() {
+        if !contains(cards[i], x, y) { continue }
+        proposal.zone = drop_zone(cards[i], x, y, snap.space.axis, cards.len() == 1)
+        proposal.target = .Some(i)
+        break
+    }
+    assert proposal.item == drag.item
+    assert proposal.revision == snap.revision
+    view.drag = .Some(proposal)
+}
+
+/// Existing panes swap by index while their focus identity follows the pane.
+priv fn drop_action(drag: Drag, snap: session.Snapshot) -> Option<session.Action> {
+    let .Some(index) = drag.target else { return .None }
+    let p = snap.space
+    if drag.revision != snap.revision { return .None }
+    assert index < 8
+    assert p.panes.len() <= snap.pane_limit
+    for i in 0..p.panes.len() {
+        if p.panes[i].item == drag.item {
+            if i == index { return .None }
+            return .Some(.Swap { first: i, second: index })
+        }
+    }
+    if drag.zone == .Replace { return .Some(.Replace { item: drag.item, index }) }
+    if p.panes.len() >= snap.pane_limit { return .None }
+    let vertical = drag.zone == .Top || drag.zone == .Bottom
+    let axis: session.Axis = if vertical { .Vertical } else { .Horizontal }
+    if !p.panes.is_empty() && p.axis != axis { return .None }
+    let after = drag.zone == .Right || drag.zone == .Bottom
+    let slot = if after { index + 1 } else { index }
+    .Some(.Split { item: drag.item, axis, index: slot })
+}
+
+/// Commit one sidebar move; preserve the home URL by forwarding only identity and position.
+priv fn row_move(
+    drag: Drag, snap: session.Snapshot, target: session.ItemId
+) -> Option<session.Action> {
+    if drag.revision != snap.revision || drag.item == target { return .None }
+    let p = snap.space
+    let .Some(i) = session.find(p, drag.item) else { return .None }
+    let .Some(j) = session.find(p, target) else { return .None }
+    let into = p.items[j].kind == .Folder
+    if p.items[i].kind == .Today && into { return .None }
+    if !into && p.items[i].kind != p.items[j].kind { return .None }
+    let parent: Option<session.ItemId> = if into { .Some(target) } else { p.items[j].parent }
+    assert i != j
+    assert j < p.items.len()
+    .Some(.Move { item: drag.item, space: p.id, parent, index: j })
+}
+
+/// Highlight the proposed side without changing the source card or its hit target.
+priv fn highlight(mut out: Vec<Region>, cards: Vec<Rect>, drag: Drag, snap: session.Snapshot) {
+    let .Some(i) = drag.target else { return }
+    if i >= cards.len() { return }
+    let .Some(action) = drop_action(drag, snap) else { return }
+    let r = cards[i]
+    if action is .Split { item, axis, index } {
+        assert item == drag.item
+        assert index <= cards.len()
+        if axis == .Horizontal {
+            r.width /= 2.0
+            if drag.zone == .Right { r.x += r.width }
+        } else {
+            r.height /= 2.0
+            if drag.zone == .Bottom { r.y += r.height }
+        }
+    }
+    out.push(Region {
+        rect: r, color: .Some(snap.space.theme.accent_rgb), radius: 6.0,
+        decoration: true, target: .Empty
+    })
+}

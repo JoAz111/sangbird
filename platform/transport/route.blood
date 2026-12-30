@@ -1,0 +1,67 @@
+/// Numeric destination policy applied after resolution.
+namespace transport
+
+/// Check all answers before selecting a pinned address.
+pub fn loopback(answers: [std.sys.IpAddr]) -> bool {
+    if answers.len == 0 || answers.len > 16 { return false }
+    for ip in answers {
+        match ip {
+            .V4(v) => { if v.octets()[0] != 127 { return false } }
+            .V6(v) => { if v != std.sys.Ipv6Addr.LOCALHOST { return false } }
+        }
+    }
+    true
+}
+
+/// The adapter gets a numeric destination separately from the TLS reference identity.
+pub struct Target {
+    priv address: std.sys.IpAddr
+    priv host: str
+    priv port: u16
+    priv secure: bool
+    priv alpn: str
+    priv connect_ns: u64
+}
+
+pub fn Target.address(t: Target) -> std.sys.IpAddr { t.address }
+pub fn Target.host(t: Target) -> str { t.host.clone() }
+pub fn Target.port(t: Target) -> u16 { t.port }
+pub fn Target.secure(t: Target) -> bool { t.secure }
+pub fn Target.alpn(t: Target) -> str { t.alpn.clone() }
+/// Pending native handshakes use the same interval as the service owner.
+pub fn Target.connect_ns(t: Target) -> u64 { t.connect_ns }
+
+/// Reject controls, NUL and non-ASCII input before reaching any native string API.
+priv fn printable(value: str) -> bool {
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if b < 33 || b > 126 { return false }
+    }
+    true
+}
+
+/// Caller supplies a canonical ASCII host and an ordered comma-separated ALPN offer.
+pub fn open(host: str, port: u16, secure: bool, alpn: str) -> Stream
+    needs { Backend } fails { Failure } {
+    open_timed(host, port, secure, alpn, 5000000000)?
+}
+
+/// Only an authenticated connection can outlive the initial handshake budget.
+pub fn open_timed(host: str, port: u16, secure: bool, alpn: str, connect_ns: u64) -> Stream
+    needs { Backend } fails { Failure } {
+    if port == 0 || host.is_empty() || host.len() > 253 || alpn.len() > 255
+        || !printable(host) || !printable(alpn) || (!secure && !alpn.is_empty()) {
+        fail .Invalid
+    }
+    if !alpn.is_empty() {
+        for item in alpn.split(",") { if item.is_empty() { fail .Invalid } }
+    }
+    let answers = Backend.resolve(host)?
+    if answers.is_empty() { fail .Dns }
+    if !loopback(answers) { fail .Denied }
+    let target = Target {
+        address: answers[0], host: host.clone(), port, secure, alpn: alpn.clone(), connect_ns
+    }
+    let token = Backend.start(target)?
+    Stream { token, secure, alpn: alpn.clone() }
+}

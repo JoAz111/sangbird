@@ -1,0 +1,134 @@
+/// ECMA-262 §12: scan Div by default; the consuming grammar selects alternative goals.
+namespace syntax
+
+@derive(Copy, Eq)
+pub enum TokenKind {
+    Word, Private, Punct, Number, BigInt, String, RegExp, Head, Tail, Invalid, End,
+}
+@derive(Copy)
+pub struct Token {
+    kind: TokenKind = .Punct
+    code: Code = .Other
+    at: u64
+    end: u64 = 0
+    cooked: u64 = 0
+    valid_scalar: bool = true
+    id: u64 = 0
+    newline: bool = false
+    escaped: bool = false
+    legacy: bool = false
+    resume: bool = false
+}
+
+/// Read one nontrivia token with a grammar-selected goal.
+priv fn scan(s: [u16], mut i: u64, mut l: Tree, newline: bool, goal: Goal)
+    -> Token fails { Error } {
+    assert i < s.len()
+    assert goal != .TemplateTail || unit(s, i) == 125
+    let t = Token { at: i, newline }
+    let c = scalar(s, i)
+    let resume = goal == .TemplateTail
+    if c == 96 || resume {
+        t.kind = .Tail
+        quoted(s, mut i, mut t, true)?
+        t.resume = resume
+    } else if c == 34 || c == 39 {
+        t.kind = .String
+        quoted(s, mut i, mut t, false)?
+        if string_value(s, t.at, i) is .Some(value) {
+            if !value.is_empty() { t.cooked = decoded(mut l, value).id }
+        } else { t.valid_scalar = false }
+        if !t.escaped && i - t.at == 12 && starts(s, t.at + 1, "use strict") {
+            t.code = .Directive
+            t.id = decoded(mut l, "'use strict'").id
+        }
+    } else if goal == .RegExp {
+        t.kind = .RegExp
+        let program = pattern_literal(s, mut i)?
+        l.patterns.push(program)
+    } else if digit(c) < 10 || (c == 46 && digit(unit(s, i + 1)) < 10) {
+        t.kind = .Number
+        number(s, mut i, mut t)?
+    } else if c == 35 || c == 92 || ident(c, true) {
+        t.kind = .Word
+        if c == 35 {
+            t.kind = .Private
+            i += 1
+        }
+        scan_name(s, mut i, mut t, mut l)?
+    } else { punct(s, mut i, mut t)? }
+    assert i > t.at
+    assert i <= s.len()
+    t.end = i
+    t
+}
+
+@derive(Copy, Eq)
+priv enum Goal { Div, RegExp, TemplateTail }
+
+/// Script trivia includes Annex B HTML comments. Do not speculate past a slash or brace:
+/// the following units may belong to a pattern or template, including apparent comments.
+priv fn read_next(mut p: Parser) -> Token fails { Error } {
+    assert p.cursor <= p.source.len()
+    let i = p.cursor
+    let newline = skip(p.source, mut i, p.mode == .Module)?
+    if i == p.source.len() { return Token { kind: .End, at: i, end: i, newline: true } }
+    let t = scan(p.source, mut i, mut p.tree, newline, .Div)?
+    assert i > p.cursor
+    p.cursor = i
+    t
+}
+
+/// Delay lexical failure until grammar commits to this terminal.
+priv fn take(mut p: Parser) -> Token {
+    assert p.cursor <= p.source.len()
+    match try read_next(mut p) {
+        .Ok(tok) => tok
+        .Err(e) => {
+            assert e.at <= p.source.len()
+            p.lexical = e.reason
+            Token { kind: .Invalid, at: e.at, end: e.at }
+        }
+    }
+}
+
+/// Never speculate past an ambiguous terminal, including apparent comments in raw segments.
+priv fn refill(mut p: Parser) {
+    let t = p.current
+    assert t.at <= t.end
+    assert t.end <= p.source.len()
+    p.ready = !(t.kind is .End | .Invalid) && !(t.code is .Div | .DivAssign | .RBrace)
+    if p.ready { p.look = take(mut p) } else { p.look = t }
+}
+
+/// Only a consumer requesting tokens pays for the append-only log.
+priv fn advance(mut p: Parser) {
+    assert p.current.kind != .End
+    assert p.i <= p.source.len()
+    if p.keep { p.tree.tokens.push(p.current) }
+    p.prior = p.previous.code
+    p.previous = p.current
+    p.i += 1
+    if p.ready { p.current = p.look } else { p.current = take(mut p) }
+    refill(mut p)
+}
+
+/// Reinterpret the current ambiguous terminal before consuming its following code units.
+priv fn rescan(mut p: Parser, goal: Goal) fails { Error } {
+    let t = token(p, p.i)
+    assert t.kind == .Punct
+    assert !p.ready
+    let i = t.at
+    let replacement = scan(p.source, mut i, mut p.tree, t.newline, goal)?
+    p.current = replacement
+    p.cursor = i
+}
+
+test "template nesting and division after an expression" {
+    let s = std.utf16.utf8_to_utf16("`a$${/x/g.test(`a`)}b` / 1_000n")
+    let l = parse_with_tokens(s, .Script)?
+    assert l.tokens[0].kind == .Head
+    assert l.tokens[1].kind == .RegExp
+    assert l.tokens[l.tokens.len() - 4].kind == .Tail
+    assert l.tokens[l.tokens.len() - 2].kind == .BigInt
+}

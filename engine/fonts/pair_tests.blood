@@ -1,0 +1,31 @@
+/// OpenType pair records in isolation. GPOS first advance takes precedence over kern.
+namespace fonts
+
+test "legacy and GPOS pair adjustments" {
+    let face = parse(fixture())?
+    face.kern = [0,0,0,1, 0,0,0,20,0,1, 0,1,0,6,0,0,0,0, 0,1,0,0,255,226]
+    assert kerning(face,1,0) == -30
+    assert kerning(face,0,1) == 0
+    face.gpos = [
+        0,1,0,0,0,0,0,10,0,24,
+        0,1,107,101,114,110,0,8,0,0,0,1,0,0,
+        0,1,0,4, 0,2,0,0,0,1,0,8,
+        0,1,0,12,0,4,0,0,0,1,0,18,
+        0,1,0,1,0,1, 0,1,0,0,255,196,
+    ]
+    assert kerning(face,1,0) == -60
+    assert kerning(face,0,1) == 0
+}
+
+test "PairPos classes and coverage ranges" {
+    let data: Vec<u8> = [
+        0,2,0,24,0,4,0,0,0,34,0,42,0,2,0,2,
+        0,0,0,0,0,0,255,246,
+        0,2,0,1,0,1,0,3,0,0,
+        0,1,0,1,0,1,0,1,
+        0,2,0,1,0,2,0,5,0,1,
+    ]
+    assert pair(data,0,1,2)? == .Some(-10)
+    assert pair(data,0,1,6)? == .Some(0)
+    assert pair(data,0,4,2)?.is_none()
+}

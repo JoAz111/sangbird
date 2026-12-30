@@ -1,0 +1,6 @@
+/// Pure ECMAScript pattern compiler and UTF-16 matcher.
+Package {
+    name: "regexp"
+    version: "0.0.1"
+    caps: []
+}

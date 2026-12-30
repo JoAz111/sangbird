@@ -1,0 +1,347 @@
+/// Script and Module goals. Strict script mode avoids inserting text before a hashbang.
+namespace syntax
+
+@derive(Copy, Eq)
+pub enum Mode { Script, Strict, Module }
+pub struct Error { at: u64, reason: str }
+@derive(Copy, Eq)
+pub enum Kind {
+    Program, Block, Empty, Statement, If, While, Do, For, Break, Continue, Return, Throw,
+    Switch, Case, Try, Catch, With, Label, Debugger, Import, Export, Specifier,
+    Declaration, Declarator, Function, Arrow, Parameters, Class, Method, Field, StaticBlock,
+    Identifier, Private, Literal, Key, Computed, This, Super, Meta, DynamicImport,
+    Array, Object, Property, Spread, Hole, Group, Unary, Update, Binary, Conditional, Assign,
+    Call, New, Member, Template, Segment, Yield, Await,
+}
+
+pub const STRICT: u64 = 1
+pub const DECLARED: u64 = 2
+pub const ASYNC: u64 = 4
+pub const GENERATOR: u64 = 8
+pub const STATIC: u64 = 16
+pub const GETTER: u64 = 32
+pub const SETTER: u64 = 64
+pub const DERIVED: u64 = 128
+pub const OPTIONAL: u64 = 256
+pub const POSTFIX: u64 = 512
+pub const PATTERN: u64 = 1024
+pub const SHORTHAND: u64 = 2048
+pub const CONSTRUCTOR: u64 = 4096
+pub const NONE: u64 = std.u64.MAX
+
+pub const NO_ID: u32 = std.u32.MAX
+
+@derive(Copy)
+pub struct Node {
+    kind: Kind
+    token: u32
+    at: u32
+    end: u32
+    first: u32
+    name: u32
+    code: Code
+    after: Code
+    token_kind: TokenKind
+    escaped: bool
+    count: u32
+    flags: u64 = 0
+    scope: u32 = 0
+    extra: u32 = 0
+    binding: u32 = NO_ID
+    storage: Storage = .None
+    role: Role = .Read
+    parent: u32 = NO_ID
+    past: u32
+}
+
+pub struct Tree {
+    root: u64 = 0
+    names: Vec<str> = initial_names()
+    ids: Index = Index {}
+    tokens: Vec<Token> = []
+    patterns: Vec<regexp.Program> = []
+    nodes: Vec<Node> = []
+    edges: Vec<u32> = []
+    details: Vec<Detail> = [Detail {}]
+    scopes: Vec<Scope> = []
+    bindings: Vec<Binding> = []
+}
+
+@derive(Copy)
+priv struct Context {
+    strict: bool = false
+    async_fn: bool = false
+    generator: bool = false
+    params: bool = false
+    function: bool = false
+    derived: bool = false
+    method: bool = false
+    super_call: bool = false
+    new_target: bool = false
+    field: bool = false
+    static_await: bool = false
+    loops: u64 = 0
+    switches: u64 = 0
+    label_base: u64 = 0
+}
+
+@derive(Copy)
+priv enum Task {
+    Wrap { kind: Kind, mark: u64, token: Stamp, begin: u64, flags: u64 }
+    Restore { ctx: Context }
+    Cover { start: Stamp, open: Stamp, mark: u64, async_fn: bool, arrow: bool },
+    NewArgs, Round, Square, Curly, Colon, Semi, Asi, Else, DoEnd, TryEnd, Finally, PopLabel,
+    Statements { root: bool }, Statement { single: bool }, Block, Condition,
+    ForNext { async_for: bool }, ForUpdate, SwitchStart, OptionalSemi,
+    Cases { seen: bool }, Decl { header: bool }, DeclMore { header: bool },
+    Expr { rank: u64, no_in: bool }, More { rank: u64, no_in: bool },
+    Items { kind: Kind, after: bool }, AfterKey { class: bool, flags: u64, start: Stamp },
+    FunctionBody { arrow: bool, flags: u64 }, ClassBody, TemplateMore { tagged: bool },
+}
+
+priv struct Parser {
+    tree: Tree
+    source: Vec<u16>
+    cursor: u64 = 0
+    keep: bool
+    check_private: bool = false
+    prior: Code = .Other
+    previous: Token = Token { at: 0 }
+    current: Token = Token { at: 0 }
+    look: Token = Token { at: 0 }
+    ready: bool = false
+    lexical: str = ""
+    mode: Mode
+    ctx: Context
+    i: u64 = 0
+    jobs: Vec<Task> = []
+    values: Vec<u64> = []
+    block_depth: u64 = 0
+    labels: Vec<LabelEntry> = []
+    label_heads: Vec<u64> = []
+}
+
+/// Only the current terminal, one lookahead and the previous boundary are live.
+priv fn token(p: Parser, i: u64) -> Token {
+    assert i <= p.i + 1
+    assert i + 1 >= p.i
+    if i == p.i { p.current } else if i < p.i { p.previous } else { p.look }
+}
+
+/// The parser compares codes, never allocating a spelling for lookahead.
+priv fn word(p: Parser, i: u64) -> Code { token(p, i).code }
+
+/// Read the current token spelling without advancing.
+priv fn here(p: Parser) -> Code { word(p, p.i) }
+
+/// Anchor a diagnostic at the current lookahead.
+priv fn error(p: Parser, why: str) -> Error {
+    assert p.i <= p.source.len()
+    let t = token(p, p.i)
+    assert t.at <= t.end
+    if t.kind == .Invalid { return Error { at: t.at, reason: p.lexical.clone() } }
+    Error { at: t.at, reason: why.clone() }
+}
+
+/// Consume an exact unescaped terminal if present.
+priv fn eat(mut p: Parser, text: Code) -> bool {
+    if here(p) != text || token(p, p.i).escaped { return false }
+    advance(mut p)
+    true
+}
+
+/// Require a grammar terminal and advance or report its expected spelling.
+priv fn need(mut p: Parser, text: Code) fails { Error } {
+    assert text != .Other
+    if !eat(mut p, text) { fail error(p, "expected terminal") }
+    assert p.i <= p.source.len()
+}
+
+/// Reduce a contiguous suffix of completed children into one immutable adjacency range.
+priv fn reduce(mut p: Parser, kind: Kind, mark: u64, op: Stamp, begin: u64, flags: u64) {
+    if kind is .Class | .Private { p.check_private = true }
+    let first = p.tree.edges.len()
+    assert mark <= p.values.len()
+    assert op.index.to_u64() <= p.i
+    for i in mark..p.values.len() {
+        p.tree.nodes[p.values[i]].parent = p.tree.nodes.len().to_u32()
+        p.tree.edges.push(p.values[i].to_u32())
+    }
+    p.values.truncate(mark)
+    let end = if p.i == 0 { begin } else { std.num.max(begin, token(p, p.i - 1).end) }
+    p.values.push(p.tree.nodes.len())
+    let extra: u32 = 0
+    if kind == .Literal && op.kind == .RegExp {
+        extra = p.tree.details.len().to_u32()
+        p.tree.details.push(Detail { pattern: p.tree.patterns.len() - 1 })
+    }
+    p.tree.nodes.push(Node {
+        kind, extra, token: op.index, at: begin.to_u32(), end: end.to_u32(), first: first.to_u32(),
+        past: p.i.to_u32(), count: (p.tree.edges.len() - first).to_u32(), code: op.code,
+        token_kind: op.kind,
+        name: op.name, escaped: op.escaped, after: if kind == .Export { op.after } else { here(p) },
+        flags: flags | (if p.ctx.strict { STRICT } else { 0 }),
+    })
+}
+
+/// Schedule reduction, optionally including a previously parsed left operand.
+priv fn wrap(mut p: Parser, kind: Kind, left: bool, flags: u64) {
+    assert !left || !p.values.is_empty()
+    let mark = p.values.len() - (if left { 1u64 } else { 0u64 })
+    let begin = if left { p.tree.nodes[p.values[mark]].at.to_u64() } else { token(p, p.i).at }
+    assert p.i <= p.source.len()
+    assert begin <= token(p, p.i).at
+    let token = stamp(p)
+    p.jobs.push(.Wrap { kind, mark, token, begin, flags })
+}
+
+/// Reduce one token after applying strict literal restrictions.
+priv fn leaf(mut p: Parser, kind: Kind) fails { Error } {
+    let i = stamp(p)
+    let t = p.current
+    if t.kind == .End { fail error(p, "unexpected EOF") }
+    if t.legacy && p.ctx.strict && !(t.kind is .Head | .Tail) { fail error(p, "legacy") }
+    advance(mut p)
+    let mark = p.values.len()
+    reduce(mut p, kind, mark, i, t.at, 0)
+    assert p.i <= p.source.len()
+    assert p.values.len() == mark + 1
+}
+
+/// Copy the most recently completed production.
+priv fn top(p: Parser) -> Node {
+    assert !p.values.is_empty()
+    let id = p.values[p.values.len() - 1]
+    assert id < p.tree.nodes.len()
+    p.tree.nodes[id]
+}
+
+/// Represent an omitted grammar component with a zero-width node.
+priv fn empty(mut p: Parser) {
+    let mark = p.values.len()
+    let i = stamp(p)
+    let at = p.current.at
+    reduce(mut p, .Empty, mark, i, at, 0)
+    assert top(p).count == 0
+    assert top(p).end.to_u64() == at
+}
+
+/// Dispatch one continuation without recursive descent.
+priv fn job(mut p: Parser, task: Task) fails { Error } {
+    assert p.i <= p.source.len()
+    assert p.ctx.label_base <= p.labels.len()
+    match task {
+        .Wrap { kind, mark, token, begin, flags } => reduce(mut p, kind, mark, token, begin, flags)
+        .Restore { ctx } => p.ctx = ctx
+        .NewArgs => if eat(mut p, .LParen) { p.jobs.push(.Items { kind: .New, after: false }) }
+        .Round => need(mut p, .RParen)?
+        .Square => need(mut p, .RBracket)?
+        .Curly => need(mut p, .RBrace)?
+        .Colon => need(mut p, .Colon)?
+        .Semi => need(mut p, .Semi)?
+        .Asi => semi(mut p)?
+        .Expr { rank, no_in } => prefix(mut p, rank, no_in)?
+        .More { rank, no_in } => more(mut p, rank, no_in)?
+        .Items { kind, after } => items(mut p, kind, after)?
+        .AfterKey { class, flags, start } => after_key(mut p, class, flags, start)?
+        .Cover { start, open, mark, async_fn, arrow } => {
+            cover_end(mut p, start, open, mark, async_fn, arrow)?
+        }
+        .FunctionBody { arrow, flags } => body(mut p, arrow, flags)?
+        .ClassBody => class_body(mut p)?
+        .TemplateMore { tagged } => {
+            if here(p) != .RBrace { fail error(p, "template tail") }
+            rescan(mut p, .TemplateTail)?
+            template(mut p, tagged)?
+        }
+        _ => control(mut p, task)?
+    }
+}
+
+/// Parse and resolve one UTF-16 goal; errors carry source offsets in code units.
+pub fn parse(source: [u16], mode: Mode) -> Tree fails { Error } {
+    parse_goal(source, mode, false)?
+}
+
+/// Request the complete token log for consumers that need verbatim terminal boundaries.
+pub fn parse_with_tokens(source: [u16], mode: Mode) -> Tree fails { Error } {
+    parse_goal(source, mode, true)?
+}
+
+/// Both consumer modes share the same scanner, parser and semantic passes.
+priv fn parse_goal(source: [u16], mode: Mode, keep: bool) -> Tree fails { Error } {
+    if source.len() > 8388608 { fail Error { at: 0, reason: "limit" } }
+    let ctx = Context { strict: mode != .Script, async_fn: mode == .Module }
+    let p = Parser { tree: Tree {}, mode, ctx, keep, source: std.slice.to_vec(source) }
+    let estimate = std.num.min(source.len() / 7, 524288u64)
+    p.tree.nodes.reserve(estimate)
+    p.tree.edges.reserve(estimate)
+    p.current = take(mut p)
+    refill(mut p)
+    wrap(mut p, .Program, false, 0)
+    directives(mut p, NONE)?
+    p.jobs.push(.Statements { root: true })
+    // Each token schedules a bounded number of reductions, continuations and empty productions.
+    for _ in 0..(32 * source.len() + 8) {
+        let task = p.jobs.pop() ?? break
+        if token(p, p.i).kind == .Invalid { fail error(p, "lexical error") }
+        job(mut p, task)?
+    }
+    if !p.jobs.is_empty() { fail error(p, "limit") }
+    if token(p, p.i).kind != .End { fail error(p, "trailing input") }
+    assert p.values.len() == 1
+    p.tree.root = p.values[0]
+    assert p.tree.nodes[p.tree.root].kind == .Program
+    early(mut p.tree)?
+    if p.check_private { private_names(mut p.tree)? }
+    analyze(mut p.tree, mode)?
+    assert p.tree.nodes.len() == p.tree.edges.len() + 1
+    if keep { p.tree.tokens.push(p.current) }
+    assert !keep || p.tree.tokens.len() == p.i + 1
+    assert p.current.at == source.len()
+    assert p.labels.is_empty()
+    assert p.block_depth == 0
+    p.tree.ids = Index {}
+    p.tree
+}
+
+test "simple expressions and a declaration" {
+    let t = parse(std.utf16.utf8_to_utf16("const answer = 42;"), .Script)?
+    assert t.nodes[t.root].count == 1
+}
+
+/// Small terminal payload held by pending jobs instead of retaining all consumed tokens.
+@derive(Copy)
+priv struct Stamp {
+    index: u32
+    at: u32
+    end: u32
+    name: u32
+    kind: TokenKind
+    code: Code
+    after: Code = .Other
+    escaped: bool = false
+}
+
+/// All ordinals fit because every non-EOF token consumes at least one of 2^23 source units.
+priv fn stamp(p: Parser) -> Stamp {
+    let t = p.current
+    assert p.i <= p.source.len()
+    assert t.id < p.tree.names.len()
+    let name = if t.kind == .String { t.cooked } else { t.id }
+    Stamp {
+        index: p.i.to_u32(), at: t.at.to_u32(), end: t.end.to_u32(), name: name.to_u32(),
+        kind: t.kind, code: t.code, escaped: t.escaped, after: p.look.code,
+    }
+}
+
+/// Cold operands exist only on private names and nonlocal captures. Row zero denotes neither.
+@derive(Copy)
+pub struct Detail { private_key: u64 = NONE, hops: u64 = 0, pattern: u64 = NONE }
+
+/// Access the sparse fields without interpreting the reserved zero index.
+pub fn detail(t: Tree, n: Node) -> Detail {
+    assert n.extra.to_u64() < t.details.len()
+    assert n.extra == 0 || (n.kind is .Private | .Literal) || n.storage == .Captured
+    t.details[n.extra.to_u64()]
+}

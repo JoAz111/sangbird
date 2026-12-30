@@ -1,0 +1,74 @@
+/// HTML dfb63a41 source:148418–148458 and 152089. Resolve the location after any script.
+namespace web_html
+
+priv fn table_mode(p: Parser) -> bool {
+    p.mode == .InTable || p.mode == .InTableBody || p.mode == .InRow
+}
+
+/// A moved table may have a different parent or none at all.
+priv fn location(p: Parser, doc: dom.Document, current: u64) -> (u64, Option<u64>) {
+    assert current < doc.nodes.len()
+    if !table_mode(p) || !among(doc.nodes[current].tag, "table tbody tfoot thead tr") {
+        return (doc.contents.lookup(current) ?? current, .None)
+    }
+    assert !p.open.is_empty()
+    for offset in 0..p.open.len() {
+        let i = p.open.len() - offset - 1
+        let id = p.open[i]
+        if doc.nodes[id].tag == "template" { return (doc.contents.lookup(id) ?? id, .None) }
+        if doc.nodes[id].tag != "table" { continue }
+        if doc.nodes[id].parent is .Some(owner) { return (owner, .Some(id)) }
+        if i > 0 { return (p.open[i - 1], .None) }
+    }
+    (p.open[0], .None)
+}
+
+/// Character runs are already buffered through the next token. Keep all-space runs in tables.
+priv fn append_run(mut p: Parser, mut doc: dom.Document, text: str) fails { Invalid, dom.Invalid } {
+    let foster = false
+    if table_mode(p) {
+        for b in std.bytes.of_str(text) {
+            if !space(b) {
+                foster = true
+                break
+            }
+        }
+    }
+    if foster || p.raw == "plaintext" || p.mode == .InBody || p.mode == .InCell ||
+        p.mode == .InCaption ||
+        p.mode == .InTemplate || p.mode == .AfterBody || p.mode == .AfterAfterBody {
+        reconstruct(mut p, mut doc)?
+    }
+    assert !p.open.is_empty()
+    let current = p.open[p.open.len() - 1]
+    let tail: Option<u64> = .None
+    let target = doc.contents.lookup(current) ?? current
+    let (owner, before) = if foster { location(p, doc, current) } else { (target, tail) }
+    let prev = doc.nodes[owner].last_child
+    if before is .Some(b) { prev = doc.nodes[b].prev_sibling }
+    if prev is .Some(id) {
+        assert doc.nodes[id].parent == .Some(owner)
+        if doc.nodes[id].tag == "#text" {
+            dom.append_data(mut doc, id, text)?
+            return
+        }
+    }
+    let id = dom.insert(mut doc, .Some(owner), "#text", text)?
+    if before.is_some() { let _ = dom.insert_before(mut doc, owner, id, before)? }
+}
+
+/// Clear intervening fostered elements before inserting structural table tokens.
+priv fn clear_table_context(mut p: Parser, doc: dom.Document, name: str) {
+    assert table_mode(p)
+    let stop = "table template html"
+    if p.mode == .InRow && among(name, "td th") { stop = "tr template html" }
+    else if p.mode == .InTableBody && among(name, "td th tr") {
+        stop = "tbody thead tfoot template html"
+    }
+    for _ in 0..p.open.len() {
+        let id = parent(p) ?? break
+        if among(doc.nodes[id].tag, stop) { break }
+        pop(mut p)
+    }
+    assert !p.open.is_empty()
+}

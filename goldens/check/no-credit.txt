@@ -1,0 +1,2 @@
+commit message
+Point CLAUDE.md at the rules

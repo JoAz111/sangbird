@@ -1,0 +1,265 @@
+/// CraCore SidebarWidthTests, including issue 2476.
+namespace shell
+
+test "only a swipe keeps the fractional edge" {
+    assert sidebar_edge(164.0, false) == 164.0
+    assert sidebar_edge(200.0, false) == 200.0
+    assert sidebar_edge(163.0, false) == 164.0
+    assert sidebar_edge(0.0, false) == 164.0
+    assert sidebar_edge(500.0, false) == 500.0
+    assert sidebar_edge(501.0, false) == 500.0
+    assert sidebar_edge(328.0, false) == 328.0
+    assert sidebar_edge(281.609375, false) == 282.0
+    assert sidebar_edge(281.4, false) == 281.0
+    assert sidebar_edge(322.2265625, true) == 322.2265625
+}
+
+/// Verify coordinates against measured constants without using the placement functions.
+priv fn check_rect(r: Rect, x: f64, y: f64, width: f64, height: f64) {
+    assert r.x == x
+    assert r.y == y
+    assert r.width == width
+    assert r.height == height
+}
+
+/// All shell flows route to the same synthetic window.
+priv fn blank() -> session.Session {
+    let profile = session.Profile { id: session.ProfileId { value: 1 } }
+    session.start(session.WindowId { value: 1 }, profile, false)
+}
+
+/// Reproject after each commit, as the host would before the next sample.
+priv fn current(s: session.Session) -> session.Snapshot {
+    session.snapshot(s, session.WindowId { value: 1 })
+}
+
+/// Session setup bypasses command ranking so geometry inputs remain independent.
+priv fn send(mut s: session.Session, action: session.Action) {
+    let snap = current(s)
+    let intent = session.Intent {
+        window: snap.window, revision: snap.revision, action: action.clone(), now_ms: 0
+    }
+    assert session.apply(mut s, intent) == .Applied
+}
+
+/// A new Today tab is selected on creation.
+priv fn open_page(mut s: session.Session, url: str) -> session.ItemId {
+    send(mut s, .Open { kind: .Today, title: "", url: url.clone(), source: .None, little: false })
+    current(s).space.items[0].id
+}
+
+test "docs shell 1440 by 900 page sidebar command and split oracles" {
+    let s = blank()
+    let a = open_page(mut s, "a")
+    let _ = open_page(mut s, "b")
+    let snap = current(s)
+    let view = State { bounds: Rect { width: 1440.0, height: 900.0 } }
+    check_rect(scene(view, snap)[0].rect, 328.0, 10.0, 1102.0, 880.0)
+    assert hit_test(view, snap, 323.9, 50.0) != .SidebarDivider
+    assert hit_test(view, snap, 324.0, 50.0) == .SidebarDivider
+    view.side.visible = false
+    check_rect(scene(view, snap)[0].rect, 10.0, 10.0, 1420.0, 880.0)
+    view.side.floating = true
+    let parts = scene(view, snap)
+    check_rect(parts[0].rect, 10.0, 10.0, 1420.0, 880.0)
+    check_rect(parts[1].rect, 5.0, 5.0, 328.0, 890.0)
+    assert parts[1].radius == 12.0
+    let bar = command_rect(view.bounds, .None, 766.0)
+    check_rect(bar, 337.0, 281.5, 766.0, 328.5)
+    assert pixel(bar.y, 2.0) == 563
+    view.side = Sidebar {}
+    send(mut s, .Split { item: a, axis: .Horizontal, index: 1 })
+    let cards = card_rects(view, current(s))
+    check_rect(cards[0], 328.0, 10.0, 546.0, 880.0)
+    check_rect(cards[1], 884.0, 10.0, 546.0, 880.0)
+    assert hit_test(view, current(s), 870.0, 60.0) == .SplitDivider { index: 0 }
+}
+
+test "SidebarPresentation blank hold preview fullscreen and explicit hide" {
+    let side = Sidebar { visible: false }
+    assert presentation(side, false).mode == .HeldOpen
+    assert !presentation(side, false).may_retract
+    assert presentation(side, true).mode == .Hidden
+    assert presentation(side, true).may_retract
+    side.home_fills = true
+    assert presentation(side, false).mode == .Hidden
+    side.home_fills = false
+    side.folder_preview = true
+    assert !presentation(side, true).may_retract
+    toggle(mut side, false)
+    assert presentation(side, false).mode == .Docked
+    toggle(mut side, false)
+    assert presentation(side, false).mode == .Hidden
+    side.visible = true
+    side.fullscreen = true
+    assert presentation(side, true).mode == .Hidden
+    toggle(mut side, true)
+    assert side.visible
+    assert side.floating
+    toggle(mut side, true)
+    assert !side.floating
+}
+
+test "FloatingSidebarGeometry strip edges dwell slack and concentric corners" {
+    let side = Sidebar { visible: false }
+    let bounds = Rect { width: 1400.0, height: 880.0 }
+    assert reveal_strip(side, 880.0, 10.0, 90.0)
+    assert !reveal_strip(side, 880.0, 10.1, 90.0)
+    assert reveal_strip(side, 880.0, -4.0, 90.0)
+    assert !reveal_strip(side, 880.0, -4.1, 90.0)
+    hover(mut side, bounds, true, 0.0, 90.0, 10, false)
+    hover(mut side, bounds, true, 0.0, 90.0, 109, false)
+    assert !side.floating
+    hover(mut side, bounds, true, 0.0, 90.0, 110, false)
+    assert side.floating
+    hover(mut side, bounds, true, 409.0, 90.0, 111, false)
+    assert side.floating
+    hover(mut side, bounds, true, 409.1, 90.0, 112, false)
+    assert !side.floating
+    side.margin = 6.0
+    assert floating_corner(side, 6.0) == 9.0
+    side.margin = 0.0
+    assert rest(side) == 1.0
+    assert floating_corner(side, 6.0) == 6.0
+    side.fullscreen = true
+    assert reveal_strip(side, 880.0, 5.0, 90.0)
+    assert !reveal_strip(side, 880.0, 5.1, 90.0)
+    assert !reveal_strip(side, 880.0, 2.0, -0.1)
+    assert !reveal_strip(side, 880.0, 2.0, 880.1)
+}
+
+test "CommandBarPlacement follows midpoint clamps over a split and centers in small windows" {
+    let window = Rect { width: 1204.0, height: 520.0 }
+    assert command_rect(window, .None, 766.0).y == 91.5
+    window.height = 684.0
+    assert command_rect(window, .None, 766.0).y == 173.5
+    window.height = 840.0
+    window.x = 100.0
+    let left = box(328.0, 9.0, 477.0, 741.0)
+    let right = box(815.0, 9.0, 477.0, 741.0)
+    assert command_rect(window, .Some(left), 766.0).x == 183.5
+    assert command_rect(window, .Some(right), 766.0).x == 458.0
+    let small = Rect { width: 700.0, height: 450.0 }
+    check_rect(command_rect(small, .Some(right), 620.0), 40.0, 56.5, 620.0, 328.5)
+}
+
+test "PeekLayout cardMatchesArc and SplitPaneLayout equalPanesShareTheContent" {
+    check_rect(peek_rect(box(347.0, 0.0, 1381.0, 1084.0)), 485.0, 12.0, 1105.0, 1060.0)
+    let s = blank()
+    let a = open_page(mut s, "a")
+    let _ = open_page(mut s, "b")
+    send(mut s, .Split { item: a, axis: .Horizontal, index: 1 })
+    let view = State { bounds: Rect { width: 1728.0, height: 1084.0 } }
+    view.side.visible = false
+    let cards = panes(view, current(s))
+    assert cards[0].width == 849.0
+    assert cards[1].width == 849.0
+    assert divider(1698.0, 20.0, false) == 220.0
+    assert divider(1698.0, 860.0, false) == 849.0
+    assert divider(1698.0, 861.0, false) == 861.0
+    assert divider(410.0, 10.0, false) == 205.0
+}
+
+test "paint_chrome validates exact rounded card bands and tiled 1440 window" {
+    let s = blank()
+    let view = State { bounds: Rect { width: 1200.0, height: 800.0 } }
+    let frame = paint_chrome(view, current(s))?
+    display.validate(frame)?
+    assert frame.fills[0] == display.Fill {
+        x: 328, y: 16, width: 862, height: 768, color: 0xffffff
+    }
+    assert frame.fills[1].y == 10
+    assert frame.fills[2].y == 789
+    view.bounds = Rect { width: 1440.0, height: 900.0 }
+    for i in 0..2 {
+        let tile = Tile { y: i * 450, width: 1440, height: 450 }
+        let part = paint_tile(view, current(s), tile)?
+        display.validate(part)?
+        assert part.fills[0].x == 328
+        assert part.fills[0].width == 1102
+        assert part.fills[0].height == 434
+    }
+}
+
+test "FavoritesLayout columnsByCountMatchArc and half point packing" {
+    let wide: Vec<u64> = [1, 2, 3, 4, 3, 3, 4, 4, 3]
+    let narrow: Vec<u64> = [1, 2, 3, 2, 3, 3, 3, 3, 3]
+    for i in 0..9 {
+        assert columns(331.0, i + 1) == wide[i]
+        assert columns(214.0, i + 1) == wide[i]
+        assert columns(184.0, i + 1) == narrow[i]
+        assert columns(84.0, i + 1) == 1
+    }
+    let view = State { bounds: Rect { width: 1000.0, height: 700.0 } }
+    view.side.width = 347.0
+    let s = blank()
+    for i in 0..4 {
+        send(mut s, .Open {
+            kind: .Favorite, url: "fav$i", title: "", source: .None, little: false
+        })
+    }
+    let tiles: Vec<Rect> = []
+    for part in scene(view, current(s)) {
+        if part.decoration { continue }
+        if part.target is .FavoriteTile { item } {
+            assert item.value > 0
+            tiles.push(part.rect)
+        }
+    }
+    assert tiles.len() == 4
+    check_rect(tiles[1], 93.0, 96.0, 76.75, 47.0)
+    check_rect(tiles[3], 262.5, 96.0, 76.75, 47.0)
+    let frame = paint_chrome(view, current(s))?
+    display.validate(frame)?
+    assert frame.revision == 4
+}
+
+test "stackedPanesShareAnOddHeightInWholePoints and divider hit extends four points" {
+    let s = blank()
+    let a = open_page(mut s, "a")
+    let _ = open_page(mut s, "b")
+    send(mut s, .Split { item: a, axis: .Vertical, index: 1 })
+    let view = State { bounds: Rect { width: 849.0, height: 849.0 }, scale: 2.0 }
+    view.side.visible = false
+    let cards = card_rects(view, current(s))
+    check_rect(cards[0], 10.0, 10.0, 829.0, 410.0)
+    check_rect(cards[1], 10.0, 430.0, 829.0, 409.0)
+    assert hit_test(view, current(s), 100.0, 416.0) == .SplitDivider { index: 0 }
+    assert hit_test(view, current(s), 100.0, 433.9) == .SplitDivider { index: 0 }
+    assert hit_test(view, current(s), 100.0, 434.0) != .SplitDivider { index: 0 }
+}
+
+test "two times command top and hidden card survive physical tile clipping" {
+    let view = State { bounds: Rect { width: 1440.0, height: 900.0 }, scale: 2.0 }
+    let s = blank()
+    let _ = open_page(mut s, "a")
+    assert !sample(mut view, mut s, .KeyPress { key: .CmdS })
+    assert !sample(mut view, mut s, .KeyPress { key: .CmdT })
+    let snap = current(s)
+    let found = false
+    for y in 0..3 {
+        for x in 0..2 {
+            let tile = Tile { x: x * 1440, y: y * 600, width: 1440, height: 600 }
+            let frame = paint_tile(view, snap, tile)?
+            display.validate(frame)?
+            assert frame.revision == snap.revision
+            if x == 0 && y == 0 {
+                assert frame.fills[0].x == 20
+                assert frame.fills[0].y == 32
+                for fill in frame.fills {
+                    if fill.y == 563 && fill.x >= 674 { found = true }
+                }
+            }
+        }
+    }
+    assert found
+}
+
+test "SidebarTones dark white and light black overlays are precomposed" {
+    let dark = session.Theme { base_rgb: 0, dark: true }
+    let light = session.Theme { base_rgb: 0xffffff }
+    assert tone(dark, false) == 0x181818
+    assert tone(dark, true) == 0x252525
+    assert tone(light, false) == 0xf4f4f4
+    assert tone(light, true) == 0xe8e8e8
+}

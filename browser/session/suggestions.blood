@@ -1,0 +1,43 @@
+/// Cra d0fc6914 CommandBarProfileScope and SuggestionEngine (MIT, see NOTICE.md).
+namespace session
+
+/// Project only the active profile's other spaces while building a command index.
+pub fn other_spaces(s: Session) -> Vec<Space> {
+    let result: Vec<Space> = []
+    let current = s.spaces[s.active]
+    for p in s.spaces {
+        if p.id != current.id && p.profile == current.profile { result.push(p.clone()) }
+    }
+    result
+}
+
+/// Resolve stable identities again at commit. Reveal ancestors without toggling an open folder.
+priv fn reveal(mut s: Session, item: ItemId, now: u64) -> bool {
+    let profile = s.spaces[s.active].profile
+    let rev = s.revision
+    for a in 0..s.spaces.len() {
+        if s.spaces[a].profile != profile { continue }
+        for i in 0..s.spaces[a].items.len() {
+            if s.spaces[a].items[i].id != item { continue }
+            if profile.is_private && s.spaces[a].items[i].archived != 0 { return false }
+            s.active = a
+            let parent = s.spaces[a].items[i].parent
+            // A validated forest has fewer ancestors than items.
+            for _ in 0..s.spaces[a].items.len() {
+                let .Some(id) = parent else { break }
+                let j = find(s.spaces[a], id) ?? return false
+                s.spaces[a].items[j].expanded = true
+                parent = s.spaces[a].items[j].parent
+            }
+            if s.spaces[a].items[i].kind == .Folder {
+                s.spaces[a].items[i].expanded = true
+            } else {
+                s.spaces[a].items[i].archived = 0
+                s.spaces[a].items[i].archived_ms = 0
+                focus(mut s.spaces[a], i, rev, now)
+            }
+            return true
+        }
+    }
+    false
+}

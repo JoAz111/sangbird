@@ -1,0 +1,41 @@
+/// Validate before allocating or adding renderer-supplied coordinates.
+namespace display
+
+test "text descriptions quote data and reject invalid sizes and aggregate bytes" {
+    let f = Frame { width: 1, height: 1 }
+    f.text_runs.push(TextRun { x: 1, y: 0, color: 0, font_size: 8, text: "\"\n" })
+    assert describe(f)? == "canvas 1x1 #ffffff\ntext 1,0 8 #000000 \"\\\"\\n\"\n"
+    for size in [0u64, FONT_PX_MAX + 1] {
+        f.text_runs[0].font_size = size
+        assert (try validate(f)) is .Err(Invalid { .. })
+    }
+    f.text_runs[0].font_size = FONT_PX_MAX
+    let full = ""
+    for _ in 0..TEXT_BYTES_MAX { full.push("a") }
+    f.text_runs[0].text = full
+    validate(f)?
+    f.text_runs.push(TextRun { x: 0, y: 0, color: 0, font_size: 1, text: "a" })
+    assert (try validate(f)) is .Err(Invalid { .. })
+}
+
+test "image bytes are bounded across even entirely offscreen commands" {
+    let f = Frame { width: 1, height: 1 }
+    f.images.push(ImageBlit {
+        x: 1, y: 2, width: 4, height: 5, src_width: 1024, src_height: 1024,
+        rgba: Vec.filled(IMAGE_BYTES_MAX, 0u8),
+    })
+    assert describe(f)? == "canvas 1x1 #ffffff\nimage 1,2 4x5\n"
+    f.images.push(ImageBlit {
+        x: 0, y: 0, width: 1, height: 1, src_width: 1, src_height: 1, rgba: [0, 0, 0, 0],
+    })
+    assert (try validate(f)) is .Err(Invalid { .. })
+    f.images[0].src_width = std.u64.MAX
+    assert (try validate_image(f.images[0])) is .Err(Invalid { .. })
+}
+
+test "a viewport cannot be empty or exceed its pixel budget" {
+    assert (try validate(Frame { width: 0, height: 1 })) is .Err(Invalid { .. })
+    assert (try validate(Frame { width: 1, height: std.u64.MAX })) is .Err(Invalid { .. })
+    validate(Frame { width: 1024, height: 1024 })?
+    assert (try validate(Frame { width: 1025, height: 1024 })) is .Err(Invalid { .. })
+}

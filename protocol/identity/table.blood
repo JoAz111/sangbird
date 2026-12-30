@@ -1,0 +1,116 @@
+/// The browser owns one counter per routing namespace. Replacing it requires tearing down
+/// the namespace and all outstanding handles. Pure code cannot mint global process identity.
+namespace identity
+
+@derive(Copy)
+pub struct Exhausted {}
+@derive(Copy)
+pub struct Full { pub entries_max: u64 }
+pub linear struct Counter { priv last: u64 }
+
+/// Start a fresh namespace. Use the same mutable counter for all tables sharing handles.
+pub fn Counter.new() -> Counter {
+    let counter = Counter { last: 0 }
+    assert counter.last == 0
+    counter
+}
+
+/// End the namespace explicitly. No outstanding routes may survive this operation.
+pub fn Counter.close(move counter: Counter) {
+    let Counter { .. } = move counter
+}
+
+/// Never reuse a generation, even after a table has been dropped.
+pub fn Counter.next(mut counter: Counter) -> u64 fails { Exhausted } {
+    let previous = counter.last
+    if previous == std.u64.MAX { fail Exhausted {} }
+    counter.last += 1
+    assert counter.last > previous
+    assert counter.last != 0
+    counter.last
+}
+
+/// Slot generations alone repeat across maps. Both fields are private to prevent retagging.
+@derive(Copy)
+pub struct Handle<T> {
+    priv owner: u64
+    priv key: std.SlotMap.Key<T>
+}
+
+/// A bounded map with a unique generation within its routing namespace.
+pub struct OwnedTable<T> {
+    priv owner: u64
+    priv entries_max: u64
+    priv slots: std.SlotMap<T> = std.SlotMap.new<T>()
+    priv retired: u64 = 0
+}
+
+/// Allocate an owner before exposing the table. SlotMap reserves the all-ones slot index.
+pub fn OwnedTable.new<T>(mut owners: Counter, entries_max: u64) -> OwnedTable<T> fails {
+    Exhausted
+} {
+    if entries_max > std.u32.MAX.to_u64() { fail Exhausted {} }
+    let owner = owners.next()?
+    let table = OwnedTable<T> { owner, entries_max }
+    assert table.owner != 0
+    assert table.owner == owners.last
+    assert table.slots.is_empty()
+    assert table.retired == 0
+    table
+}
+
+/// Reject before mutation, accounting for slots retired permanently at generation rollover.
+pub fn OwnedTable.insert<T>(mut table: OwnedTable<T>, move value: T) -> Handle<T> fails { Full } {
+    let before = table.slots.len()
+    assert before <= table.entries_max
+    assert table.owner != 0
+    assert before + table.retired <= std.u32.MAX.to_u64()
+    if before == table.entries_max || before + table.retired == std.u32.MAX.to_u64() {
+        fail Full { entries_max: table.entries_max }
+    }
+    let key = claim_slot(mut table.slots, move value)
+    assert table.slots.len() == before + 1
+    assert table.slots.contains(key)
+    assert table.slots.len() <= table.entries_max
+    Handle<T> { owner: table.owner, key }
+}
+
+/// SlotMap 0.0.25 uses odd generations and reserves the all-ones slot index.
+priv fn claim_slot<T>(mut slots: std.SlotMap<T>, move value: T) -> std.SlotMap.Key<T> {
+    assert slots.len() < std.u32.MAX.to_u64()
+    let key = slots.insert(move value)
+    assert (key.raw() >> 32) % 2 == 1
+    assert (key.raw() & 0xffff_ffff) != std.u32.MAX.to_u64()
+    key
+}
+
+/// A borrow is valid only for the current generation of a local slot.
+pub fn OwnedTable.get<T>(table: OwnedTable<T>, handle: Handle<T>) -> Option<view T> {
+    assert table.owner != 0
+    assert table.slots.len() <= table.entries_max
+    if table.owner != handle.owner { return .None }
+    table.slots.get_view(handle.key)
+}
+
+/// Return ownership once; a stale or foreign handle leaves the map untouched.
+pub fn OwnedTable.remove<T>(mut table: OwnedTable<T>, handle: Handle<T>) -> Option<T> {
+    if table.owner != handle.owner { return .None }
+    let before = table.slots.len()
+    let value = release_slot(mut table.slots, handle.key) ?? return .None
+    if handle.key.raw() >> 32 == std.u32.MAX.to_u64() { table.retired += 1 }
+    assert !table.slots.contains(handle.key)
+    assert table.slots.len() + 1 == before
+    assert table.retired + table.slots.len() <= std.u32.MAX.to_u64()
+    .Some(move value)
+}
+
+/// A failed generation check must preserve the entire live set.
+priv fn release_slot<T>(mut slots: std.SlotMap<T>, key: std.SlotMap.Key<T>) -> Option<T> {
+    let before = slots.len()
+    let live = slots.contains(key)
+    let removed = slots.remove(key)
+    assert removed.is_some() == live
+    if !live { assert slots.len() == before }
+    assert slots.keys_view().len == slots.values_view().len
+    removed
+}

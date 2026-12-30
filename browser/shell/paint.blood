@@ -1,0 +1,111 @@
+/// Raster projection into protocol/display's bounded opaque rectangle vocabulary.
+namespace shell
+
+/// Physical pixel tile, with an origin in the full window's backing store.
+@derive(Copy)
+pub struct Tile {
+    pub x: u64 = 0
+    pub y: u64 = 0
+    pub width: u64
+    pub height: u64
+}
+
+/// Clip before translating to the tile. Refuse a busy tile instead of dropping chrome.
+priv fn emit(mut frame: display.Frame, tile: Tile, fill: display.Fill) fails { display.Invalid } {
+    let left = std.num.max(tile.x, fill.x)
+    let top = std.num.max(tile.y, fill.y)
+    let right = std.num.min(tile.x + tile.width, fill.x + fill.width)
+    let bottom = std.num.min(tile.y + tile.height, fill.y + fill.height)
+    if left >= right || top >= bottom { return }
+    if frame.fills.len() >= display.FILLS_MAX {
+        fail display.Invalid { reason: "chrome tile fills" }
+    }
+    assert left >= tile.x
+    assert top >= tile.y
+    assert right - left <= frame.width
+    assert bottom - top <= frame.height
+    frame.fills.push(display.Fill {
+        x: left - tile.x, y: top - tile.y,
+        width: right - left, height: bottom - top, color: fill.color
+    })
+}
+
+/// Sample circular corners at pixel centers. Keep the rectangular middle as one fill.
+priv fn rounded(
+    mut frame: display.Frame, tile: Tile, fill: display.Fill, radius: u64
+) fails { display.Invalid } {
+    let n = std.num.min(radius, std.num.min(fill.width, fill.height) / 2)
+    assert n <= 48
+    assert 2 * n <= fill.height
+    let middle = fill
+    middle.y += n
+    middle.height -= 2 * n
+    emit(mut frame, tile, middle)?
+    let r = n.to_f64()
+    for i in 0..n {
+        let dy = r - i.to_f64() - 0.5
+        let cut = (r - (r * r - dy * dy).sqrt()).round().to_u64()
+        assert cut <= n
+        let strip = display.Fill {
+            x: fill.x + cut, y: fill.y + i, width: fill.width - 2 * cut,
+            height: 1, color: fill.color
+        }
+        emit(mut frame, tile, strip)?
+        strip.y = fill.y + fill.height - i - 1
+        emit(mut frame, tile, strip)?
+    }
+}
+
+/// Reject unreasonable platform dimensions before converting floating-point coordinates.
+priv fn valid_window(view: State) -> bool {
+    view.bounds.x == 0.0 && view.bounds.y == 0.0
+        && view.bounds.width >= 1.0 && view.bounds.width <= 16384.0
+        && view.bounds.height >= 1.0 && view.bounds.height <= 16384.0
+        && view.scale >= 1.0 && view.scale <= 4.0
+}
+
+/// Windows exceeding the display pixel budget use multiple validated, revision-identical tiles.
+pub fn paint_tile(view: State, snap: session.Snapshot, tile: Tile) -> display.Frame fails {
+    display.Invalid
+} {
+    let scale = view.scale
+    if !valid_window(view) || tile.x > 65536 || tile.y > 65536
+        || tile.width > display.SIDE_MAX || tile.height > display.SIDE_MAX
+        || tile.x + tile.width > pixel(view.bounds.width, scale)
+        || tile.y + tile.height > pixel(view.bounds.height, scale) {
+        fail display.Invalid { reason: "chrome bounds" }
+    }
+    let frame = display.Frame {
+        width: tile.width, height: tile.height, revision: snap.revision,
+        background: snap.space.theme.base_rgb
+    }
+    display.validate(frame)?
+    for part in scene(view, snap) {
+        let .Some(color) = part.color else { continue }
+        let r = part.rect
+        let x = pixel(r.x, scale)
+        let y = pixel(r.y, scale)
+        let right = pixel(r.x + r.width, scale)
+        let bottom = pixel(r.y + r.height, scale)
+        assert right >= x
+        assert bottom >= y
+        let fill = display.Fill { x, y, width: right - x, height: bottom - y, color }
+        rounded(mut frame, tile, fill, pixel(part.radius, scale))?
+    }
+    display.validate(frame)?
+    assert frame.revision == snap.revision
+    assert frame.fills.len() <= display.FILLS_MAX
+    frame
+}
+
+/// Produce one validated frame when it fits. Larger windows must explicitly request tiles.
+pub fn paint_chrome(view: State, snap: session.Snapshot) -> display.Frame fails {
+    display.Invalid
+} {
+    if !valid_window(view) { fail display.Invalid { reason: "chrome window" } }
+    let width = pixel(view.bounds.width, view.scale)
+    let height = pixel(view.bounds.height, view.scale)
+    assert width > 0
+    assert height > 0
+    paint_tile(view, snap, Tile { width, height })?
+}

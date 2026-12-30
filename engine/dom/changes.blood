@@ -1,0 +1,46 @@
+/// Incremental consumers drain a revision-ordered batch or rebuild after overflow.
+namespace dom
+
+pub const CHANGES_MAX: u64 = 1024
+@derive(Copy, Eq)
+pub enum Kind { Created, Moved, Removed, Attribute, Data, Listener }
+@derive(Copy, Eq)
+pub struct Change { pub node: u64, pub kind: Kind, pub revision: u64 }
+@derive(Eq)
+pub struct Changes { pub all: bool = false, pub records: Vec<Change> = [] }
+
+/// Keep no partial history once a consumer has fallen behind.
+priv fn changed(mut doc: Document, node: u64, kind: Kind) {
+    if kind == .Listener && node >= NODES_MAX { return }
+    assert node < doc.nodes.len()
+    doc.revision += 1
+    if doc.pending.all { return }
+    if doc.pending.records.len() == CHANGES_MAX {
+        doc.pending.records.clear()
+        doc.pending.all = true
+        return
+    }
+    doc.pending.records.push(Change { node, kind, revision: doc.revision })
+    assert doc.pending.records.len() <= CHANGES_MAX
+}
+
+/// A single consumer takes ownership of each batch and can distribute it to other stages.
+pub fn take_changes(mut doc: Document) -> Changes {
+    let batch = std.mem.replace(mut doc.pending, Changes {})
+    assert !batch.all || batch.records.is_empty()
+    assert batch.records.len() <= CHANGES_MAX
+    batch
+}
+
+test "mutation backlog switches to a full rebuild then resumes reporting" {
+    let d = document()
+    let root = insert(mut d, .None, "p", "")?
+    for _ in 0..CHANGES_MAX { set_attribute(mut d, root, "id", [])? }
+    let batch = take_changes(mut d)
+    assert batch.all
+    assert batch.records.is_empty()
+    assert remove_attribute(mut d, root, "id")
+    let next = take_changes(mut d)
+    assert !next.all
+    assert next.records == [Change { node: root, kind: .Attribute, revision: CHANGES_MAX + 2 }]
+}

@@ -1,0 +1,20 @@
+/// Differential process tests.
+Package {
+    name: "isolation"
+    version: "0.0.1"
+    entry: "isolation.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Stdio]
+    ffi: Ffi { symbols: [] }
+    deps: [
+        Dep { name: "channel", caps: [] }
+        Dep { name: "compositor", caps: [] }
+        Dep { name: "display", caps: [] }
+        Dep { name: "font_store", caps: [] }
+        Dep { name: "fonts_macos", caps: [.Fs] }
+        Dep { name: "images", caps: [] }
+        Dep { name: "page", caps: [] }
+        Dep { name: "renderers", caps: [.Process] }
+        Dep { name: "sandbox", caps: [] }
+        Dep { name: "sandbox_macos", caps: [], allow_ffi: true }
+    ]
+}

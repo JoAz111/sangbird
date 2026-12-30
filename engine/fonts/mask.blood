@@ -1,0 +1,106 @@
+/// TrueType implied quadratic points, baseline-relative masks and quarter-pixel placement.
+namespace fonts
+
+pub struct Bitmap {
+    pub left: i64 = 0, pub top: i64 = 0
+    pub coverage: graphics.Mask = graphics.Mask {}
+}
+
+priv fn midpoint(a: graphics.Point, b: graphics.Point) -> graphics.Point {
+    let p = graphics.Point { x: (a.x+b.x)*0.5, y: (a.y+b.y)*0.5 }
+    assert p.x.abs() <= 131072.0
+    assert p.y.abs() <= 131072.0
+    p
+}
+
+priv fn contour(mut path: graphics.Path, points: [Vertex]) {
+    if points.len < 2 { return }
+    let first = points[0]
+    let last = points[points.len-1]
+    let start = if first.on { first.p } else if last.on { last.p }
+        else { midpoint(first.p,last.p) }
+    path.begin(start)
+    let pending: Option<graphics.Point> = .None
+    let skip = if first.on { 1u64 } else { 0u64 }
+    assert skip < points.len
+    assert points.len <= 8192
+    for i in skip..points.len {
+        let v = points[i]
+        if v.on {
+            if pending is .Some(p) { path.quad(p,v.p) } else { path.line(v.p) }
+            pending = .None
+        } else {
+            if pending is .Some(p) { path.quad(p,midpoint(p,v.p)) }
+            pending = .Some(v.p)
+        }
+    }
+    if pending is .Some(p) { path.quad(p,start) }
+    path.close()
+}
+
+/// Compute the control hull instead of trusting the font's declared bounding box.
+pub fn mask(face: Face, id: u64, size: f64, phase: u64) -> Bitmap fails { Invalid } {
+    styled_mask(face,id,size,phase,false,0.0)?
+}
+
+priv fn styled_mask(face: Face, id: u64, size: f64, phase: u64, bold: bool, angle: f64)
+    -> Bitmap fails { Invalid } {
+    if !(size > 0.0 && size <= 512.0) || phase > 3 { fail Invalid {} }
+    let shape = outline(face,id)?
+    if shape.points.is_empty() { return Bitmap {} }
+    let scale = size/face.metrics.units.to_f64()
+    let shift = phase.to_f64()*0.25
+    let shear = (angle*std.f64.PI/180.0).tan()
+    let strength = if bold { (size/32.0).max(0.5) } else { 0.0 }
+    assert strength <= 16.0
+    assert shear.abs() <= 58.0
+    let low = shape.points[0].p
+    let high = low
+    for v in shape.points {
+        low.x = low.x.min(v.p.x+v.p.y*shear)
+        low.y = low.y.min(v.p.y)
+        high.x = high.x.max(v.p.x+v.p.y*shear)
+        high.y = high.y.max(v.p.y)
+    }
+    let x = (low.x*scale+shift).floor()
+    let y = (-high.y*scale).floor()
+    let w = (high.x*scale+shift).ceil()-x+strength.ceil()
+    let h = (-low.y*scale).ceil()-y
+    if w <= 0.0 || h <= 0.0 { return Bitmap {} }
+    if w > 1024.0 || h > 1024.0 || w*h > 524288.0 { fail Invalid {} }
+    let path = graphics.path_with(graphics.Matrix {
+        a: scale, c: scale*shear, d: -scale, tx: shift-x, ty: -y
+    })
+    let start = 0u64
+    for end in shape.ends {
+        assert end > start
+        assert end <= shape.points.len()
+        contour(mut path,shape.points[start..end])
+        start = end
+    }
+    assert start == shape.points.len()
+    let coverage = graphics.raster(path,w.to_u64(),h.to_u64(),.Nonzero)
+    if coverage.alpha.is_empty() { fail Invalid {} }
+    if bold { embolden(mut coverage,strength) }
+    Bitmap { left: x.to_i64(), top: y.to_i64(), coverage }
+}
+
+/// Expand ink rightward in place, processing from the far edge to avoid feedback.
+priv fn embolden(mut m: graphics.Mask, strength: f64) {
+    let r = strength.ceil().to_u64()
+    assert r > 0
+    assert r <= 16
+    for i in 0..m.alpha.len() {
+        let at = m.alpha.len()-1-i
+        let best = m.alpha[at]
+        for j in 1..(std.num.min(r,at%m.width)+1) {
+            let v = m.alpha[at-j].to_f64()
+            if j == r {
+                let t = strength+1.0-r.to_f64()
+                v = t*v+(1.0-t)*m.alpha[at-j+1].to_f64()
+            }
+            best = std.num.max(best,(v+0.5).to_u8())
+        }
+        m.alpha[at] = best
+    }
+}

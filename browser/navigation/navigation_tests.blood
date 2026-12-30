@@ -1,0 +1,109 @@
+/// The same endpoint can acknowledge canceled work after its replacement starts.
+namespace browser_navigation
+
+test "late ready cannot steal a pending route" {
+    let ids = navigation.Routes.open()
+    defer navigation.Routes.dispose(move ids)
+    let (frame, sender) = navigation.bind(1, 1)?
+    let state = State { frame }
+    let url = address.parse("https://example.org/")?
+    let first = start_navigation(mut state, mut ids, sender, url, true, .None)?
+    assert first.len() == 1
+    let a = state.pending.clone() ?? fail navigation.Exhausted {}
+    let second = start_navigation(mut state, mut ids, sender, url, false, .None)?
+    assert second.len() == 2
+    let doc = navigation.document(2)?
+    assert handle_ready(mut state, mut ids, sender, a.nav_id, doc)?.is_empty()
+    assert state.committed.is_none()
+    assert state.pending.is_some()
+}
+
+test "fragment traversal preserves an opaque principal and truncates forward history" {
+    let ids = navigation.Routes.open()
+    defer navigation.Routes.dispose(move ids)
+    let (frame, sender) = navigation.bind(1, 8)?
+    let s = State.new(frame)
+    let a = address.parse("data:,hello")?
+    let _ = start_navigation(mut s, mut ids, sender, a, true, .None)?
+    let p = s.pending.clone() ?? fail navigation.Exhausted {}
+    let doc = navigation.document(22)?
+    assert handle_ready(mut s, mut ids, sender, p.nav_id, doc)?.len() == 1
+    let original = s.committed.clone() ?? fail navigation.Exhausted {}
+    assert navigate_fragment(mut s, address.parse("data:,hello#one")?).len() == 1
+    assert navigate_fragment(mut s, address.parse("data:,different#one")?).is_empty()
+    assert traverse_history(mut s, mut ids, std.i64.MIN).is_empty()
+    assert traverse_history(mut s, mut ids, std.i64.MAX).is_empty()
+    assert traverse_history(mut s, mut ids, -1).len() == 1
+    assert s.cursor == 0
+    assert traverse_history(mut s, mut ids, 1).len() == 1
+    let next = s.committed.clone() ?? fail navigation.Exhausted {}
+    assert next.doc_id == doc
+    assert policy.same_origin(original.origin, next.origin)
+    assert traverse_history(mut s, mut ids, -1).len() == 1
+    let _ = start_navigation(mut s, mut ids, sender, a, true, .None)?
+    let b = s.pending.clone() ?? fail navigation.Exhausted {}
+    let _ = handle_ready(mut s, mut ids, sender, b.nav_id, navigation.document(23)?)?
+    assert s.history.len() == 2
+    assert traverse_history(mut s, mut ids, 1).is_empty()
+    let last = s.committed.clone() ?? fail navigation.Exhausted {}
+    assert !policy.same_origin(original.origin, last.origin)
+    assert traverse_history(mut s, mut ids, -1).len() == 1
+    let restored = s.committed.clone() ?? fail navigation.Exhausted {}
+    assert policy.same_origin(original.origin, restored.origin)
+    assert close_frame(mut s).len() == 2
+    assert close_frame(mut s).is_empty()
+}
+
+test "redirect checks each location and caps the chain at twenty" {
+    let ids = navigation.Routes.open()
+    defer navigation.Routes.dispose(move ids)
+    let (frame, sender) = navigation.bind(1, 1)?
+    let s = State.new(frame)
+    let url = address.parse("https://example.org/")?
+    let file = address.parse("file:///fixture")?
+    assert start_navigation(mut s, mut ids, sender, file, true, .None)?.is_empty()
+    let _ = start_navigation(mut s, mut ids, sender, url, true, .None)?
+    let a = s.pending.clone() ?? fail navigation.Exhausted {}
+    let denied = handle_redirect(mut s, a.nav_id, file)
+    assert denied[0] is .Cancel { reason: .PolicyDenied, .. }
+    let _ = start_navigation(mut s, mut ids, sender, url, true, .None)?
+    let b = s.pending.clone() ?? fail navigation.Exhausted {}
+    assert handle_redirect(mut s, a.nav_id, url).is_empty()
+    for _ in 0..20 { assert handle_redirect(mut s, b.nav_id, url)[0] is .Follow { .. } }
+    let excess = handle_redirect(mut s, b.nav_id, url)
+    assert excess[0] is .Cancel { reason: .RedirectLoop, .. }
+    assert s.pending.is_none()
+}
+
+test "endpoint, frame and redirected URL bind a ready acknowledgment" {
+    let ids = navigation.Routes.open()
+    defer navigation.Routes.dispose(move ids)
+    let (frame, sender) = navigation.bind(1, 1)?
+    let (foreign, other) = navigation.bind(2, 2)?
+    let s = State.new(frame)
+    let url = address.parse("https://a.test/")?
+    let next = address.parse("https://b.test/")?
+    let _ = start_navigation(mut s, mut ids, sender, url, true, .None)?
+    let a = s.pending.clone() ?? fail navigation.Exhausted {}
+    let _ = handle_redirect(mut s, a.nav_id, next)
+    let ack = navigation.ReadyAck {
+        sender, frame: frame.id, nav_id: a.nav_id.id,
+        doc_id: navigation.document(2)?.id, final_url: url.clone()
+    }
+    assert acknowledge(mut s, mut ids, sender, ack)?.is_empty()
+    ack.final_url = next
+    assert acknowledge(mut s, mut ids, other, ack)?.is_empty()
+    ack.frame = foreign.id
+    assert acknowledge(mut s, mut ids, sender, ack)?.is_empty()
+    ack.frame = frame.id
+    assert acknowledge(mut s, mut ids, sender, ack)?.len() == 1
+    assert s.history[0].origin_serialized == "https://b.test"
+    let _ = start_navigation(mut s, mut ids, other, url, true, .None)?
+    assert handle_renderer_crash(mut s, other).len() == 1
+    let current = s.committed.clone() ?? fail navigation.Exhausted {}
+    assert current.live
+    assert handle_renderer_crash(mut s, sender).len() == 1
+    assert handle_renderer_crash(mut s, sender).is_empty()
+    assert close_frame(mut s).is_empty()
+    assert acknowledge(mut s, mut ids, sender, ack)?.is_empty()
+}

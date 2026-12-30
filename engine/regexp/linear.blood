@@ -1,0 +1,122 @@
+/// Ordered depth-first NFA with visited states. The first arrival has capture priority.
+/// Without references or lookaround, captures cannot affect the remaining language.
+namespace regexp
+
+/// Encode finite counts exactly; unbounded counts become equivalent after the minimum.
+priv fn radix(n: Node) -> u64 {
+    assert n.kind == .Repeat
+    assert n.value <= n.high
+    if n.high == END { n.value.to_u64() + 1 } else { n.high.to_u64() + 1 }
+}
+
+/// Each loop decision gets a disjoint range of states. Enclosing counters include an
+/// extra bit for the zero-progress guard. Reject an unrepresentable product before allocation.
+priv fn plan(mut p: Program) {
+    p.prefix = prefix(p)
+    let states: u64 = 0
+    let sparse = false
+    let domains: Vec<u64> = Vec.filled(p.loops.to_u64(), 1u64)
+    for j in 0..p.nodes.len() {
+        let id = p.nodes.len() - j - 1
+        let n = p.nodes[id]
+        if n.kind is .Reference | .Named | .Look { return }
+        let parent = n.outer
+        if n.kind == .Repeat {
+            let size = radix(n)
+            if parent != END {
+                let outer = p.nodes[parent]
+                assert outer.kind == .Repeat
+                size *= domains[outer.slot] * 2
+            }
+            if size + states > 1073741824 {
+                sparse = true
+                size = 0
+            }
+            p.nodes[id].base = states.to_u32()
+            domains[n.slot] = size
+            states += size
+            parent = id.to_u32()
+        }
+        if n.left != END { p.nodes[n.left].outer = parent }
+        if n.right != END { p.nodes[n.right].outer = parent }
+    }
+    assert states <= 1073741824
+    p.stride = if sparse { NONE } else { states }
+}
+
+/// Deduplicate at loop headers. Removing these headers leaves an acyclic program, so for a
+/// fixed pattern all remaining work between visits is bounded independently of input length.
+priv fn visited(p: Program, mut m: Machine) -> bool {
+    let n = p.nodes[p.code[m.pc].id]
+    let key: u64 = 0
+    let scale: u64 = 1
+    let id = p.code[m.pc].id
+    for j in 0..p.loops.to_u64() {
+        let row = p.nodes[id]
+        let (count, start) = m.regs[reg(p, row)]
+        if j != 0 {
+            if m.pos == start { key += scale }
+            scale *= 2
+        }
+        let size = radix(row)
+        key += std.num.min(count, size - 1) * scale
+        scale *= size
+        id = row.outer
+        if id == END { break }
+    }
+    let bit = m.pos * p.stride + n.base.to_u64() + key
+    let mask = 1u64 << (bit % 64)
+    if m.seen[bit / 64] & mask != 0 { return true }
+    m.seen[bit / 64] |= mask
+    false
+}
+
+/// Prefer a dense bitmap when economical, otherwise grow a trie of reached states only.
+priv fn activate(p: Program, size: u64, mut m: Machine, bytes: u64) {
+    assert !m.linear
+    assert p.stride != 0
+    let words = if size >= 4294967296 || p.stride == NONE { NONE }
+        else { ((size + 1) * p.stride + 63) / 64 }
+    if words > 1048576 || words * 8 + required(p, m) > bytes { m.sparse = true }
+    else { m.seen = Vec.filled(words, 0u64) }
+    m.linear = true
+}
+
+/// Insert a fixed-width word into the binary trie. Child zero is the absent-edge sentinel.
+priv fn descend(mut m: Machine, root: u32, word: u32) -> u32 {
+    let i = root
+    assert i.to_u64() < m.trie.len()
+    for bit in 0..32 {
+        let one = word & (1u32 << bit.to_u32()) != 0
+        let (a, b) = m.trie[i]
+        let child = if one { b } else { a }
+        if child == 0 {
+            child = m.trie.len().to_u32()
+            m.trie.push((0, 0))
+            m.trie[i] = if one { (a, child) } else { (child, b) }
+        }
+        i = child
+    }
+    assert i != 0
+    i
+}
+
+/// The instruction fixes the number of ancestor counters, so no key is a proper prefix.
+priv fn sparse_visit(p: Program, mut m: Machine) -> bool {
+    if m.trie.is_empty() { m.trie.push((0, 0)) }
+    let before = m.trie.len()
+    let id = p.code[m.pc].id
+    let cursor = descend(mut m, 0, id)
+    cursor = descend(mut m, cursor, (m.pos >> 32).to_u32())
+    cursor = descend(mut m, cursor, (m.pos & 0xffffffff).to_u32())
+    for j in 0..p.loops.to_u64() {
+        let n = p.nodes[id]
+        let (count, start) = m.regs[reg(p, n)]
+        let value = std.num.min(count, radix(n) - 1).to_u32() * 2
+        if j > 0 && start == m.pos { value += 1 }
+        cursor = descend(mut m, cursor, value)
+        if n.outer == END { break }
+        id = n.outer
+    }
+    m.trie.len() == before
+}

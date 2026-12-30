@@ -1,0 +1,25 @@
+/// Reacquire a wrapper through the DOM after dropping all direct guest roots.
+namespace page
+
+test "ordinary own properties survive reacquisition and detached cycles die" {
+    let s = "<body><div id=x></div><script>function set(){var n=document.getElementById('x');"
+    s.push("n.foo={v:7,owner:n};n.read=function(){return this.foo.v};")
+    s.push("Object.defineProperty(n,'hidden',{value:3});n['a-b']=true;")
+    // The retained method closes over set's whole environment. Isolate the unreachable cycle.
+    s.push("}set();function discard(){var other=document.createElement('i');")
+    s.push("other.extra={back:other}}discard()</script>")
+    s.push("<script>function check(){var n=document.getElementById('x');")
+    s.push("if(n.foo.owner===n && n['a-b'] && n.read()+n.hidden===10){")
+    s.push("delete n.foo;if(!('foo' in n))document.title='ok'}}check()</script>")
+    let state = load(s, Options { stress: true })?
+    assert title(state) == "ok"
+    assert js.property_hosts(state.vm).len() == 1
+}
+
+test "nine thousand temporary wrapper properties leave no retained backing objects" {
+    let s = "<body><script>for(var i=0;i<9000;i++)document.createElement('b').bar={z:i};"
+    s.push("document.title='done:'+i</script>")
+    let state = load(s, Options {})?
+    assert title(state) == "done:9000"
+    assert js.property_hosts(state.vm).is_empty()
+}

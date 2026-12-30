@@ -1,0 +1,45 @@
+/// Local pages may reference assets beneath their own directory in a trusted fixture tree.
+namespace policy
+
+/// Local test servers only. Never ask a resolver about a hostname or connect to a system port.
+pub fn loopback(url: address.Address) -> bool {
+    if url.scheme() != "http" || url.hostname() != "127.0.0.1" { return false }
+    let port = std.num.parse_u16(url.port()) ?? return false
+    port >= 1024 && authorized(url) && url.href().len() <= 4096
+}
+
+/// Compare decoded component boundaries after URL resolution, before any host lookup.
+pub fn asset(base: address.Address, demand: resources.Demand) -> Option<resources.ResourceRequest> {
+    if demand.reference.trim().is_empty() || demand.reference.len() > 4096 { return .None }
+    let source = address.local_path(base) ?? return .None
+    let target = address.resolve(base, demand.reference) ?? return .None
+    let path = address.local_path(target) ?? return .None
+    let parent = std.path.parent(source) ?? return .None
+    if parent == "/" || !path.starts_with("$parent/") || path == source { return .None }
+    let lower = std.text.ascii_lower_str(path)
+    let allowed = match demand.kind {
+        .Script => lower.ends_with(".js") || lower.ends_with(".mjs")
+        .Style => lower.ends_with(".css")
+        .Image => {
+            let matched = false
+            for ext in [".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".svg", ".avif"] {
+                if lower.ends_with(ext) { matched = true }
+            }
+            matched
+        }
+    }
+    if !allowed { return .None }
+    assert target.scheme() == "file"
+    assert target.hostname().is_empty()
+    resources.local_request(demand.slot, target)
+}
+
+test "asset policy confines decoded paths and rejects remote authorities" {
+    let base = address.parse("file:///site/index.html")?
+    for reference in ["../site2/a.js", "%2e%2e/x.js", "//remote/a.js", "https://x/a.js"] {
+        let req = resources.Demand { slot: 0, kind: .Script, reference: reference.clone() }
+        assert asset(base, req).is_none()
+    }
+    let req = resources.Demand { slot: 2, kind: .Script, reference: "js/a.js?t" }
+    assert asset(base, req).is_some()
+}

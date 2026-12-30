@@ -1,0 +1,11 @@
+/// The fallback needs no unsafe provider, native image, or executable memory.
+namespace jitlab
+
+test "disabled publication runs the reference interpreter" {
+    provide { codemem.Disabled } {
+        assert !codemem.Memory.available()
+        assert evaluate(counted(), 10, 20) == .Some((0, 45))
+        assert evaluate(fib(), 10, 1000) == .Some((0, 55))
+        assert evaluate(fib(), 10, 1) == .Some((1, 0))
+    }
+}

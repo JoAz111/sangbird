@@ -1,0 +1,307 @@
+/// Explicit grammar continuations keep nested calls, expressions and functions off the host stack.
+namespace js
+
+priv enum Task {
+    Statements { root: bool }
+    Statement
+    Finish { outer: u64 }
+    EndStatement
+    Expect { token: str }
+    Expression { floor: u64 }
+    More { floor: u64 }
+    Arguments { method: bool, count: u64, construct: bool }
+    AfterArgument { method: bool, count: u64, construct: bool }
+    Prefix { operator: str }
+    Choice { pc: u64 }
+    Field { array: bool, index: u64 }
+    FieldEnd { array: bool, index: u64 }
+    Flow { action: Action }
+    Condition
+    Else { pc: u64 }
+    Patch { pc: u64 }
+    Emit { op: Op }
+}
+
+priv struct Parser {
+    tokens: Vec<Token>
+    at: u64 = 0
+    base: u64
+    active: u64 = 0
+    bodies: Vec<Body> = [Body {}]
+    work: Vec<Task> = [.Statements { root: true }]
+    controls: Vec<Control> = []
+    blocks: Vec<(u64, u64)> = []
+}
+
+/// Point at the next unread token, including the EOF sentinel.
+priv fn syntax(p: Parser) -> Fault {
+    assert p.at < p.tokens.len()
+    assert p.tokens[p.at].at <= SOURCE_BYTES_MAX
+    Fault { reason: "syntax", at: p.tokens[p.at].at }
+}
+
+priv fn eat(mut p: Parser, spelling: str) -> bool {
+    assert !spelling.is_empty()
+    if p.tokens[p.at].spelling != spelling { return false }
+    p.at += 1
+    true
+}
+
+/// Keep keywords out of declarations, assignments and identifier references.
+priv fn identifier(mut p: Parser) -> str fails { Fault } {
+    let t = p.tokens[p.at]
+    if t.kind != .Word { fail syntax(p) }
+    for word in [
+        "function", "var", "return", "if", "else", "null", "true", "false", "this", "class",
+        "new", "const", "let", "for", "do", "while", "throw", "try", "catch", "finally",
+        "break", "continue", "switch", "case", "default", "delete", "void", "in", "instanceof",
+        "typeof", "with", "super", "extends", "import", "export", "enum", "debugger",
+    ] {
+        if t.spelling == word { fail syntax(p) }
+    }
+    assert !t.spelling.is_empty()
+    assert initial(t.spelling.byte(0))
+    p.at += 1
+    t.spelling.clone()
+}
+
+/// Declarations are instantiated on entry. Expressions allocate closures at their use site.
+priv fn function_body(mut p: Parser, declaration: bool, arrow: bool) fails { Fault } {
+    let outer = p.active
+    let index = p.bodies.len()
+    if p.base + index >= BODIES_MAX { fail Fault { reason: "function bodies" } }
+    let body = p.base + index
+    assert outer < index
+    let local = ""
+    if declaration {
+        let name = identifier(mut p)?
+        p.bodies[outer].declarations.push((name, body))
+    } else {
+        if !arrow && p.tokens[p.at].kind == .Word { local = identifier(mut p)? }
+        p.bodies[outer].ops.push(.Closure { body })
+    }
+    let params: Vec<str> = []
+    if !eat(mut p, "(") {
+        if !arrow { fail syntax(p) }
+        params.push(identifier(mut p)?)
+    } else if !eat(mut p, ")") {
+        // Ends: each parameter consumes a name and a comma, or closes the list.
+        while params.len() <= ARGS_MAX {
+            if params.len() == ARGS_MAX { fail Fault { reason: "parameters" } }
+            params.push(identifier(mut p)?)
+            if eat(mut p, ")") { break }
+            if !eat(mut p, ",") { fail syntax(p) }
+        }
+    }
+    if arrow && !eat(mut p, "=>") { fail syntax(p) }
+    assert params.len() <= ARGS_MAX
+    p.active = index
+    p.bodies.push(Body { params, arrow, name: local })
+    p.work.push(.Finish { outer })
+    if eat(mut p, "{") { p.work.push(.Statements { root: false }) }
+    else if arrow {
+        p.work.push(.Emit { op: .Return })
+        p.work.push(.Expression { floor: 2 })
+    } else { fail syntax(p) }
+}
+
+/// Statements consume their own terminators. A closing brace also terminates an expression.
+priv fn statement(mut p: Parser) fails { Fault } {
+    let f = p.active
+    assert f < p.bodies.len()
+    assert p.at < p.tokens.len()
+    if eat(mut p, ";") { return }
+    if eat(mut p, "{") {
+        open_block(mut p)
+        p.work.push(.Flow { action: .Close })
+        p.work.push(.Statements { root: false })
+        return
+    }
+    if eat(mut p, "function") {
+        function_body(mut p, true, false)?
+        return
+    }
+    if eat(mut p, "if") {
+        if !eat(mut p, "(") { fail syntax(p) }
+        p.work.push(.Condition)
+        p.work.push(.Expression { floor: 0 })
+        return
+    }
+    if control(mut p)? { return }
+    p.work.push(.EndStatement)
+    if eat(mut p, "return") {
+        if f == 0 { fail syntax(p) }
+        p.work.push(.Emit { op: .Return })
+        if p.tokens[p.at].newline || p.tokens[p.at].spelling == ";" ||
+            p.tokens[p.at].spelling == "}" {
+            p.bodies[f].ops.push(.Push { value: .Undefined })
+            return
+        }
+    } else if eat(mut p, "throw") {
+        if p.tokens[p.at].newline { fail syntax(p) }
+        p.work.push(.Emit { op: .Throw })
+    } else if eat(mut p, "var") || eat(mut p, "let") || eat(mut p, "const") {
+        let kind = p.tokens[p.at - 1].spelling.clone()
+        declaration(mut p, kind)?
+        return
+    } else { p.work.push(.Emit { op: .Drop }) }
+    p.work.push(.Expression { floor: 0 })
+}
+
+/// Parse one primary; the waiting More task handles higher precedence suffixes.
+priv fn primary(mut p: Parser) fails { Fault } {
+    assert p.at < p.tokens.len()
+    let f = p.active
+    assert f < p.bodies.len()
+    if is_arrow(p) {
+        function_body(mut p, false, true)?
+        return
+    }
+    let operator = p.tokens[p.at].spelling.clone()
+    for prefix in ["new", "typeof", "void", "delete", "!", "~", "-", "+", "++", "--"] {
+        if operator == prefix {
+            p.at += 1
+            p.work.push(.Prefix { operator })
+            p.work.push(.Expression { floor: if prefix == "new" { 19 } else { 17 } })
+            return
+        }
+    }
+    if eat(mut p, "[") || eat(mut p, "{") {
+        let array = operator == "["
+        p.bodies[f].ops.push(.Create { array })
+        p.work.push(.Field { array, index: 0 })
+        return
+    }
+    if eat(mut p, "(") {
+        p.work.push(.Expect { token: ")" })
+        p.work.push(.Expression { floor: 0 })
+        return
+    }
+    if eat(mut p, "function") {
+        function_body(mut p, false, false)?
+        return
+    }
+    let t = p.tokens[p.at]
+    let value: Value = if t.kind == .String {
+        .Text { units: t.units.clone() }
+    } else if t.kind == .Numeric {
+        .Number { value: t.number }
+    } else if t.spelling == "null" {
+        .Null
+    } else if t.spelling == "true" || t.spelling == "false" {
+        .Boolean { value: t.spelling == "true" }
+    } else {
+        let name = if eat(mut p, "this") { "this" } else { identifier(mut p)? }
+        p.bodies[f].ops.push(.Load { name })
+        return
+    }
+    p.at += 1
+    p.bodies[f].ops.push(.Push { value })
+}
+
+/// Patch the false arm after the consequent. An else arm requires a second forward jump.
+priv fn branch(mut p: Parser, pc: u64, conditional: bool) {
+    let f = p.active
+    let end = p.bodies[f].ops.len()
+    assert pc < end
+    if p.bodies[f].ops[pc] is .Short { operator, .. } {
+        let name = operator.clone()
+        p.bodies[f].ops[pc] = .Short { operator: name, target: end }
+        return
+    }
+    assert p.bodies[f].ops[pc] is .Branch { .. } || p.bodies[f].ops[pc] is .Jump { .. }
+    if !conditional {
+        p.bodies[f].ops[pc] = .Jump { target: end }
+    } else if eat(mut p, "else") {
+        p.bodies[f].ops[pc] = .Branch { target: end + 1 }
+        p.bodies[f].ops.push(.Jump { target: 0 })
+        p.work.push(.Patch { pc: end })
+        p.work.push(.Statement)
+    } else { p.bodies[f].ops[pc] = .Branch { target: end } }
+}
+
+/// Each step consumes a terminal or advances a finite grammar continuation.
+priv fn advance(mut p: Parser, task: Task) fails { Fault } {
+    let f = p.active
+    assert f < p.bodies.len()
+    assert p.at < p.tokens.len()
+    match task {
+        .Statements { root } => {
+            if root && p.tokens[p.at].kind == .End { return }
+            if !root && eat(mut p, "}") { return }
+            p.work.push(.Statements { root })
+            p.work.push(.Statement)
+        }
+        .Statement => statement(mut p)?
+        .Finish { outer } => { p.active = outer }
+        .EndStatement => {
+            if !eat(mut p, ";") && !p.tokens[p.at].newline &&
+                p.tokens[p.at].kind != .End && p.tokens[p.at].spelling != "}" {
+                fail syntax(p)
+            }
+        }
+        .Expect { token } => { if !eat(mut p, token) { fail syntax(p) } }
+        .Expression { floor } => {
+            p.work.push(.More { floor })
+            primary(mut p)?
+        }
+        .More { floor } => suffix(mut p, floor)?
+        .Arguments { method, count, construct } => {
+            if eat(mut p, ")") {
+                p.bodies[f].ops.push(.Call { method, count, construct })
+            } else {
+                if count == ARGS_MAX { fail Fault { reason: "arguments" } }
+                p.work.push(.AfterArgument { method, count: count + 1, construct })
+                p.work.push(.Expression { floor: 2 })
+            }
+        }
+        .AfterArgument { method, count, construct } => {
+            if !eat(mut p, ",") && p.tokens[p.at].spelling != ")" { fail syntax(p) }
+            p.work.push(.Arguments { method, count, construct })
+        }
+        .Prefix { operator } => prefix_op(mut p, operator)?
+        .Choice { pc } => choice(mut p, pc)?
+        .Field { array, index } => field(mut p, array, index)?
+        .FieldEnd { array, index } => field_end(mut p, array, index)?
+        .Flow { action } => flow_step(mut p, action)?
+        .Condition => {
+            if !eat(mut p, ")") { fail syntax(p) }
+            p.work.push(.Else { pc: p.bodies[f].ops.len() })
+            p.work.push(.Statement)
+            p.bodies[f].ops.push(.Branch { target: 0 })
+        }
+        .Else { pc } => branch(mut p, pc, true)
+        .Patch { pc } => branch(mut p, pc, false)
+        .Emit { op } => p.bodies[f].ops.push(op.clone())
+    }
+}
+
+/// Compile to temporary storage so that a syntax error installs no globals or closures.
+priv fn compile(source: str, base: u64) -> Vec<Body> fails { Fault } {
+    if base >= BODIES_MAX { fail Fault { reason: "function bodies" } }
+    let p = Parser { tokens: lex(source)?, base }
+    for _ in 0..p.tokens.len() * 16 {
+        if p.work.len() > 512 { fail Fault { reason: "parser stack" } }
+        let task = p.work.pop() ?? break
+        advance(mut p, task)?
+    }
+    if !p.work.is_empty() { fail Fault { reason: "parse steps" } }
+    assert p.active == 0
+    assert p.tokens[p.at].kind == .End
+    assert p.blocks.is_empty()
+    assert p.controls.is_empty()
+    for i in 0..p.bodies.len() {
+        for (name, _) in p.bodies[i].blocks[0] {
+            for param in p.bodies[i].params { if name == param { fail syntax(p) } }
+            for local in p.bodies[i].vars { if name == local { fail syntax(p) } }
+            for (decl, _) in p.bodies[i].declarations { if name == decl { fail syntax(p) } }
+        }
+        p.bodies[i].ops.push(.Push { value: .Undefined })
+        p.bodies[i].ops.push(.Return)
+        if i > 0 { resolve_parameters(mut p.bodies[i]) }
+        p.bodies[i].heights = stack_map(p.bodies[i], base + p.bodies.len())?
+        let count = std.num.min(p.bodies[i].ops.len(), FEEDBACK_MAX)
+        p.bodies[i].feedback = Vec.filled(count, Feedback {})
+    }
+    p.bodies
+}

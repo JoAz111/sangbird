@@ -1,0 +1,112 @@
+# name  GitHub owner/repository  commit  entry file  [additional sparse paths ...]
+# A row with only an entry file checks out the whole revision.
+
+# Toolchain sources, library catalog and development conventions.
+blood anomalyco/blood 427981f4d5a53da52eaa1f70b75170bd23c2de46 pkg/README.md LICENSE README.md docs/ std/ pkg/ compiler/drive/read/
+tigerstyle tigerbeetle/tigerbeetle aea893f0298328321d57015d84717082358c2d2d docs/TIGER_STYLE.md LICENSE README.md
+
+# Desktop shell, browser engines and the exact V8 gitlink in Chromium.
+cra crabrowser/cra d0fc691479ad3d6c2ceb5092e66f97aae8c3f6ea Sources/Cra/UI/ShellView.swift
+firefox mozilla-firefox/firefox 8afc9fca075bc49997797979259f4752d5fb6672 parser/html/nsHtml5Tokenizer.cpp LICENSE README.md browser/components/tabbrowser/ browser/components/sessionstore/ docshell/ dom/base/ dom/bindings/ dom/events/ dom/fetch/ dom/html/ dom/ipc/ dom/url/ dom/webidl/ parser/html/ layout/moz.build layout/base/ layout/generic/ layout/painting/ servo/components/selectors/ servo/components/style/ js/src/frontend/ js/src/vm/ js/src/builtin/ js/src/gc/ accessible/base/ netwerk/base/ netwerk/cookie/ netwerk/protocol/http/ xpcom/threads/ testing/web-platform/wptrunner.ini
+chromium chromium/chromium 68e9406ef785931489caf6a0ba3fd2d4815a9126 third_party/blink/renderer/core/html/parser/html_tokenizer.cc LICENSE README.md DEPS buildtools/checkdeps/ chrome/browser/ui/tabs/ chrome/browser/ui/views/tabs/ components/sessions/ content/public/ content/browser/renderer_host/ content/browser/web_contents/ content/renderer/ third_party/blink/renderer/core/ third_party/blink/renderer/bindings/ third_party/blink/renderer/platform/scheduler/ third_party/blink/renderer/modules/accessibility/ cc/paint/ cc/trees/ ui/accessibility/ url/ net/http/ net/cookies/ services/network/
+v8 v8/v8 ff634ebd610cac23c82d5a64f17a22565baba794 src/parsing/parser.cc LICENSE* README.md src/parsing/ src/ast/ src/interpreter/ src/strings/ src/numbers/ src/bigint/ src/json/ src/execution/ src/heap/ src/objects/ src/runtime/ src/regexp/ src/builtins/ src/init/
+skia google/skia 721a284bcfc6c6868268f1fd210e89ee23061dce src/core/SkRasterPipeline.h LICENSE README.md include/ src/cpu/ src/core/ src/opts/ src/shaders/ src/effects/ src/pathops/ src/image/ src/sfnt/ src/ports/ src/gpu/ src/sksl/ tests/ gm/ bench/ modules/skcms/
+webkit WebKit/WebKit b543a040045354d10f0cdad7b953dc1211c72d91 Source/WebCore/html/parser/HTMLTokenizer.cpp ReadMe.md Introduction.md Source/WTF/wtf/URL* Source/WebCore/LICENSE* Source/WebCore/Sources.txt Source/WebCore/html/parser/ Source/WebCore/dom/ Source/WebCore/page/ Source/WebCore/Modules/fetch/ Source/WebCore/loader/ Source/WebCore/css/ Source/WebCore/style/ Source/WebCore/rendering/ Source/WebCore/layout/ Source/WebCore/accessibility/ Source/WebCore/bindings/js/ Source/JavaScriptCore/ Source/WebKit/Sources.txt Source/WebKit/UIProcess/ Source/WebKit/WebProcess/ Source/WebKit/NetworkProcess/
+ladybird LadybirdBrowser/ladybird 3009d5e4cf406a68f0e7a92cba020ceb76ef7b52 Libraries/LibWeb/HTML/Parser/HTMLParser.cpp LICENSE README.md Documentation/ Meta/Linters/ Libraries/LibWeb/ Libraries/LibWebView/ Libraries/LibWebCommon/ Libraries/LibFetch/ Libraries/LibJS/ Libraries/LibGC/ Libraries/LibURL/ Libraries/LibGfx/ Libraries/LibIPC/ Services/ UI/
+
+# Standards directory, extracted definitions and conformance inputs.
+specs w3c/browser-specs d33aea69148456597d373708c247eb725b8694bf index.json
+webref w3c/webref ee0213571aac40baaedf7141312dd7ea2c1bc58d ed/index.json LICENSE README.md ed/idl/ ed/css/ ed/elements/ ed/events/ ed/algorithms/ ed/headings/ ed/dfns/ ed/refs/
+wpt web-platform-tests/wpt 268d47fe0e5c674060fc32e088cf956d754715b0 url/resources/urltestdata.json LICENSE.md README.md url/ interfaces/ html/syntax/parsing/ html/webappapis/scripting/ dom/nodes/ dom/events/ css/css-syntax/ css/CSS2/ css/css-flexbox/ css/css-cascade/ css/selectors/ css/css-display/ css/css-position/ css/css-sizing/ css/css-values/ css/css-color/ css/css-backgrounds/ css/css-lists/ css/css-variables/ css/css-box/ css/css-tables/ css/css-overflow/ css/css-inline/ css/support/ css/reference/ fonts/ html/rendering/ fetch/api/ encoding/ resources/testharness.js
+test262 tc39/test262 3bdf15a6e251c469fea90cc613486b84272785a7 INTERPRETING.md LICENSE README.md features.txt harness/ test/language/ test/built-ins/
+
+# Language, platform foundations, HTML and web APIs.
+ecma262 tc39/ecma262 db75a09a00ea648ad4e66657162e7b43f21922f8 spec.html
+ecma402 tc39/ecma402 23eeef2b84c7a89e2dac5a5292c7e688579f0e92 spec/index.html
+wasm WebAssembly/spec 7296ef2a49f97948933a429d754ef3beb4a132ac document/core/index.rst document/ specification/ README.md LICENSE
+infra whatwg/infra c2d734035beca82816ad108e94051b6b2047c539 infra.bs
+webidl whatwg/webidl b0b71950772e6e96a0ff06d79487fe4e2a1757f3 index.bs
+html whatwg/html dfb63a41172a0a91253f9165cf6db69cd6a396ca source
+dom whatwg/dom b86566b9cb3a6bd21feaf0ebc9e8c61a78f68111 dom.bs
+dom-parsing w3c/DOM-Parsing 4151e55584d52c8bbe02bdf157c6bb4c77d1742c index.html
+url whatwg/url a08ef586d5425254f5555838ab91ef80445b5843 url.bs
+urlpattern whatwg/urlpattern 46826721936425cb434c623b21e495a65103aeb5 spec.bs
+encoding whatwg/encoding 12e5ae955f719d0cbb597547af9e1c68b28db923 encoding.bs
+unicode unicode-org/unicodetools 243a758f24ad7d9a900235c580d3ac97de8668e8 unicodetools/data/idna/18.0.0/IdnaTestV2.txt LICENSE README.md unicodetools/data/idna/18.0.0/ unicodetools/data/ucd/18.0.0/
+mime whatwg/mimesniff 37f1785352a8f981965f7e027ead1193b9ec4b18 mimesniff.bs
+quirks whatwg/quirks 47d8fa414a5eceb715e7e0152df56e2c8d55f0e5 quirks.bs
+compat whatwg/compat 59bd280dff00ebae417324c888bbe6378c14eeea compatibility.bs
+console whatwg/console 70e6b50cdd50d8175c400f0d3f454627ffd4b660 index.bs
+fullscreen whatwg/fullscreen 4e75131a85b29340e012efc8ccdb92e828da6e87 fullscreen.bs
+notifications whatwg/notifications 7fb0e6e210516a06b98ac2dbbd5b66a573c199f0 notifications.bs
+push w3c/push-api c5570ad1f779a400cb28e591dd30c76a3d408907 index.html
+geolocation w3c/geolocation ae0b0f62569e5d956abf0e5fab4619be85180a00 index.html
+manifest w3c/manifest 1e75ec722aae0c3847b798f212ae6f62e6fcc268 index.html
+
+# Networking, cookies and storage.
+fetch whatwg/fetch a6bf6049c21a475a4eb11e747021201174f1d683 fetch.bs
+streams whatwg/streams 1635da04cba4f36a491be89f1d727c04566b08d1 index.bs
+xhr whatwg/xhr a28834d08fdd210d7e48210066ef5ee2a8ab7e74 xhr.bs
+websockets whatwg/websockets 330adbd18366872b86c0c3850967c24a1643f3ca index.bs
+compression whatwg/compression 8504fd848e3c80e93ba2816cdee980c9317605a8 index.bs
+http httpwg/httpwg.github.io 4e84bd7af11d45bc5d17b50beebf0dcc101929ca specs/rfc9110.html specs/*.html
+http-drafts httpwg/http-extensions b3cbf06cc16c127e1353a303103cccdc1b330432 draft-ietf-httpbis-rfc6265bis.md
+quic quicwg/base-drafts 0921ecf145ab25f3936531462bdde145ce07ebcf rfc9000.md
+tls tlswg/tls13-spec c728b4efb4c12159371279227df6464541eafb58 rfc9846.md
+suffixes publicsuffix/list fb7b2f6c14cfb03225337305b59adbc9a0fadc1e public_suffix_list.dat LICENSE README.md tests/
+cookie-store whatwg/cookiestore 0e66a617ac53406af1c72700a1c712cfcb0ab2ad index.bs
+storage whatwg/storage a3697813368099533bea4057038f1b3cc58076fc storage.bs
+indexeddb w3c/IndexedDB f9f83f196f8501429282ff1747ebcbe35d41381a index.bs
+file w3c/FileAPI 3321f200e6e7233f41247c86b9feef214e63229e index.bs
+fs whatwg/fs 90a9c1fc9223cfb17ae2bfa120b086ee86507a6b index.bs
+workers w3c/ServiceWorker fcedc6e3450ef3b52539603a2e534e15b84431d5 index.bs
+
+# Policy and browser security.
+csp w3c/webappsec-csp a204fd8e7dbc8455d5efa43bbffde063aff04e4a index.bs
+referrer w3c/webappsec-referrer-policy cc435b05ca4a94f7f1a139be5074b168d20014db index.src.html
+mixed-content w3c/webappsec-mixed-content a4eacecdbaab867f6de126c4048662bac2ad4b4b index.bs
+secure-contexts w3c/webappsec-secure-contexts 68191bb08a685c1e2d2270e72d2b14b36ba96f42 index.bs
+permissions w3c/permissions 46a8959bd9e4639ac6dc45f13d74a08235985ca8 index.html
+permissions-policy w3c/webappsec-permissions-policy 9139a18dd5e1f0de8b96ba636e79784b80170721 index.bs
+fetch-metadata w3c/webappsec-fetch-metadata 388c204d54306eba416e850358bd8db2fa484a0d index.bs
+integrity w3c/webappsec-subresource-integrity 632bf53a241e927330e491d909da8f0b6ae5f4b2 index.bs
+upgrade w3c/webappsec-upgrade-insecure-requests 87d0b9dd8c0718192497dd80490d4995361d041d index.bs
+trusted-types w3c/webappsec-trusted-types afcdd4634f6c85056e9c5f39fc1fe75486ea2bc5 spec/index.bs
+clear-site-data w3c/webappsec-clear-site-data 33652a81f4448c49bb335f300753c117657ad272 index.src.html
+credentials w3c/webappsec-credential-management 2ee1eef8ec16c488988dfd2734909646dc7e161e index.bs
+webauthn w3c/webauthn 2769f8cc0573b64b46c466ed3c84b087f59f74d3 index.bs
+webcrypto w3c/webcrypto 9c45cc567f6fc0f3c7f6c130b244015879926837 spec/Overview.html
+
+# Styling, layout, text, graphics and multimedia.
+css w3c/csswg-drafts a4b5689780f881b0fb495535ce5d3f6779a048f1 css-syntax-3/Overview.bs LICENSE.md **/*.bs **/*.bsi **/Overview.html **/*.src.html
+houdini w3c/css-houdini-drafts eeb247869ef67947c6a281d6896834f5225ceece css-paint-api/Overview.bs
+svg w3c/svgwg d34127e2c13bd29b46735ec152617db995210cd6 master/struct.bs LICENSE.md master/*.bs master/*.html master/*.xml
+mathml w3c/mathml-core 5acfeced07cbf28aab6d81588c5ca832ccd8bd1f spec.html
+woff w3c/woff c509acda9b5e4b976b1f07d268c47b67e1430047 woff2/index.html LICENSE.md woff1/spec/Overview.html
+webgl KhronosGroup/WebGL 2b9666b8a8d14939e0f3133b6b1e74f0e41b8d4b specs/latest/2.0/index.html LICENSE.txt specs/latest/
+webgpu gpuweb/gpuweb 375fd01398683db48c8b2fadab482d0abce0a9d9 spec/index.bs LICENSE.md spec/ wgsl/
+webaudio WebAudio/web-audio-api f0d739d8363bc15e73b345bf34551fca6d280f36 index.bs
+codecs w3c/webcodecs 24fb25dab503ffbc7c4ecb1e3bc3e54895fd1ac0 index.src.html
+media-source w3c/media-source 5ab8ec0480c40183a2681fd0e42cbc82c0133990 media-source-respec.html
+encrypted-media w3c/encrypted-media 913dd3a483cd4c82953560622f127336c30d49c9 encrypted-media-respec.html
+media-capture w3c/mediacapture-main a4907e28c70fcfdd766a8de2c057c2b445c2e570 getusermedia.html
+webrtc w3c/webrtc-pc b129d62b2e1b24e7167d743e2a6eaaf0664a90e3 webrtc.html
+
+# Input, editing and accessibility. ARIA now includes the mapping and accessible name specs.
+ui-events w3c/uievents 8c1b80982c16b10f28a210e4541ac799dbe39a51 index.bs
+pointer-events w3c/pointerevents 6247470ce892f64667e70208d3085a21b2ad0d14 index.html
+input-events w3c/input-events 9758626096bfae9a3181ab370542b576a41e74f1 index.html
+selection w3c/selection-api b475d4ba72cbe08f5015040dcd9fb4cf9133dd00 index.html
+clipboard w3c/clipboard-apis 6201fd15cf28cfefbcf3b920dd04edfc0fa61753 index.bs
+orientation w3c/screen-orientation 3ac81744dc1492090104a5ee2ac241bd01090e34 index.html
+aria w3c/aria 7c5538393f1653df2170e16c5912f1e4ba4bc71b index.html
+wcag w3c/wcag d319a6c62f7fd585e4bbbf549f07a15bdeadcd71 guidelines/index.html LICENSE.md guidelines/
+
+# Timing, observers and automation.
+clock w3c/hr-time 76c362ed3194d99d8563608be0bb6a73e06935b8 index.bs
+navigation-timing w3c/navigation-timing b2902b1f38848783f25b081b9c1596b64665e4ab index.bs
+resource-timing w3c/resource-timing 316fdefe2e2eb876a5343297c542b1dbd35bfb50 index.bs
+performance w3c/performance-timeline d99dd5cc550e3c8324348d64a426b2aaa8880e4f index.bs
+intersection w3c/IntersectionObserver a001b855df0b047500a3ed604b222ad603576659 index.bs
+webdriver w3c/webdriver 49d302232f5cfb5801db3cd49d4cde205ccd6976 index.html
+bidi w3c/webdriver-bidi 86886406975efb62ff580b4424d504ca539c52fc index.bs

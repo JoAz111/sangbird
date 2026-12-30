@@ -1,0 +1,21 @@
+browser/navigation/broken.blood
+namespace navigation
+
+fn walk(rows: u64) -> u64 {
+    // TO<join>DO: later
+    let now = std.sys.Clock.now()
+    while rows > 0 { rows -= 1 }
+    let a = 1; let b = 2
+    assert rows == 0 && now > 0
+    let max_rows = Option.Some { value: 1 }<tab>
+    try { f()? } catch { _ => 0 }
+    try { f()? } catch {
+        A {} => 0
+        _ => 1
+    }
+    step(rows)
+}
+
+priv fn step(rows: u64) -> u64 {
+    walk(rows)
+}

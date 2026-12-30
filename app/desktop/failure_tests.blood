@@ -1,0 +1,203 @@
+/// Exercise renderer failure and teardown with the native Metal runner and synthetic documents.
+namespace desktop
+
+/// Substitute only the process on the first pane, retaining the actual browser grant,
+/// route and sibling. Drive the UI until the failed child is reaped and its pixels retired.
+priv fn bad_window(mode: u64) needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Process, ui.WindowHost,
+    sandbox.Guard, sandbox.Monitor, sandbox_macos.Controls
+} fails { std.sys.IoError } {
+    let r = ui.app.Runner.open_headless<ui.app.Main, Msg>(.Scale1x)
+    defer r.close()
+    r.set_idle_wait_ms(0)
+    let ids = navigation.Routes.open()
+    defer navigation.Routes.dispose(move ids)
+    let pool = Vec.new_linear<renderers.Live>()
+    defer shutdown(move pool)
+    std.sys.Fs.make_dir_all("/local/site")?
+    std.sys.write_text("/local/secret.js", "not available")?
+    std.sys.write_text("/local/site/page.html", "<title>Original</title>")?
+    let s = start(.Some("/local/site/page.html"))
+    split(mut s)
+    assert settle(mut s, mut r, mut ids, mut pool)
+    let original = s.cards[0].source.clone()
+    let sibling = s.cards[1].document
+    let other = pixel(pixels(mut r), 816, 150)
+    act(mut s, .Reload)
+    assert turn(mut s, mut r, mut ids)
+    assert s.cards[0].pending.is_some()
+    s.cards[0].html = .Some([mode.to_u8()])
+    let program = if mode == 11 { "/usr/bin/false" } else { "./out/isolation" }
+    start_child(mut s.cards[0], mut pool, program)
+    let pid = renderers.pid(pool[pool.len() - 1])
+    let start = std.sys.Clock.now()
+    let sent = false
+    // Ends: the child is reaped or the deadline expires even if no bytes arrive.
+    while std.sys.Clock.now() - start < 9000000000 {
+        if pump(mut s, mut ids, mut pool, "./out/renderer") { r.invalidate(ui.app.MAIN) }
+        assert turn(mut s, mut r, mut ids)
+        if !sent && s.cards[0].document.is_some() {
+            for i in 0..pool.len() {
+                if renderers.pid(pool[i]) != pid { continue }
+                if mode == 9 || mode == 14 { renderers.close(mut pool[i]) }
+                if mode == 13 { enqueue(mut s.cards[0], .Input { x: 1, y: 1 }) }
+                sent = true
+            }
+        }
+        if !s.cards[0].problem.is_empty() && pool.len() == 1 { break }
+    }
+    assert !sandbox_macos.exists(pid)
+    assert !s.cards[0].problem.is_empty()
+    assert s.cards[0].source == original
+    assert s.cards[0].image.is_none()
+    assert s.cards[1].document == sibling
+    assert pixel(pixels(mut r), 816, 150) == other
+    if mode == 9 || mode >= 13 { assert sent }
+    act(mut s, .Reload)
+    assert settle(mut s, mut r, mut ids, mut pool)
+    assert s.cards[0].title == "Original"
+}
+
+test "hostile renderer leaves a working split and reload action" {
+    provide {
+        std.sys.Host, ui.WindowHost, std.Unsafe, sandbox_macos.Host, sandbox_macos.Controls
+    } {
+        provide { std.sys.MemFs } {
+            for mode in 0..15 { bad_window(mode)? }
+        }
+    }
+}
+
+/// Include input dispatch, forced redraw, texture work and the parent process poll.
+priv fn measure_window(stress: bool) needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, ui.WindowHost,
+    sandbox.Guard, sandbox.Monitor
+} fails { std.sys.IoError } {
+    let r = ui.app.Runner.open_headless<ui.app.Main, Msg>(.Scale1x)
+    defer r.close()
+    r.set_idle_wait_ms(0)
+    let ids = navigation.Routes.open()
+    defer navigation.Routes.dispose(move ids)
+    let pool = Vec.new_linear<renderers.Live>()
+    defer shutdown(move pool)
+    let html = "<style>body{margin:0}div{height:800px;background:red}"
+    html.push("p{height:800px;margin:0;background:blue}</style><div></div><p></p>")
+    std.sys.Fs.make_dir_all("/site")?
+    std.sys.write_text("/site/healthy.html", html)?
+    let s = start(.Some("/site/healthy.html"))
+    split(mut s)
+    split(mut s)
+    assert turn(mut s, mut r, mut ids)
+    assert s.cards.len() == 3
+    assert settle(mut s, mut r, mut ids, mut pool)
+    let rect = shell.panes(s.view, s.snap)[0]
+    let x = (rect.x + rect.width / 2.0).to_u64()
+    assert pixel(pixels(mut r), x, 250) == 0xff0000ff
+    for i in 1..3 {
+        let key = s.cards[i].source.clone() ?? fail std.sys.io(.Invalid, "missing split")
+        let visit = Visit { tab: key.tab, action: .Reload }
+        if s.cards[i].image.take() is .Some(old) {
+            let _ = r.with_window(ui.app.MAIN) { mut w => w.release_image(old) }
+        }
+        present(mut s, i, key, .Some(visit), mut ids)
+        let script = if i == 1 { "while(true){}" } else { "var a=[];while(true){a.push([1])}" }
+        if stress { s.cards[i].html = .Some(std.bytes.of_str("<script>$script</script>")) }
+    }
+    let samples: Vec<u64> = []
+    let overlap: u64 = 0
+    let scrolled = false
+    let begin = std.sys.Clock.now()
+    for i in 0..100 {
+        let start = std.sys.Clock.now()
+        assert start - begin < 10000000000
+        if i == 5 {
+            assert inject(mut r, mut s, .Wheel { x: x.to_f32(), y: 250.0, dy: 800.0 })
+        }
+        r.invalidate(ui.app.MAIN)
+        assert turn(mut s, mut r, mut ids)
+        let _ = pump(mut s, mut ids, mut pool, "./out/renderer")
+        samples.push(std.sys.Clock.now() - start)
+        if s.cards[1].pending.is_some() && s.cards[2].pending.is_some() {
+            overlap += 1
+            if i > 5 && !scrolled { scrolled = pixel(pixels(mut r), x, 250) == 0x0000ffff }
+        }
+    }
+    if stress { assert scrolled }
+    assert pixel(pixels(mut r), x, 250) == 0x0000ffff
+    assert s.cards[0].problem.is_empty()
+    samples.sort()
+    let median = (samples[49] + samples[50]) / 2000
+    let p95 = samples[94] / 1000
+    std.sys.Stdio.eprintln("Metal stress=$stress n=100 overlap=$overlap $median us p95=$p95 us")
+}
+
+test "Metal turns scroll a sibling during infinite script and allocation" {
+    provide { std.sys.Host, ui.WindowHost, std.Unsafe, sandbox_macos.Host } {
+        provide { std.sys.MemFs } {
+            measure_window(false)?
+            measure_window(true)?
+        }
+    }
+}
+
+/// Observe the exact operating system children before and after closing or quitting.
+priv fn churn(quit: bool, count: u64) needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, ui.WindowHost,
+    sandbox.Guard, sandbox.Monitor, sandbox_macos.Controls
+} {
+    let r = ui.app.Runner.open_headless<ui.app.Main, Msg>(.Scale1x)
+    defer r.close()
+    r.set_idle_wait_ms(0)
+    let ids = navigation.Routes.open()
+    defer navigation.Routes.dispose(move ids)
+    let pool = Vec.new_linear<renderers.Live>()
+    let s = start(.None)
+    let pids: Vec<u32> = []
+    for i in 0..count {
+        open(mut s, .Today, ORDER, "loading $i")
+        assert turn(mut s, mut r, mut ids)
+        assert s.cards[0].pending.is_some()
+        if quit { s.cards[0].html = .Some(std.bytes.of_str("<script>while(true){}</script>")) }
+        start_child(mut s.cards[0], mut pool, "./out/renderer")
+        let index = pool.len() - 1
+        let pid = renderers.pid(pool[index])
+        assert sandbox_macos.exists(pid)
+        pids.push(pid)
+        if quit { continue }
+        assert (try renderers.poll(mut pool[index])) is .Ok(_)
+        let cmds = ui.Cmds.new<Msg>()
+        on(mut s, .Key(.CmdW), mut cmds)
+        assert turn(mut s, mut r, mut ids)
+        let _ = pump(mut s, mut ids, mut pool, "./out/renderer")
+    }
+    let start = std.sys.Clock.now()
+    if quit {
+        assert pool.len() == count
+        for i in 0..pool.len() {
+            // Ends: the complete load has been submitted or startup exceeded its deadline.
+            while !renderers.awaiting_paint(pool[i]) {
+                assert std.sys.Clock.now() - start < 5000000000
+                assert (try renderers.poll(mut pool[i])) is .Ok(.Pending)
+            }
+        }
+    } else {
+        // Ends: only the selected tab remains or five seconds expire.
+        while pool.len() > 1 && std.sys.Clock.now() - start < 5000000000 {
+            let _ = pump(mut s, mut ids, mut pool, "./out/renderer")
+        }
+        for pid in pids { assert !sandbox_macos.exists(pid) }
+    }
+    shutdown(move pool)
+    assert pids.len() == count
+    for pid in pids { assert !sandbox_macos.exists(pid) }
+    std.sys.Stdio.eprintln("quit=$quit checked $count pids gone")
+}
+
+test "rapid tab close and quit during launch leave no child" {
+    provide {
+        std.sys.Host, ui.WindowHost, std.Unsafe, sandbox_macos.Host, sandbox_macos.Controls
+    } {
+        churn(false, 50)
+        churn(true, 10)
+    }
+}

@@ -1,0 +1,241 @@
+/// CraCore CloseSuccessor, SidebarClose and AutoArchiveTimes at d0fc6914.
+namespace session
+
+@derive(Copy, Eq)
+pub enum Disposition { DeselectKeepingPage, DeselectGoingHome, UnloadToPinnedPage }
+
+/// SidebarClose.tab: an at-home background pin offers Archive instead of a minus.
+pub fn keep_pin(p: Space, row: Item, peeked: bool) -> bool {
+    if row.kind != .Pinned { return false }
+    if peeked || p.selected == .Some(row.id) || row.saved_url != row.live_url { return true }
+    for pane in p.panes {
+        if p.focused_pane != .None && pane.item == row.id { return true }
+    }
+    false
+}
+
+/// The row button is distinct from a pin's menu Close command.
+priv fn row_close(mut p: Space, id: ItemId, rev: u64, now: u64) -> bool {
+    let .Some(i) = find(p, id) else { return false }
+    let remove = p.items[i].kind == .Pinned && !keep_pin(p, p.items[i], false)
+    if !close(mut p, id, false, .Above, rev, now) { return false }
+    if remove {
+        assert !p.items[i].loaded
+        assert p.selected != .Some(id)
+        p.items[i].archived = rev
+        p.items[i].archived_ms = now
+    }
+    true
+}
+
+/// A quiet Favorite can stay resident after the keyboard shortcut.
+pub fn disposition(row: Item, menu: bool) -> Disposition {
+    if row.kind != .Favorite || menu || row.audible { return .UnloadToPinnedPage }
+    if row.live_url == row.saved_url { .DeselectKeepingPage } else { .DeselectGoingHome }
+}
+
+/// Only loaded, visible Today tabs participate in the two link-based choices.
+priv fn counts(p: Space, id: ItemId) -> bool {
+    let .Some(i) = find(p, id) else { return false }
+    let row = p.items[i]
+    row.kind == .Today && row.loaded && !row.closed_with_cmd_w
+}
+
+/// Prefer children, opener, display history (including pins), then a physical neighbor.
+pub fn successor(p: Space, closing: ItemId, prefer: Direction) -> Option<ItemId> {
+    let .Some(i) = find(p, closing) else { return .None }
+    let today = p.items[i].kind == .Today
+    // CraCore afterPinned: a pinned or Favorite split skips the history walk.
+    if !today {
+        for pane in p.panes { if pane.item == closing { return .None } }
+    }
+    if today {
+        for child in p.items[i].opened_items {
+            if child != closing && counts(p, child) { return .Some(child) }
+        }
+        if p.items[i].referrer_item is .Some(id) {
+            if id != closing && counts(p, id) { return .Some(id) }
+        }
+    }
+    let newest: u64 = 0
+    let previous: Option<ItemId> = .None
+    let above: Option<ItemId> = .None
+    let below: Option<ItemId> = .None
+    for k in 0..p.items.len() {
+        let row = p.items[k]
+        if k == i || row.archived != 0 { continue }
+        if row.loaded && !row.closed_with_cmd_w && row.shown > newest {
+            previous = .Some(row.id)
+            newest = row.shown
+        }
+        if row.kind != .Today { continue }
+        if k < i { above = .Some(row.id) }
+        if k > i && below == .None { below = .Some(row.id) }
+    }
+    assert above != .Some(closing)
+    assert below != .Some(closing)
+    assert previous != .Some(closing)
+    if previous != .None || !today { return previous }
+    if prefer == .Below && below != .None { return below }
+    if above != .None { above } else { below }
+}
+
+/// Unloading clears the live history so Back cannot resurrect an abandoned pin page.
+priv fn retire(mut row: Item, rev: u64, now: u64, menu: bool) {
+    assert row.archived == 0
+    assert row.kind != .Folder
+    let policy = disposition(row, menu)
+    row.closed_with_cmd_w = !menu
+    if row.kind == .Today {
+        row.archived = rev
+        row.archived_ms = now
+    } else if policy != .DeselectKeepingPage {
+        row.live_url = row.saved_url.clone()
+    }
+    if policy != .DeselectKeepingPage {
+        row.back = []
+        row.forward = []
+    }
+    if policy == .UnloadToPinnedPage {
+        row.loaded = false
+        row.audible = false
+    }
+    assert !row.audible
+}
+
+/// Removing a background pane leaves the focused ID alone. Collapse singleton groups.
+priv fn close(
+    mut p: Space, item: ItemId, menu: bool, prefer: Direction, rev: u64, now: u64
+) -> bool {
+    let .Some(i) = find(p, item) else { return false }
+    if p.items[i].kind == .Folder { return false }
+    let next: Option<ItemId> = .None
+    if p.selected == .Some(item) { next = successor(p, item, prefer) }
+    retire(mut p.items[i], rev, now, menu)
+    for j in 0..p.panes.len() {
+        if p.panes[j].item != item { continue }
+        let _ = p.panes.remove(j) ?? return false
+        assert !p.panes.is_empty()
+        if p.items[i].kind == .Today {
+            next = .Some(p.panes[std.num.min(j, p.panes.len() - 1)].item)
+        }
+        if p.panes.len() == 1 {
+            p.panes = []
+            p.focused_pane = .None
+        }
+        break
+    }
+    if p.selected == .Some(item) {
+        p.selected = .None
+        p.focused_pane = .None
+        if next is .Some(id) {
+            let .Some(k) = find(p, id) else { return false }
+            focus(mut p, k, rev, now)
+        }
+    }
+    assert p.selected != .Some(item)
+    assert p.panes.len() != 1
+    true
+}
+
+/// Keep visible panes and audio alive. Swift's cutoff is strict, including at exactly 12h.
+priv fn eligible(p: Space, row: Item, now: u64, automatic: bool) -> bool {
+    if row.kind != .Today || row.archived != 0 || row.audible { return false }
+    for pane in p.panes { if pane.item == row.id { return false } }
+    if !automatic { return true }
+    if p.selected == .Some(row.id) { return false }
+    let age: u64 = if row.little { 21600000 } else { p.profile.archive_ms }
+    age > 0 && now.saturating_sub(row.last_active_ms) > age
+}
+
+/// One revision labels every eligible row, retaining order even around audible exceptions.
+priv fn archive(mut p: Space, rev: u64, now: u64, automatic: bool) -> bool {
+    let changed = false
+    let keep = false
+    for row in p.items {
+        if p.selected != .Some(row.id) && eligible(p, row, now, automatic) { keep = true }
+    }
+    for i in 0..p.items.len() {
+        if !eligible(p, p.items[i], now, automatic) { continue }
+        if keep && p.selected == .Some(p.items[i].id) { continue }
+        if p.selected == .Some(p.items[i].id) { p.selected = .None }
+        retire(mut p.items[i], rev, now, true)
+        assert p.items[i].archived == rev
+        assert !p.items[i].loaded
+        changed = true
+    }
+    changed
+}
+
+/// A single supplied time drives the sweep across all spaces.
+priv fn auto_archive_eligible(mut s: Session, now: u64) -> bool {
+    assert !s.spaces.is_empty()
+    assert s.spaces.len() <= 32
+    let rev = s.revision
+    let changed = false
+    for i in 0..s.spaces.len() {
+        if archive(mut s.spaces[i], rev, now, true) { changed = true }
+    }
+    changed
+}
+
+/// Preserve the selection when other rows can be cleared first (#clear-today-floating-undo).
+priv fn clear_today(mut p: Space, rev: u64, now: u64) -> bool {
+    let batch = Batch { revision: rev, selected: p.selected }
+    if !archive(mut p, rev, now, false) { return false }
+    if p.batches.len() == 512 { let _ = p.batches.remove(0) ?? return false }
+    p.batches.push(batch)
+    assert !p.batches.is_empty()
+    assert p.batches.len() <= 512
+    true
+}
+
+/// Skip exhausted batches after individual restores, keeping the original physical order.
+priv fn undo(mut p: Space, rev: u64, now: u64) -> bool {
+    // Ends: each pop consumes one of at most 512 batches.
+    while !p.batches.is_empty() {
+        let batch = p.batches.pop() ?? return false
+        let changed = false
+        for j in 0..p.items.len() {
+            if p.items[j].archived != batch.revision { continue }
+            assert p.items[j].kind == .Today
+            assert !p.items[j].loaded
+            p.items[j].archived = 0
+            p.items[j].archived_ms = 0
+            changed = true
+        }
+        if !changed { continue }
+        if batch.selected is .Some(id) {
+            if find(p, id) is .Some(i) { focus(mut p, i, rev, now) }
+        }
+        return true
+    }
+    false
+}
+
+/// Revision order settles ties even when multiple closes have the same timestamp.
+priv fn restore_last_closed(mut s: Session, now: u64) -> bool {
+    let newest: u64 = 0
+    let a: u64 = 0
+    let k: u64 = 0
+    for i in 0..s.spaces.len() {
+        if s.spaces[i].profile != s.spaces[s.active].profile { continue }
+        for j in 0..s.spaces[i].items.len() {
+            let batch = s.spaces[i].items[j].archived
+            if batch > 0 && batch >= newest {
+                newest = batch
+                a = i
+                k = j
+            }
+        }
+    }
+    if newest == 0 { return false }
+    assert newest < s.revision
+    assert s.spaces[a].items[k].kind != .Folder
+    s.active = a
+    s.spaces[a].items[k].archived = 0
+    s.spaces[a].items[k].archived_ms = 0
+    let rev = s.revision
+    focus(mut s.spaces[a], k, rev, now)
+    true
+}

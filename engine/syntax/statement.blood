@@ -1,0 +1,338 @@
+/// ECMA-262 §14 and §12.10. Statement lists, loop headers and ASI are separate tasks.
+namespace syntax
+
+/// Insert a semicolon only at a line boundary, closing brace or EOF.
+priv fn semi(mut p: Parser) fails { Error } {
+    assert p.i > 0
+    assert token(p, p.i - 1).end <= token(p, p.i).at
+    if eat(mut p, .Semi) || token(p, p.i).newline || here(p) == .RBrace { return }
+    fail error(p, "semicolon")
+}
+
+/// Recognize a declaration head without consuming contextual identifiers.
+priv fn declaration(p: Parser, i: u64) -> bool {
+    let next = word(p, i + 1)
+    let id = token(p, i + 1).kind == .Word && next != .KIn && next != .KInstanceof
+    match word(p, i) {
+        .KVar | .KConst => true
+        .KLet => id || next == .LBracket || next == .LBrace
+        .KUsing => id && !token(p, i + 1).newline
+        .KAwait => next == .KUsing && !token(p, i + 1).newline && using_binding(p)
+        _ => false
+    }
+}
+
+/// Schedule a declarator list and suppress ASI within a for header.
+priv fn declare(mut p: Parser, header: bool) fails { Error } {
+    assert !header || p.ctx.loops > 0
+    assert p.i <= p.source.len()
+    wrap(mut p, .Declaration, false, 0)
+    if token(p, p.i).escaped { fail error(p, "escaped declaration") }
+    if eat(mut p, .KAwait) && !p.ctx.async_fn { fail error(p, "await using") }
+    if token(p, p.i).escaped { fail error(p, "escaped using") }
+    if here(p) == .KUsing && !p.ctx.function && !header && p.mode != .Module
+        && p.block_depth == 0 { fail error(p, "top level using") }
+    advance(mut p)
+    if !header { p.jobs.push(.Asi) }
+    p.jobs.push(.Decl { header })
+}
+
+/// Select one statement production with declaration restrictions for single arms.
+priv fn statement(mut p: Parser, single: bool) fails { Error } {
+    assert p.ctx.label_base <= p.labels.len()
+    assert p.i <= p.source.len()
+    let op = here(p)
+    let next = word(p, p.i + 1)
+    let async_fn = op == .KAsync && next == .KFunction && !token(p, p.i + 1).newline
+    if single && op == .KLet && next == .LBracket { fail error(p, "let array") }
+    if declaration(p, p.i) && !(op == .KLet && (single || token(p, p.i).escaped)) {
+        if single && op != .KVar { fail error(p, "single declaration") }
+        return declare(mut p, false)?
+    }
+    if op == .KFunction || async_fn {
+        if single && (p.ctx.strict || async_fn || next == .Mul) { fail error(p, "single function") }
+        return function(mut p, true, false, async_fn, false)?
+    }
+    if op == .KClass {
+        if single { fail error(p, "single class") }
+        return class_start(mut p, true, false)?
+    }
+    if op == .KExport || (op == .KImport && next != .LParen && next != .Dot) {
+        if single || p.block_depth != 0 || p.ctx.function || p.mode != .Module {
+            fail error(p, "module context")
+        }
+        return module_item(mut p)?
+    }
+    if next == .Colon && token(p, p.i).kind == .Word { return label(mut p)? }
+    if token(p, p.i).escaped { return expression_statement(mut p) }
+    match op {
+        .Semi => leaf(mut p, .Empty)?
+        .LBrace => p.jobs.push(.Block)
+        .KBreak | .KContinue | .KReturn | .KThrow | .KDebugger => abrupt(mut p, op)?
+        .KIf | .KWhile | .KWith | .KDo | .KFor | .KSwitch => branch(mut p, op)?
+        .KTry => {
+            wrap(mut p, .Try, false, 0)
+            advance(mut p)
+            p.jobs.push(.TryEnd)
+            p.jobs.push(.Block)
+        }
+        _ => expression_statement(mut p)
+    }
+}
+
+/// Retain the expression result until the statement terminator is consumed.
+priv fn expression_statement(mut p: Parser) {
+    assert p.i <= p.source.len()
+    wrap(mut p, .Statement, false, 0)
+    p.jobs.push(.Asi)
+    p.jobs.push(.Expr { rank: 1, no_in: false })
+}
+
+/// One previous head per label permits shadowing across function boundaries.
+@derive(Copy)
+priv struct LabelEntry { name: u64, old: u64, looped: bool, at: u64 }
+
+/// Push a scoped label until its statement completes.
+priv fn label(mut p: Parser) fails { Error } {
+    assert p.ctx.label_base <= p.labels.len()
+    assert token(p, p.i).kind == .Word
+    assert word(p, p.i + 1) == .Colon
+    let id = token(p, p.i).id
+    // Grow once per new intern ID, independent of the current label depth.
+    for _ in p.label_heads.len()..(id + 1) { p.label_heads.push(NONE) }
+    let old = p.label_heads[id]
+    if old != NONE && old >= p.ctx.label_base { fail error(p, "duplicate label") }
+    p.label_heads[id] = p.labels.len()
+    wrap(mut p, .Label, false, 0)
+    label_name(mut p)?
+    need(mut p, .Colon)?
+    let looped = match here(p) { .KFor | .KWhile | .KDo => true, _ => false }
+    if looped {
+        let j = p.labels.len()
+        let at = p.i - 2
+        // Ends: a contiguous label chain is visited only at its final loop, once per label.
+        while j > p.ctx.label_base && p.labels[j - 1].at + 2 == at {
+            j -= 1
+            p.labels[j].looped = true
+            at = p.labels[j].at
+        }
+    }
+    p.labels.push(LabelEntry { name: id, old, looped, at: p.i - 2 })
+    p.jobs.push(.PopLabel)
+    p.jobs.push(.Statement { single: true })
+}
+
+/// Apply restricted line breaks and check the current jump targets.
+priv fn abrupt(mut p: Parser, op: Code) fails { Error } {
+    assert p.ctx.label_base <= p.labels.len()
+    assert op == here(p)
+    let k: Kind = match op {
+        .KReturn => .Return
+        .KThrow => .Throw
+        .KBreak => .Break
+        .KContinue => .Continue
+        _ => .Debugger
+    }
+    if k == .Return && !p.ctx.function { fail error(p, "return outside function") }
+    wrap(mut p, k, false, 0)
+    advance(mut p)
+    let next = token(p, p.i)
+    let end = next.newline || here(p) == .Semi || here(p) == .RBrace
+    p.jobs.push(.Asi)
+    if k == .Throw && end { fail error(p, "throw expression") }
+    if k is .Break | .Continue {
+        let ok = p.ctx.loops > 0 || (k == .Break && p.ctx.switches > 0)
+        if !end {
+            ok = false
+            if next.id < p.label_heads.len() {
+                let j = p.label_heads[next.id]
+                if j != NONE && j >= p.ctx.label_base { ok = k == .Break || p.labels[j].looped }
+            }
+            label_name(mut p)?
+        }
+        if !ok { fail error(p, "jump target") }
+    } else if !end && k != .Debugger { p.jobs.push(.Expr { rank: 1, no_in: false }) }
+}
+
+/// Install break and continue targets until the entire control statement reduces.
+priv fn branch(mut p: Parser, op: Code) fails { Error } {
+    assert op == here(p)
+    assert p.ctx.label_base <= p.labels.len()
+    let k: Kind = match op {
+        .KIf => .If
+        .KWith => .With
+        .KFor => .For
+        .KWhile => .While
+        .KDo => .Do
+        _ => .Switch
+    }
+    if k == .With && p.ctx.strict { fail error(p, "strict with") }
+    let async_for = k == .For && word(p, p.i + 1) == .KAwait
+    if async_for && !p.ctx.async_fn { fail error(p, "for await") }
+    wrap(mut p, k, false, if async_for { ASYNC } else { 0 })
+    advance(mut p)
+    p.jobs.push(.Restore { ctx: p.ctx })
+    if k is .For | .While | .Do { p.ctx.loops += 1 }
+    if k == .Switch {
+        p.ctx.switches += 1
+        p.jobs.push(.SwitchStart)
+        p.jobs.push(.Condition)
+        return
+    }
+    if k == .If { p.jobs.push(.Else) }
+    if k == .Do { p.jobs.push(.DoEnd) }
+    p.jobs.push(.Statement { single: true })
+    if k == .For {
+        if async_for { advance(mut p) }
+        need(mut p, .LParen)?
+        p.jobs.push(.ForNext { async_for })
+        if here(p) == .Semi { empty(mut p) }
+        else if declaration(p, p.i) { declare(mut p, true)? }
+        else { p.jobs.push(.Expr { rank: 1, no_in: true }) }
+    } else if k != .Do { p.jobs.push(.Condition) }
+}
+
+/// Distinguish classic and iteration headers after the no-in expression.
+priv fn for_next(mut p: Parser, async_for: bool) fails { Error } {
+    assert p.ctx.loops > 0
+    assert !p.values.is_empty()
+    assert !async_for || p.ctx.async_fn
+    if async_for && here(p) != .KOf { fail error(p, "for await of") }
+    if here(p) == .KIn || here(p) == .KOf {
+        if token(p, p.i).escaped { fail error(p, "escaped of") }
+        let of = here(p) == .KOf
+        leaf(mut p, .Key)?
+        p.jobs.push(.Round)
+        p.jobs.push(.Expr { rank: if of { 2 } else { 1 }, no_in: false })
+        return
+    }
+    need(mut p, .Semi)?
+    p.jobs.push(.ForUpdate)
+    if here(p) == .Semi { empty(mut p) }
+    else { p.jobs.push(.Expr { rank: 1, no_in: false }) }
+}
+
+/// Consume one switch clause or statement, tracking the unique default.
+priv fn cases(mut p: Parser, seen: bool) fails { Error } {
+    assert p.ctx.switches > 0
+    assert p.block_depth > 0
+    if eat(mut p, .RBrace) {
+        p.block_depth -= 1
+        return
+    }
+    if here(p) == .KCase || here(p) == .KDefault {
+        let fallback = here(p) == .KDefault
+        if fallback && seen { fail error(p, "duplicate default") }
+        p.jobs.push(.Cases { seen: seen || fallback })
+        wrap(mut p, .Case, false, 0)
+        advance(mut p)
+        p.jobs.push(.Colon)
+        if !fallback { p.jobs.push(.Expr { rank: 1, no_in: false }) }
+    } else {
+        if word(p, p.i - 1) == .LBrace { fail error(p, "case expected") }
+        p.jobs.push(.Cases { seen })
+        p.jobs.push(.Statement { single: false })
+    }
+}
+
+/// Require a handler or finally after a completed try block.
+priv fn try_end(mut p: Parser) fails { Error } {
+    assert top(p).kind == .Block
+    assert top(p).past.to_u64() == p.i
+    if here(p) != .KCatch {
+        need(mut p, .KFinally)?
+        p.jobs.push(.Block)
+        return
+    }
+    p.jobs.push(.Finally)
+    wrap(mut p, .Catch, false, 0)
+    advance(mut p)
+    p.jobs.push(.Block)
+    if eat(mut p, .LParen) {
+        p.jobs.push(.Round)
+        p.jobs.push(.Expr { rank: 2, no_in: false })
+    }
+}
+
+/// Execute a pending statement continuation on the parser stack.
+priv fn control(mut p: Parser, task: Task) fails { Error } {
+    assert p.i <= p.source.len()
+    assert p.block_depth <= p.i
+    match task {
+        .Statements { root } => {
+            if root && token(p, p.i).kind == .End { return }
+            if !root && eat(mut p, .RBrace) {
+                p.block_depth -= 1
+                return
+            }
+            p.jobs.push(.Statements { root })
+            p.jobs.push(.Statement { single: false })
+        }
+        .Statement { single } => statement(mut p, single)?
+        .Block => {
+            wrap(mut p, .Block, false, 0)
+            need(mut p, .LBrace)?
+            p.block_depth += 1
+            p.jobs.push(.Statements { root: false })
+        }
+        .Decl { header } => {
+            p.jobs.push(.DeclMore { header })
+            wrap(mut p, .Declarator, false, 0)
+            // Only an initializer can extend a binding identifier into an expression.
+            // Leave the following token available to ASI, including an ambiguous slash.
+            if !header && p.current.kind == .Word && p.look.code != .Assign {
+                name(mut p, true)?
+            } else { p.jobs.push(.Expr { rank: 2, no_in: header }) }
+        }
+        .DeclMore { header } => if eat(mut p, .Comma) { p.jobs.push(.Decl { header }) }
+        .Condition => {
+            need(mut p, .LParen)?
+            p.jobs.push(.Round)
+            p.jobs.push(.Expr { rank: 1, no_in: false })
+        }
+        .Else => if eat(mut p, .KElse) { p.jobs.push(.Statement { single: true }) }
+        .DoEnd => {
+            need(mut p, .KWhile)?
+            p.jobs.push(.OptionalSemi)
+            p.jobs.push(.Condition)
+        }
+        .OptionalSemi => { let _ = eat(mut p, .Semi) }
+        .ForNext { async_for } => for_next(mut p, async_for)?
+        .ForUpdate => {
+            need(mut p, .Semi)?
+            p.jobs.push(.Round)
+            if here(p) == .RParen { empty(mut p) }
+            else { p.jobs.push(.Expr { rank: 1, no_in: false }) }
+        }
+        .SwitchStart => {
+            need(mut p, .LBrace)?
+            p.block_depth += 1
+            p.jobs.push(.Cases { seen: false })
+        }
+        .Cases { seen } => cases(mut p, seen)?
+        .TryEnd => try_end(mut p)?
+        .Finally => if eat(mut p, .KFinally) { p.jobs.push(.Block) }
+        .PopLabel => {
+            let entry = p.labels.pop() ?? fail error(p, "label")
+            assert p.label_heads[entry.name] == p.labels.len()
+            p.label_heads[entry.name] = entry.old
+        }
+        _ => fail error(p, "task")
+    }
+}
+
+/// Check label grammar separately from expression references to arguments.
+priv fn label_name(mut p: Parser) fails { Error } {
+    assert p.ctx.label_base <= p.labels.len()
+    if reserved(here(p), p.ctx, p.mode == .Module) { fail error(p, "label name") }
+    if token(p, p.i).kind != .Word { fail error(p, "label token") }
+    leaf(mut p, .Identifier)?
+}
+
+/// Await using requires a same-line BindingIdentifier after the contextual using terminal.
+/// Inspect only the first nontrivia scalar, leaving the scanner cursor unchanged.
+priv fn using_binding(p: Parser) -> bool {
+    let i = token(p, p.i + 1).end
+    let newline = skip(p.source, mut i, p.mode == .Module) ?? return false
+    !newline && (unit(p.source, i) == 92 || ident(scalar(p.source, i), true))
+}

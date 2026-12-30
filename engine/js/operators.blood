@@ -1,0 +1,58 @@
+/// Parse operator spellings once. The interpreter and any compiler consume the same tags.
+namespace js
+
+@derive(Copy, Eq)
+priv enum Binary {
+    Add, Sub, Mul, Div, Rem, Pow, And, Or, Xor, Shl, Shr, Ushr,
+    Lt, Le, Gt, Ge, Equal, Unequal, Strict, NotStrict, In, Instance
+}
+
+@derive(Copy, Eq)
+priv enum Unary { Positive, Negative, Not, Invert, Type, Void, Delete }
+
+/// Reject unexpected binary tokens before validation, including malformed compound assignments.
+priv fn binary_tag(text: str) -> Binary fails { Fault } {
+    assert !text.is_empty()
+    assert text.len() <= SOURCE_BYTES_MAX
+    match text {
+        "+" => .Add
+        "-" => .Sub
+        "*" => .Mul
+        "/" => .Div
+        "%" => .Rem
+        "**" => .Pow
+        "&" => .And
+        "|" => .Or
+        "^" => .Xor
+        "<<" => .Shl
+        ">>" => .Shr
+        ">>>" => .Ushr
+        "<" => .Lt
+        "<=" => .Le
+        ">" => .Gt
+        ">=" => .Ge
+        "==" => .Equal
+        "!=" => .Unequal
+        "===" => .Strict
+        "!==" => .NotStrict
+        "in" => .In
+        "instanceof" => .Instance
+        _ => fail Fault { reason: "invalid binary operator" }
+    }
+}
+
+/// Reference-sensitive prefixes have already been lowered by the parser.
+priv fn unary_tag(text: str) -> Unary fails { Fault } {
+    assert !text.is_empty()
+    assert text.len() <= SOURCE_BYTES_MAX
+    match text {
+        "+" => .Positive
+        "-" => .Negative
+        "!" => .Not
+        "~" => .Invert
+        "typeof" => .Type
+        "void" => .Void
+        "delete" => .Delete
+        _ => fail Fault { reason: "invalid unary operator" }
+    }
+}

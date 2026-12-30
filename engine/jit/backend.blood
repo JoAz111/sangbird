@@ -1,0 +1,16 @@
+/// Backends emit position-independent bytes. None means keep interpreting.
+namespace jit
+
+/// Allocation contract: pin every logical slot or provide a spill home, preserve all across
+/// self calls, read both operands before replacing an aliased destination. No physical IDs.
+pub trait Backend {
+    fn lower(target: Self, ops: [Op]) -> Option<Vec<u8>>;
+}
+
+/// The same validator serves every CPU and the interpreter.
+pub fn compile<T: Backend>(target: T, ops: [Op]) -> Option<Vec<u8>> {
+    if !valid(ops) { return .None }
+    let image = target.lower(ops) ?? return .None
+    if image.is_empty() || image.len() > 262144 { return .None }
+    .Some(image)
+}

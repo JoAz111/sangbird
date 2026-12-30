@@ -1,0 +1,194 @@
+/// Compare owned display commands, including pixels and clip offsets, for every input.
+namespace isolation
+
+/// Only the test driver waits. The browser returns to its event loop between polls.
+priv fn next(mut live: renderers.Live) -> renderers.Progress needs { std.sys.Clock }
+    fails { renderers.Failure } {
+    let start = std.sys.Clock.now()
+    // Ends: one complete event or the wall deadline, independent of CPU speed.
+    while std.sys.Clock.now() - start < 10000000000 {
+        let event = renderers.poll(mut live)?
+        if !(event is .Pending) { return event }
+    }
+    fail renderers.Failure.Timeout
+}
+
+/// Each response is checked as both bytes and a full display value before the next input.
+priv fn same(mut live: renderers.Live, mut doc: page.Page, mut route: channel.Route,
+    link: Option<str> = .None)
+    -> bool needs { std.sys.Clock } fails { renderers.Failure, page.Problem } {
+    let .Painted(actual) = next(mut live)? else { return false }
+    page.resolve_images(mut doc, images.embedded)
+    let expected = page.frame(mut doc)?
+    let title = page.title(doc)
+    if title.len() > 1024 { title = "" }
+    let oracle = channel.encode(route, .Paint {
+        frame: expected.clone(), title, link: link.clone(),
+        deadline: page.deadline(doc) ?? std.u64.MAX
+    }) ?? return false
+    route.next += 1
+    actual.frame == expected && std.bytes.eq(oracle, actual.wire)
+}
+
+/// Exercise the same page across five commands, including script state and timers.
+priv fn compare(path: str, id: u64) -> bool
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, sandbox.Guard }
+    fails { std.sys.IoError, page.Problem, renderers.Failure } {
+    let data = std.sys.Fs.read_regular_bounded_nofollow(path, channel.HTML_BYTES_MAX)?
+    let route = channel.Route { renderer: id, document: id + 100 }
+    let live = renderers.launch("./out/renderer", route, data, 320, 240)?
+    defer { let _ = renderers.dispose(move live) }
+    let loader = page.loader(page.Options { width: 320, height: 240 })?
+    for i in 0..1025 {
+        let .Some(d) = page.demand(mut loader, data)? else { break }
+        let .Demand(req) = next(mut live)? else { return false }
+        if req.slot != i || req.kind != d.kind || req.reference != d.reference { return false }
+        renderers.answer(mut live, i, .None)?
+        route.next += 1
+        if !page.respond(mut loader, d.slot, false, [])? { return false }
+    }
+    let doc = page.loaded(move loader)?
+    if !same(mut live, mut doc, mut route)? { return false }
+    let _ = page.scroll_by(mut doc, 90)?
+    if !live.queue.offer(.Scroll(90)) || !same(mut live, mut doc, mut route)? { return false }
+    page.resize(mut doc, 420, 320)?
+    if !live.queue.offer(.Resize { width: 420, height: 320 }) { return false }
+    if !same(mut live, mut doc, mut route)? { return false }
+    let link = page.click_href(mut doc, 20, 20)?
+    if !live.queue.offer(.Input { x: 20, y: 20 }) { return false }
+    if !same(mut live, mut doc, mut route, link)? { return false }
+    let _ = page.tick(mut doc, 1000)?
+    if !live.queue.offer(.Tick(1000)) || !same(mut live, mut doc, mut route)? { return false }
+    renderers.close(mut live)
+    next(mut live)? is .Closed
+}
+
+/// With no fixture paths this executable plays a misbehaving child on the same pipes.
+priv fn bad_child() -> u8 needs { std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out([1u8])?
+    let data = std.bytes.Bytes.new()
+    // Ends: the parent sends one 53-byte load, or closes the pipe.
+    while data.len() < 53 {
+        if std.sys.Stdio.read_in_max(mut data, 53 - data.len())? == 0 { return 2 }
+    }
+    let route = channel.Route {
+        renderer: std.bytes.load_u64_be(data, 8), document: std.bytes.load_u64_be(data, 16)
+    }
+    let expected = route
+    let .Some(.Load { html, width, height }) = channel.receive(mut expected, data, .Commands)
+        else { return 2 }
+    if html.len() != 1 { return 2 }
+    let frame = display.Frame { width, height }
+    let paint = channel.Message.Paint { frame, title: "", link: .None, deadline: std.u64.MAX }
+    let bytes = channel.encode(route, paint) ?? return 2
+    match html[0] {
+        // The frame flag follows the envelope, deadline, empty title and absent link.
+        0 => bytes[45] = 2
+        1 => {
+            std.sys.Stdio.write_out(bytes[..bytes.len() - 1])?
+            return 0
+        }
+        2 => bytes.put_u32_be(4, std.u32.MAX)
+        3 => return 3
+        4 => std.sys.Clock.sleep(std.time.millis(10000))
+        5 => {
+            let batch: Vec<u8> = []
+            for _ in 0..8 { batch.push_bytes(bytes) }
+            for _ in 0..512 { std.sys.Stdio.write_out(batch)? }
+        }
+        6 => bytes.put_u64_be(16, route.document ^ 1)
+        7 => bytes = channel.encode(route, .Navigation("file:///other/index.html")) ?? return 2
+        8 => {
+            let ask = channel.Message.Resource { request: 1, kind: .Script, url: "../secret.js" }
+            let wire = channel.encode(route, ask) ?? return 2
+            std.sys.Stdio.write_out(wire)?
+            let denial = std.bytes.Bytes.new()
+            // Ends: a complete empty refusal, EOF, or parent watchdog.
+            while denial.len() < 45 {
+                if std.sys.Stdio.read_in_max(mut denial, 45 - denial.len())? == 0 { return 2 }
+            }
+            let answer = channel.receive(mut expected, denial, .Commands)
+            if answer is .Some(.Answer { request: 1, accepted: false, .. }) { return 0 }
+            return 2
+        }
+        9 | 12 | 13 | 14 => return late_reply(route, width, height, html[0])?
+        10 => {
+            let chunk = Vec.filled(1024 * 1024, 1u8)
+            let chunks: Vec<Vec<u8>> = []
+            for i in 0..270 {
+                chunks.push(chunk.clone())
+                chunks[i][0] = i.to_u8()
+                std.sys.Clock.sleep(std.time.millis(1))
+            }
+            std.sys.Clock.sleep(std.time.millis(6000))
+            return chunks[0][0]
+        }
+        _ => return 2
+    }
+    std.sys.Stdio.write_out(bytes)?
+    0
+}
+
+/// Require specific parent failures for invalid flags, premature EOF and excessive length.
+priv fn refusals() -> bool needs { std.sys.Process, std.sys.Clock, sandbox.Guard } {
+    let route = channel.Route { renderer: 1, document: 2 }
+    let expected: Vec<renderers.Failure> = [.Protocol, .Truncated, .Flood]
+    for i in 0..expected.len() {
+        let .Ok(live) = try renderers.launch("./out/isolation", route, [i.to_u8()], 1, 1)
+            else { return false }
+        defer { let _ = renderers.dispose(move live) }
+        let .Err(problem) = try next(mut live) else { return false }
+        if problem != expected[i] { return false }
+    }
+    true
+}
+
+/// Keep running after a failed fixture so a crashing renderer cannot hide later failures.
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.Unsafe } { provide { sandbox_macos.Host, sandbox_macos.Controls } {
+        let args = std.os.args()
+        if args.len() == 4 && args[0] == "--font-oracle" {
+            provide { fonts_macos.System } {
+                return if font_oracle(args) { 0 } else { 1 }
+            }
+        }
+        if args == ["--failures"] {
+            let ok: Option<bool> = try failures()
+            return if ok == .Some(true) { 0 } else { 1 }
+        }
+        if args == ["--latency"] {
+            let ok: Option<bool> = try latency()
+            return if ok == .Some(true) { 0 } else { 1 }
+        }
+        if args == ["--timing"] {
+            let success: Option<bool> = try benchmark()
+            return if success == .Some(true) { 0 } else { 1 }
+        }
+        if args == ["--control"] || args == ["--locked"] {
+            let success: Option<bool> = try worker(args[0] == "--locked")
+            return if success == .Some(true) { 0 } else { 1 }
+        }
+        if args.len() == 4 && args[0].starts_with("--probe-") { return probe(args) }
+        if args == ["--policy"] {
+            let .Ok(ok) = try verify_policy() else { return 2 }
+            return if ok { 0 } else { 1 }
+        }
+        if args.is_empty() {
+            let .Ok(status) = try bad_child() else { return 2 }
+            return status
+        }
+        if !refusals() {
+            std.sys.Stdio.eprintln("bad reply test failed; build isolation.main as out/isolation")
+            return 1
+        }
+        std.sys.Stdio.eprintln("rejected 3 of 3 bad replies")
+        let passed: u64 = 0
+        for i in 0..args.len() {
+            let result: Option<bool> = try compare(args[i], i + 1)
+            if result == .Some(true) { passed += 1 }
+            else { std.sys.Stdio.eprintln("failed: ${args[i]}") }
+        }
+        std.sys.Stdio.eprintln("matched $passed of ${args.len()}")
+        if passed > 0 && passed == args.len() { 0 } else { 1 }
+    } }
+}

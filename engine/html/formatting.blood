@@ -1,0 +1,258 @@
+/// HTML dfb63a41 source:145220–145496, 151400–151748. No parser sanitizer is installed.
+namespace web_html
+
+/// The token survives script edits to the original node. The sentinel is never a DOM ID.
+priv struct Formatting {
+    id: u64 = dom.NODES_MAX
+    attrs: Vec<dom.Attribute> = []
+}
+
+priv fn formatting(name: str) -> bool {
+    among(name, "a b big code em font i nobr s small strike strong tt u")
+}
+
+/// Body start tags with explicit reconstruction, plus the ordinary element fallback.
+priv fn start_formatting(mut p: Parser, mut doc: dom.Document, name: str)
+    fails { Invalid, dom.Invalid } {
+    if special(name) && !among(name, "area br button embed img input keygen select wbr xmp") &&
+        !among(name, "applet marquee object") { return }
+    if name == "a" {
+        if active_index(p, doc, name) is .Some(index) {
+            let old = p.active[index].id
+            assert old < doc.nodes.len()
+            adopt(mut p, mut doc, name)?
+            for i in 0..p.active.len() {
+                if p.active[i].id == old {
+                    let _ = p.active.remove(i) ?? return
+                    break
+                }
+            }
+            if p.open.contains(old) {
+                let pos = p.open.index_of(old) ?? return
+                let _ = p.open.remove(pos) ?? return
+            }
+        }
+    }
+    reconstruct(mut p, mut doc)?
+    if name == "nobr" && scoped(p, doc, name) {
+        adopt(mut p, mut doc, name)?
+        reconstruct(mut p, mut doc)?
+    }
+    assert !p.open.is_empty()
+}
+
+priv fn special(name: str) -> bool {
+    among(name, "address applet area article aside base basefont bgsound blockquote body") ||
+        among(name, "br button caption center col colgroup dd details dir div dl dt embed") ||
+        among(name, "fieldset figcaption figure footer form frame frameset h1 h2 h3 h4 h5 h6") ||
+        among(name, "head header hgroup hr html iframe img input keygen li link listing main") ||
+        among(name, "marquee menu meta nav noembed noframes noscript object ol p param") ||
+        among(name, "plaintext pre script search section select source style summary table") ||
+        among(name, "tbody td template textarea tfoot th thead title tr track ul wbr xmp")
+}
+
+/// Match token attributes as an unordered set; tokenizer already discarded duplicate keys.
+priv fn same(attrs: Vec<dom.Attribute>, other: Vec<dom.Attribute>) -> bool {
+    if attrs.len() != other.len() { return false }
+    for a in attrs { if !other.contains(a) { return false } }
+    true
+}
+
+/// Cap remembered tokens at the open-stack depth, forgetting the oldest on overflow.
+priv fn remember(mut p: Parser, doc: dom.Document, id: u64) {
+    assert id < doc.nodes.len()
+    let name = doc.nodes[id].tag
+    let marker = among(name, "applet object marquee template td th caption")
+    if !marker && !formatting(name) { return }
+    if !marker {
+        let count: u64 = 0
+        for offset in 0..p.active.len() {
+            let i = p.active.len() - offset - 1
+            let old = p.active[i].id
+            if old == dom.NODES_MAX { break }
+            if doc.nodes[old].tag != name || !same(p.active[i].attrs, p.token.attributes) {
+                continue
+            }
+            count += 1
+            if count == 3 {
+                let _ = p.active.remove(i) ?? return
+                break
+            }
+        }
+    }
+    if p.active.len() == DEPTH_MAX { let _ = p.active.remove(0) ?? return }
+    if marker { p.active.push(Formatting {}) }
+    else { p.active.push(Formatting { id, attrs: p.token.attributes.clone() }) }
+    assert p.active.len() <= DEPTH_MAX
+}
+
+/// Discard through the last scope marker inclusive.
+priv fn clear_marker(mut p: Parser) {
+    assert p.active.len() <= DEPTH_MAX
+    for _ in 0..p.active.len() {
+        let entry = p.active.pop() ?? break
+        if entry.id == dom.NODES_MAX { return }
+    }
+    assert p.active.is_empty()
+}
+
+/// Reconstruct from the first entry after the last marker or still-open element.
+priv fn reconstruct(mut p: Parser, mut doc: dom.Document) fails { Invalid, dom.Invalid } {
+    let i = p.active.len()
+    assert i <= DEPTH_MAX
+    // Ends: each step rewinds one list entry.
+    while i > 0 {
+        let id = p.active[i - 1].id
+        if id == dom.NODES_MAX || p.open.contains(id) { break }
+        i -= 1
+    }
+    for j in i..p.active.len() {
+        let old = p.active[j].id
+        assert old < doc.nodes.len()
+        let name = doc.nodes[old].tag.clone()
+        let id = insert(mut p, mut doc, name)?
+        install_attributes(mut doc, id, Tag { attributes: p.active[j].attrs.clone() })?
+        p.active[j].id = id
+    }
+}
+
+/// Search backward only in the current marker scope.
+priv fn active_index(p: Parser, doc: dom.Document, name: str) -> Option<u64> {
+    assert formatting(name)
+    for offset in 0..p.active.len() {
+        let i = p.active.len() - offset - 1
+        let id = p.active[i].id
+        if id == dom.NODES_MAX { break }
+        if doc.nodes[id].tag == name {
+            assert id < dom.NODES_MAX
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Allocate detached copies from the original token, preserving the live node for wrappers.
+priv fn duplicate(mut doc: dom.Document, entry: Formatting) -> u64 fails { Invalid, dom.Invalid } {
+    let name = doc.nodes[entry.id].tag.clone()
+    assert formatting(name)
+    let id = dom.create_element(mut doc, name)?
+    install_attributes(mut doc, id, Tag { attributes: entry.attrs.clone() })?
+    assert doc.nodes[id].parent.is_none()
+    id
+}
+
+/// The bookmark follows the first replacement by identity even if older entries disappear.
+priv fn wrap_chain(mut p: Parser, mut doc: dom.Document, start: u64, end: u64)
+    -> (u64, u64) fails { Invalid, dom.Invalid } {
+    assert start < end
+    let last = p.open[end]
+    let bookmark = dom.NODES_MAX
+    for step in 1..end - start {
+        let pos = end - step
+        let id = p.open[pos]
+        let kept = false
+        for i in 0..p.active.len() {
+            if p.active[i].id != id { continue }
+            if step > 3 {
+                let _ = p.active.remove(i) ?? fail Invalid { reason: "formatting index" }
+                break
+            }
+            let copy = duplicate(mut doc, p.active[i])?
+            p.active[i].id = copy
+            p.open[pos] = copy
+            if bookmark == dom.NODES_MAX { bookmark = copy }
+            let _ = dom.append_child(mut doc, copy, last)?
+            last = copy
+            kept = true
+            break
+        }
+        if !kept { let _ = p.open.remove(pos) ?? fail Invalid { reason: "open index" } }
+    }
+    assert last < doc.nodes.len()
+    (last, bookmark)
+}
+
+/// Reparent the block, wrap all its previous children and replace both parser references.
+priv fn adopt_block(mut p: Parser, mut doc: dom.Document, start: u64, end: u64)
+    fails { Invalid, dom.Invalid } {
+    assert start > 0
+    assert start < end
+    let old = p.open[start]
+    let block = p.open[end]
+    let ancestor = p.open[start - 1]
+    let (last, bookmark) = wrap_chain(mut p, mut doc, start, end)?
+    let (target, before) = location(p, doc, ancestor)
+    let _ = dom.insert_before(mut doc, target, last, before)?
+    let bad = Invalid { reason: "adoption index" }
+    let index = active_index(p, doc, doc.nodes[old].tag) ?? fail bad
+    let entry = p.active.remove(index) ?? fail bad
+    let copy = duplicate(mut doc, entry)?
+    for _ in 0..doc.nodes.len() {
+        let child = doc.nodes[block].first_child ?? break
+        let _ = dom.append_child(mut doc, copy, child)?
+    }
+    let _ = dom.append_child(mut doc, block, copy)?
+    let mark = index
+    if bookmark != dom.NODES_MAX {
+        for i in 0..p.active.len() {
+            if p.active[i].id == bookmark { mark = i + 1 }
+        }
+    }
+    entry.id = copy
+    p.active.insert(mark, entry) ?? fail bad
+    let _ = p.open.remove(start) ?? fail bad
+    let pos = p.open.index_of(block) ?? fail bad
+    p.open.insert(pos + 1, copy) ?? fail bad
+    assert p.open.len() <= DEPTH_MAX
+}
+
+/// HTML's eight-iteration outer cap is independent of both stack depth and node count.
+priv fn adopt(mut p: Parser, mut doc: dom.Document, name: str) fails { Invalid, dom.Invalid } {
+    assert formatting(name)
+    let current = parent(p) ?? return
+    if doc.nodes[current].tag == name {
+        let listed = false
+        for e in p.active { if e.id == current { listed = true } }
+        if !listed {
+            pop(mut p)
+            return
+        }
+    }
+    for _ in 0..8 {
+        let .Some(index) = active_index(p, doc, name) else {
+            for offset in 0..p.open.len() {
+                let pos = p.open.len() - offset - 1
+                let tag = doc.nodes[p.open[pos]].tag
+                if special(tag) { return }
+                if tag == name {
+                    p.open.truncate(pos)
+                    return
+                }
+            }
+            return
+        }
+        let id = p.active[index].id
+        if !p.open.contains(id) {
+            let _ = p.active.remove(index) ?? return
+            return
+        }
+        let start = p.open.index_of(id) ?? return
+        assert start > 0
+        let block = p.open.len()
+        for i in start + 1..p.open.len() {
+            if foreign_boundary(doc, p.open[i]) { return }
+            if doc.nodes[p.open[i]].ns != .Html { continue }
+            let tag = doc.nodes[p.open[i]].tag
+            if among(tag, "applet caption html table td th marquee object select template") {
+                return
+            }
+            if block == p.open.len() && special(tag) { block = i }
+        }
+        if block == p.open.len() {
+            p.open.truncate(start)
+            let _ = p.active.remove(index) ?? return
+            return
+        }
+        adopt_block(mut p, mut doc, start, block)?
+    }
+}

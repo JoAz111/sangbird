@@ -1,0 +1,46 @@
+/// HTML dfb63a41 source:69454 decides whether a parsed script block may run as a classic script.
+namespace web_html
+
+/// Remove ASCII whitespace from both ends without touching interior parameters.
+priv fn stripped(text: str) -> str {
+    let from: u64 = 0
+    let to = text.len()
+    // Ends: from advances over at most the whole string.
+    while from < to && space(text.byte(from)) { from += 1 }
+    // Ends: to retreats at most to from.
+    while to > from && space(text.byte(to - 1)) { to -= 1 }
+    assert from <= to
+    assert to <= text.len()
+    text[from..to].clone()
+}
+
+/// The sixteen JavaScript MIME type essence strings. A type with parameters does not match.
+priv fn javascript(kind: str) -> bool {
+    let key = std.text.ascii_lower_str(kind)
+    let versions = "text/javascript1.0 text/javascript1.1 text/javascript1.2 text/javascript1.3"
+    among(key, "text/javascript text/ecmascript text/x-javascript text/x-ecmascript")
+        || among(key, "application/javascript application/ecmascript application/x-javascript")
+        || among(key, "application/x-ecmascript text/jscript text/livescript")
+        || among(key, versions) || among(key, "text/javascript1.4 text/javascript1.5")
+}
+
+/// Read one attribute as text, keeping absent and empty values distinct.
+priv fn attribute_text(doc: dom.Document, id: u64, name: str) -> Option<str> {
+    let units = dom.attribute(doc, id, name) ?? return .None
+    .Some(std.utf16.utf16_to_utf8_lossy(units))
+}
+
+/// Data blocks and modules emit no event. External scripts need a loader the parser lacks.
+priv fn script_event(doc: dom.Document, id: u64, source: str) -> Event {
+    assert id < doc.nodes.len()
+    assert doc.nodes[id].tag == "script"
+    let kind = "text/javascript"
+    if attribute_text(doc, id, "type") is .Some(value) {
+        if !value.is_empty() { kind = stripped(value) }
+    } else if attribute_text(doc, id, "language") is .Some(value) {
+        if !value.is_empty() { kind = "text/$value" }
+    }
+    if !javascript(kind) { return .More }
+    if attribute_text(doc, id, "src").is_some() { return .External { id } }
+    .Script { source: source.clone() }
+}

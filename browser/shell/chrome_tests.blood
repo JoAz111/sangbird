@@ -1,0 +1,39 @@
+/// Cra d0fc6914 SidebarHeaderLayout.swift, SpaceColumnView.swift and FavoritesLayout.swift.
+namespace shell
+
+/// Ignore decorative marks when comparing visual bounds with hit targets.
+priv fn frame_for(view: State, snap: session.Snapshot, target: HitTarget) -> Rect {
+    for area in scene(view, snap) {
+        if !area.decoration && area.target == target { return area.rect }
+    }
+    Rect { width: 0.0, height: 0.0 }
+}
+
+test "Cra title strip tiles rows and page use the same point rectangles as hit testing" {
+    let view = start(Rect { width: 1440.0, height: 900.0 })
+    let s = blank()
+    for i in 0..4 {
+        send(mut s, .Open {
+            kind: .Favorite, url: "fav$i", title: "", source: .None, little: false
+        })
+    }
+    send(mut s, .Open {
+        kind: .Pinned, url: "pin", title: "", source: .None, little: false
+    })
+    let snap = current(s)
+    check_rect(frame_for(view, snap, .SidebarToggle), 77.0, 7.0, 32.0, 32.0)
+    check_rect(frame_for(view, snap, .NavBack), 222.0, 7.0, 32.0, 32.0)
+    check_rect(frame_for(view, snap, .NavForward), 256.0, 7.0, 32.0, 32.0)
+    check_rect(frame_for(view, snap, .NavReload), 290.0, 7.0, 32.0, 32.0)
+    check_rect(frame_for(view, snap, .UrlPill), 8.0, 48.0, 312.0, 36.0)
+    let tile = HitTarget.FavoriteTile { item: session.ItemId { value: 1 } }
+    check_rect(frame_for(view, snap, tile), 8.0, 96.0, 72.0, 47.0)
+    assert hit_test(view, snap, 44.0, 119.5) == tile
+    let row = HitTarget.TabRow { item: session.ItemId { value: 5 } }
+    check_rect(frame_for(view, snap, row), 8.0, 189.0, 312.0, 40.0)
+    assert hit_test(view, snap, 18.0, 209.0) == row
+    check_rect(panes(view, snap)[0], 328.0, 10.0, 1102.0, 880.0)
+    assert hit_test(view, snap, 50.0, 24.0) == .Empty
+    assert hit_test(view, snap, 93.0, 24.0) == .SidebarToggle
+    assert hit_test(view, snap, 307.0, 23.0) == .NavReload
+}

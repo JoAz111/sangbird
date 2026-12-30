@@ -1,0 +1,11 @@
+/// Single frame writer.
+Package {
+    name: "browser_navigation"
+    version: "0.0.1"
+    caps: []
+    deps: [
+        Dep { name: "address", caps: [] }
+        Dep { name: "navigation", caps: [] }
+        Dep { name: "policy", caps: [] }
+    ]
+}

@@ -1,0 +1,126 @@
+/// HTML dfb63a41 "run a classic script" reports an exception and lets the document continue.
+namespace page
+
+test "a finite script crosses the standalone limit and completes before the next script" {
+    let s = "<script>var sum=0;for(var i=0;i<60000;i++){sum+=i;}</script>"
+    s.push("<script>var observed=sum</script>")
+    let state = load(s, Options {})?
+    assert !state.trace.contains("error ")
+    assert js.global(state.vm, "observed") == .Number { value: 1799970000.0 }
+}
+
+/// Run one failing script, then require a later script and the final frame to survive.
+priv fn survives(bad: str) -> bool fails { Problem } {
+    let s = "<body><p id=a>x</p><script>$bad</script>"
+    s.push("<script>document.getElementById('a').setAttribute('ran','yes')</script>")
+    let state = load(s, Options { width: 64, height: 64 })?
+    assert !frame(mut state)?.text_runs.is_empty()
+    assert state.jobs.is_empty()
+    assert state.dispatches.is_empty()
+    state.trace.contains("set p#a ran=\"yes\"") && state.trace.contains("error ")
+}
+
+test "uncaught exceptions syntax errors and exhausted budgets end only their script" {
+    for bad in [
+        "throw new Error('x')", "missing.call()", "var x = ;", "class A {", "while(true){}",
+        "function f(){return f()} f()", "var s='ab';while(true)s=s+s",
+        "document.getElementById('a').nope()", "document.getElementById('a').classList.add('')",
+        "function g(){queueMicrotask(g)} g()",
+    ] { assert survives(bad)? }
+}
+
+test "style assignment forwards to cssText and preserves the same style object" {
+    let s = "<body><script>var b=document.body,s=b.style;b.style='color: red';"
+    s.push("if(b.style===s)document.title=s.color</script>")
+    assert title(load(s, Options { stress: true })?) == "red"
+}
+
+test "host failures are catchable guest exceptions with their DOM names" {
+    let s = "<body><div id=a><p id=b></p></div><script>var log='';"
+    s.push("var a=document.getElementById('a'),b=document.getElementById('b');")
+    s.push("function t(f){try{f();log+='-'}catch(e){log+=e.name+(e instanceof Error)+' '}}")
+    s.push("t(()=>b.appendChild(a));t(()=>a.removeChild(a));t(()=>a.nope());")
+    s.push("t(()=>document.querySelector('{'));t(()=>a.appendChild(b));</script>")
+    let state = load(s, Options { stress: true })?
+    let expected = "HierarchyRequestErrortrue NotFoundErrortrue TypeErrortrue "
+    expected.push("SyntaxErrortrue -")
+    assert js.global(state.vm, "log") == .Text { units: std.utf16.utf8_to_utf16(expected) }
+}
+
+test "a throwing microtask timer or listener does not stop its successors" {
+    let s = "<style>body,p{margin:0}p{height:8px}</style><body><p></p><script>var log='';"
+    s.push("queueMicrotask(()=>{throw 1});queueMicrotask(()=>log+='m');")
+    s.push("setTimeout(()=>{throw 1},1);setTimeout(()=>log+='t',1);")
+    s.push("var p=document.body.firstChild;p.addEventListener('click',()=>{throw 1});")
+    s.push("p.addEventListener('click',()=>{while(true){}});")
+    s.push("p.addEventListener('click',()=>log+='c');</script>")
+    let state = load(s, Options {})?
+    assert tick(mut state, 1)? == 2
+    assert click(mut state, 1, 1)?
+    assert js.global(state.vm, "log") == .Text { units: std.utf16.utf8_to_utf16("mtc") }
+}
+
+test "a timer rescheduling itself cannot capture the host turn" {
+    let s = "<script>var n=0;function f(){n=n+1;setTimeout(f,0)} f()</script>"
+    let state = load(s, Options {})?
+    assert tick(mut state, 5)? == 1
+    assert tick(mut state, 5)? == 1
+    assert js.global(state.vm, "n") == .Number { value: 3.0 }
+}
+
+test "garbage from long loops and dispatched events is reclaimed" {
+    let s = "<style>body,p{margin:0}p{height:8px}</style><body><p></p><script>var sum=0,n=0;"
+    s.push("for(let i=0;i<6000;i++){let o={i};sum+=o.i}")
+    s.push("document.body.addEventListener('click',()=>{n=n+1});</script>")
+    let state = load(s, Options {})?
+    assert js.global(state.vm, "sum") == .Number { value: 17997000.0 }
+    // Ends: the range is one more than the number of simultaneously live events allowed.
+    for _ in 0..1025 { assert click(mut state, 1, 1)? }
+    assert js.global(state.vm, "n") == .Number { value: 1025.0 }
+}
+
+test "data blocks modules and unavailable external scripts never execute" {
+    let s = "<body><script type='application/json'>{\"a\":1}</script>"
+    s.push("<script type=module>import a from 'b'</script><script src=a.js>var bad=1</script>")
+    s.push("<script type='TEXT/JavaScript '>var ok=1</script><script type=''>ok=ok+1</script>")
+    s.push("<script language=vbscript>var bad=1</script><p>end</p>")
+    let state = load(s, Options { width: 64, height: 64 })?
+    assert js.global(state.vm, "ok") == .Number { value: 2.0 }
+    assert js.global(state.vm, "bad") is .Undefined
+    assert !frame(mut state)?.text_runs.is_empty()
+}
+
+test "window aliases the global object and console calls return" {
+    let s = "<script>window.x=1;console.log('hi',x);var ok=self===window && x===1 "
+    s.push("&& window.document===document;window.setTimeout(()=>{x=5},1)</script>")
+    let state = load(s, Options { stress: true })?
+    assert js.global(state.vm, "ok") == .Boolean { value: true }
+    assert tick(mut state, 1)? == 1
+    assert js.global(state.vm, "x") == .Number { value: 5.0 }
+}
+
+test "ordinary document sizes and large type render" {
+    let s = "<style>h1{font-size:400px}</style><h1>A</h1>"
+    // Ends: fixed fixture size beyond the original 512 node arena.
+    for _ in 0..2000 { s.push("<p>row</p>") }
+    let state = load(s, Options { width: 320, height: 200 })?
+    let image = frame(mut state)?
+    assert !image.text_runs.is_empty()
+    assert image.text_runs.len() < 40
+}
+
+test "a document over the node limit keeps its parsed prefix" {
+    let s = "<p>first</p>"
+    // Clone groups of 1,024 nodes so a slow unoptimized build still finishes in seconds. The
+    // second script reads the detached trees again, then the parser reaches the limit.
+    s.push("<script>var keep=document.createElement('div'),one=document.createElement('div');")
+    s.push("for(var i=0;i<1023;i++)one.appendChild(document.createElement('i'));")
+    s.push("for(var i=0;i<${dom.NODES_MAX / 1024 - 2};i++)keep.appendChild(one.cloneNode(true))")
+    s.push("</script><script>document.title=keep.lastChild.lastChild.tagName</script>")
+    for _ in 0..2048 { s.push("<p>") }
+    let state = load(s, Options { width: 128, height: 64 })?
+    assert title(state) == "I"
+    assert state.trace.contains("node count")
+    assert state.doc.nodes.len() == dom.NODES_MAX
+    assert frame(mut state)?.text_runs[0].text == "first"
+}

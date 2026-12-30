@@ -1,0 +1,54 @@
+/// Exercise the parser boundary with different IDs, captured values and two scripts.
+namespace page
+
+test "the second script sees the previous checkpoint and a stable wrapper" {
+    let s = "<style>div[on='ok']{width:3px}</style>"
+    s.push("<div id='lamp'></div><script>")
+    s.push("var target = document.getElementById('lamp');")
+    s.push("function later(id) { queueMicrotask(function () {")
+    s.push("if (document.getElementById(id) === null) target.setAttribute('on','ok');")
+    s.push("}); } later('after');</script><span id='after'></span>")
+    s.push("<script>if (target === document.getElementById('lamp')) {")
+    s.push("target.setAttribute('seen',target.getAttribute('on')); }</script>")
+    let answer = render(s, Options { stress: true })?
+    assert answer.trace.contains("set div#lamp seen=\"ok\"")
+    assert answer.trace.contains("return pending=0\ninsert span#after\nscript\n")
+    assert answer.scene.boxes[2].width == 3
+    assert answer.frame.revision == answer.doc.revision
+}
+
+test "a self replenishing queue ends at its bound and the page still renders" {
+    let s = "<script>function f(){queueMicrotask(f);} f();</script><p>x</p>"
+    let answer = render(s, Options { width: 64, height: 64 })?
+    assert answer.trace.contains("error uncaught QuotaExceededError: microtask count")
+    assert !answer.frame.text_runs.is_empty()
+}
+
+test "malformed and external scripts are reported while incomplete HTML recovers" {
+    let bad = render("<script>var x = ;</script>", Options {})?
+    assert bad.trace.contains("error syntax")
+    let remote = render("<script id=r src='a'>var x</script>", Options {})?
+    assert remote.trace.contains("error unavailable script#r")
+    assert !remote.trace.contains("script\nreturn")
+    for s in ["<div>", "<div x='"] {
+        let answer = render(s, Options {})?
+        assert answer.doc.nodes[0].tag == "html"
+    }
+}
+
+test "integrated HTML5 entities, CSS flex combinators and JS objects update pixels" {
+    let s = "<style>body{margin:0}main{display:flex;gap:2px;height:8px}"
+    s.push("main[data-ready='a&b'] > div{flex-grow:1;background:#00ff00}</style>")
+    s.push("<main id='row' data-ready='a&amp;b'><div id='l'></div><div id='r'></div></main>")
+    s.push("<script>var row=document.getElementById('row');var xs=[1,2];var sum=0;")
+    s.push("for(let i=0;i<xs.length;i++){sum+=xs[i]}try{if(sum===3 && []==''){")
+    s.push("row.setAttribute('data-seen','ok');}}catch(e){row.setAttribute('data-seen','bad');}")
+    s.push("</script>")
+    let answer = render(s, Options { width: 10, height: 8, stress: true })?
+    assert answer.trace.contains("set main#row data-seen=\"ok\"")
+    assert answer.frame.fills.len() == 2
+    let left = display.Fill { x: 0, y: 0, width: 4, height: 8, color: 0x00ff00 }
+    let right = display.Fill { x: 6, y: 0, width: 4, height: 8, color: 0x00ff00 }
+    assert answer.frame.fills[0] == left
+    assert answer.frame.fills[1] == right
+}

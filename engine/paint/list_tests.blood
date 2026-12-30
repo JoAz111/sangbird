@@ -1,0 +1,82 @@
+/// An empty surface still carries its revision and canvas color.
+namespace paint
+
+test "overdraw below the fold retains a bounded frame and reports skipped commands" {
+    let scene = layout.Scene { revision: 1 }
+    for _ in 0..17 {
+        scene.boxes.push(layout.Box { y: 4000, width: 1024, height: 1024, color: .Some(0) })
+    }
+    assert !viewport(scene, 1024, 1024, 0)?.truncated
+    let image = viewport(scene, 1024, 1024, 4000)?
+    assert image.truncated
+    assert image.fills.len() == 16
+    assert display.describe(image)?.contains("display budget exhausted")
+}
+
+test "scroll clips glyphs and border strips at independent origins" (seed: u64, mut t: std.Tape) {
+    let cut = t.uint_span(0, 15)
+    let scene = layout.Scene { revision: 1 }
+    scene.boxes.push(layout.Box {
+        y: 20000000, width: 10, height: 16, color: .Some(0xffffff),
+        top: layout.Edge { width: 4, color: .Some(1) },
+        bottom: layout.Edge { width: 3, color: .Some(2) },
+    })
+    scene.text_runs.push(layout.TextRun {
+        x: 0, y: 20000000, width: 10, height: 16, offset_x: 0, offset_y: 2,
+        font_size: 18, text: "T", color: 0,
+        font_family: "monospace", font_weight: 700, font_style: "italic",
+    })
+    let result = viewport(scene, 10, 16, 20000000 + cut)?
+    assert result.fills.len() == (if cut < 4 { 3 } else { 2 })
+    assert result.fills[0].height == 16 - cut
+    let last = result.fills[result.fills.len() - 1]
+    assert last.y + last.height == 16 - cut
+    assert last.color == 2
+    assert result.text_runs[0].offset_y == cut + 2
+    assert result.text_runs[0].height == 16 - cut
+    assert result.text_runs[0].font_family == "monospace"
+    assert result.text_runs[0].font_weight == 700
+    assert result.text_runs[0].font_style == "italic"
+}
+
+test "clipped text retains its source origin and foreground over the container" {
+    let scene = layout.Scene { revision: 5 }
+    scene.boxes.push(layout.Box { width: 20, height: 10, color: .Some(0x0000ff) })
+    scene.text_runs.push(layout.TextRun {
+        text: "Hi", x: 0, y: 1, width: 20, height: 9, offset_x: 4, offset_y: 3,
+        color: 0xffffff, font_size: 16,
+    })
+    let frame = build(scene, 20, 10)?
+    assert frame.fills[0].color == 0x0000ff
+    assert frame.text_runs[0] == display.TextRun {
+        text: "Hi", x: 0, y: 1, width: 20, height: 9, offset_x: 4, offset_y: 3,
+        color: 0xffffff, font_size: 16,
+    }
+}
+
+test "paint preserves the committed revision" {
+    let scene = layout.Scene { background: 0x123456, revision: 9 }
+    let frame = build(scene, 16, 8)?
+    assert frame.revision == 9
+    assert frame.background == 0x123456
+    assert frame.fills.is_empty()
+}
+
+test "edges cover the border box and invisible boxes emit no commands" {
+    let box = layout.Box {
+        x: 7, y: 11, width: 30, height: 20, color: .Some(0xffffff),
+        top: layout.Edge { width: 1, color: .Some(1) },
+        right: layout.Edge { width: 2, color: .Some(2) },
+        bottom: layout.Edge { width: 3, color: .Some(3) },
+        left: layout.Edge { width: 4, color: .Some(4) },
+    }
+    let hidden = box.clone()
+    hidden.visible = false
+    let frame = build(layout.Scene { revision: 0, boxes: [hidden, box] }, 50, 50)?
+    assert frame.fills.len() == 5
+    assert frame.fills[0].color == 0xffffff
+    assert frame.fills[1] == display.Fill { x: 7, y: 11, width: 30, height: 1, color: 1 }
+    assert frame.fills[2] == display.Fill { x: 35, y: 11, width: 2, height: 20, color: 2 }
+    assert frame.fills[3] == display.Fill { x: 7, y: 28, width: 30, height: 3, color: 3 }
+    assert frame.fills[4] == display.Fill { x: 7, y: 11, width: 4, height: 20, color: 4 }
+}

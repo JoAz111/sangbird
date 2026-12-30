@@ -1,0 +1,291 @@
+/// HTML source §13.2.6.4. The stack holds stable DOM indices, never borrowed nodes.
+namespace web_html
+
+/// Match complete tag names in a space-separated set of ASCII keywords.
+priv fn among(name: str, words: str) -> bool {
+    if name.is_empty() { return false }
+    let from: u64 = 0
+    for i in 0..words.len() + 1 {
+        if i == words.len() || words.byte(i) == ' ' {
+            if words[from..i] == name { return true }
+            from = i + 1
+        }
+    }
+    false
+}
+
+/// Void elements never take ownership of subsequent tokens.
+priv fn void_element(name: str) -> bool {
+    among(name, "area base basefont bgsound br col embed hr img input keygen link meta") ||
+        among(name, "param source track wbr frame")
+}
+
+/// Head content may precede an implicit body.
+priv fn metadata(name: str) -> bool {
+    among(name, "base basefont bgsound link meta title noframes noscript style script template")
+}
+
+/// The root alone has no parent.
+priv fn parent(p: Parser) -> Option<u64> {
+    assert p.open.len() <= DEPTH_MAX
+    if p.open.is_empty() { return .None }
+    let id = p.open[p.open.len() - 1]
+    assert id < dom.NODES_MAX
+    .Some(id)
+}
+
+/// Pop exactly one known open element, including implied head closures.
+priv fn pop(mut p: Parser) {
+    assert !p.open.is_empty()
+    let count = p.open.len()
+    p.open.truncate(count - 1)
+    assert p.open.len() < count
+}
+
+/// Append an explicit or implied element. Past the depth limit, new elements become siblings
+/// of the innermost open one, matching Blink's bound while keeping their content.
+priv fn insert(mut p: Parser, mut doc: dom.Document, name: str) -> u64 fails {
+    Invalid, dom.Invalid
+} {
+    if !void_element(name) && p.open.len() == DEPTH_MAX { pop(mut p) }
+    assert std.text.is_ascii_alpha(name.byte(0))
+    let owner = parent(p)
+    let before: Option<u64> = .None
+    if table_mode(p) && !among(name, "caption col colgroup tbody td tfoot th thead tr") &&
+        !among(name, "style script template form") && !(name == "input" && hidden(p.token)) {
+        let current = owner ?? fail Invalid { reason: "table context" }
+        let (target, next) = location(p, doc, current)
+        owner = .Some(target)
+        before = next
+    }
+    owner = destination(doc, owner)
+    let id = dom.insert(mut doc, owner, allocation_name(name)?, "")?
+    if before.is_some() {
+        let target = owner ?? fail Invalid { reason: "table parent" }
+        let _ = dom.insert_before(mut doc, target, id, before)?
+    }
+    // Parser-created names can contain characters rejected by the DOM scripting API.
+    // Publish the exact token spelling before an event or script can observe this node.
+    if doc.nodes[id].tag != name { doc.nodes[id].tag = name.clone() }
+    if name == "head" { p.head = .Some(id) }
+    if name == "p" { p.may_have_p = true }
+    assert doc.nodes[id].tag == name
+    if !void_element(name) { p.open.push(id) }
+    assert p.open.len() <= DEPTH_MAX
+    id
+}
+
+/// Advance through omitted document tags. Stop before an authored root to preserve its ID.
+priv fn prepare(mut p: Parser, mut doc: dom.Document, name: str, closing: bool) fails {
+    Invalid, dom.Invalid
+} {
+    assert p.mode != .Text
+    if p.mode == .Initial { p.mode = .BeforeHtml }
+    if p.mode == .BeforeHtml {
+        if name == "html" && !closing { return }
+        assert p.open.is_empty()
+        let _ = insert(mut p, mut doc, "html")?
+        p.mode = .BeforeHead
+    }
+    if p.mode == .BeforeHead {
+        if name == "head" && !closing { return }
+        let _ = insert(mut p, mut doc, "head")?
+        p.mode = .InHead
+    }
+    if p.mode == .InHeadNoscript {
+        if !closing && among(name, "basefont bgsound link meta noframes style") { return }
+        pop(mut p)
+        p.mode = .InHead
+    }
+    if p.mode == .InHead {
+        if !closing && metadata(name) { return }
+        if closing && name == "head" { return }
+        pop(mut p)
+        p.mode = .AfterHead
+    }
+    if p.mode == .AfterHead {
+        if !closing && (among(name, "body frameset") ||
+            (metadata(name) && name != "noscript")) { return }
+        let _ = insert(mut p, mut doc, "body")?
+        p.frameset_ok = true
+        p.mode = .InBody
+    }
+    assert !p.open.is_empty()
+}
+
+/// Split leading whitespace before implied transitions; merge adjacent sibling text.
+priv fn characters(mut p: Parser, mut doc: dom.Document, text: str) fails {
+    Invalid, dom.Invalid
+} {
+    if text.is_empty() { return }
+    let at: u64 = 0
+    // Ends: whitespace consists exclusively of single-byte ASCII characters.
+    while at < text.len() && space(text.byte(at)) { at += 1 }
+    assert text.is_char_boundary(at)
+    if p.mode == .InFrameset || p.mode == .AfterFrameset || p.mode == .AfterAfterFrameset {
+        frame_space(mut p, mut doc, text)?
+        return
+    }
+    if p.mode == .InColumnGroup {
+        if at > 0 { append_run(mut p, mut doc, text[..at].clone())? }
+        if at == text.len() || !close(mut p, doc, "colgroup", "template html") { return }
+        p.mode = .InTable
+        append_run(mut p, mut doc, text[at..].clone())?
+        return
+    }
+    if at < text.len() && p.mode != .Text {
+        if p.mode == .AfterBody || p.mode == .AfterAfterBody { p.mode = .InBody }
+    }
+    if p.mode == .Initial || p.mode == .BeforeHtml || p.mode == .BeforeHead {
+        if at == text.len() { return }
+    } else if p.mode == .InHead || p.mode == .AfterHead || p.mode == .InHeadNoscript {
+        if at > 0 { let _ = dom.insert(mut doc, parent(p), "#text", text[..at].clone())? }
+        if at == text.len() { return }
+    } else { at = 0 }
+    if p.mode != .Text { prepare(mut p, mut doc, "", false)? }
+    if p.mode != .Text && !stripped(text[at..]).is_empty() { p.frameset_ok = false }
+    assert !p.open.is_empty()
+    append_run(mut p, mut doc, text[at..].clone())?
+}
+
+/// Close the nearest matching element without crossing the indicated scope barriers.
+priv fn close(mut p: Parser, doc: dom.Document, names: str, barriers: str) -> bool {
+    if names == "p" && !p.may_have_p { return false }
+    let i = p.open.len()
+    // Ends: visit at most DEPTH_MAX open elements, stopping before the document root.
+    while i > 1 {
+        i -= 1
+        if doc.nodes[p.open[i]].ns != .Html {
+            if barriers.contains("applet") && foreign_boundary(doc, p.open[i]) { return false }
+            continue
+        }
+        let tag = doc.nodes[p.open[i]].tag
+        if among(tag, names) {
+            p.open.truncate(i)
+            return true
+        }
+        if among(tag, barriers) { return false }
+    }
+    if names == "p" { p.may_have_p = false }
+    false
+}
+
+/// Start-tag rules that imply end tags in body and select content.
+priv fn optional(mut p: Parser, doc: dom.Document, name: str) {
+    assert !p.open.is_empty()
+    let headings = "h1 h2 h3 h4 h5 h6"
+    if among(name, "address article aside blockquote center details dialog dir div dl fieldset") ||
+        among(name, "figcaption figure footer form header hgroup hr listing main menu nav ol p") ||
+        among(name, "pre search section summary ul li dt dd plaintext xmp") ||
+        (name == "table" && p.quirks != .Quirks) ||
+        among(name, headings) {
+        let _ = close(mut p, doc, "p", "button $SCOPE")
+    }
+    if among(name, "li dt dd") {
+        let targets = if name == "li" { "li" } else { "dt dd" }
+        for i in 1..p.open.len() {
+            let pos = p.open.len() - i
+            let tag = doc.nodes[p.open[pos]].tag
+            if among(tag, targets) {
+                p.open.truncate(pos)
+                break
+            }
+            if special(tag) && !among(tag, "address div p") { break }
+        }
+    }
+    if name == "button" { let _ = close(mut p, doc, "button", SCOPE) }
+    if among(name, "rb rtc rp rt") && scoped(p, doc, "ruby") {
+        implied(mut p, doc, if among(name, "rp rt") { "rtc" } else { "" })
+    }
+    if among(name, "option optgroup hr") && scoped(p, doc, "select") {
+        implied(mut p, doc, if name == "option" { "optgroup" } else { "" })
+    }
+    let top = doc.nodes[p.open[p.open.len() - 1]].tag
+    if among(name, headings) && among(top, headings) { pop(mut p) }
+    if among(name, "option optgroup") && top == "option" { pop(mut p) }
+    assert !p.open.is_empty()
+}
+
+/// Restore enclosing table context after closing a nested table.
+priv fn reset_mode(mut p: Parser, doc: dom.Document) {
+    assert !p.open.is_empty()
+    let i = p.open.len()
+    assert i <= DEPTH_MAX
+    // Ends: inspect each stack slot once, in reverse.
+    while i > 0 {
+        i -= 1
+        if doc.nodes[p.open[i]].ns != .Html { continue }
+        let tag = doc.nodes[p.open[i]].tag
+        if tag == "template" && !p.templates.is_empty() {
+            p.mode = p.templates[p.templates.len() - 1]
+            return
+        }
+        if tag == "head" {
+            p.mode = .InHead
+            return
+        }
+        if tag == "html" && p.context.is_empty() {
+            p.mode = .AfterHead
+            return
+        }
+        if tag == "body" { break }
+        if tag == "caption" {
+            p.mode = .InCaption
+            return
+        }
+        if among(tag, "td th") {
+            p.mode = .InCell
+            return
+        }
+        if tag == "tr" {
+            p.mode = .InRow
+            return
+        }
+        if among(tag, "tbody thead tfoot") {
+            p.mode = .InTableBody
+            return
+        }
+        if tag == "table" {
+            p.mode = .InTable
+            return
+        }
+    }
+    p.mode = .InBody
+}
+
+/// Reprocess a table start tag through implied cell, row and row-group boundaries.
+priv fn table_start(mut p: Parser, mut doc: dom.Document, name: str) -> bool fails {
+    Invalid, dom.Invalid
+} {
+    let group = among(name, "thead tbody tfoot")
+    let cell = name == "td" || name == "th"
+    if !group && !cell && name != "tr" { return true }
+    if p.mode == .InCell {
+        let _ = close(mut p, doc, "td th", "table")
+        clear_marker(mut p)
+        p.mode = .InRow
+    }
+    if !cell && p.mode == .InRow {
+        let _ = close(mut p, doc, "tr", "table")
+        p.mode = .InTableBody
+    }
+    if group && p.mode == .InTableBody {
+        let _ = close(mut p, doc, "tbody thead tfoot", "table")
+        p.mode = .InTable
+    }
+    if table_mode(p) { clear_table_context(mut p, doc, name) }
+    if p.mode == .InTable && !group {
+        let _ = insert(mut p, mut doc, "tbody")?
+        p.mode = .InTableBody
+    }
+    if p.mode == .InTableBody && cell {
+        let _ = insert(mut p, mut doc, "tr")?
+        p.mode = .InRow
+    }
+    if p.mode == .InTable { p.mode = .InTableBody }
+    else if p.mode == .InTableBody { p.mode = .InRow }
+    else if p.mode == .InRow { p.mode = .InCell }
+    else { return false }
+    true
+}
+

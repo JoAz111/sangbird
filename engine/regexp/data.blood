@@ -1,0 +1,36 @@
+/// Generated property index. See engine/syntax/UNICODE.md.
+namespace regexp
+
+priv const WORDS: u64 = 55334
+priv const SIZE: u64 = 72050
+
+/// Fetch one packed range endpoint or string unit.
+priv fn lookup(i: u64) -> u32 {
+    assert i < SIZE
+    let offset = i % 3600
+    assert offset < 3600
+    match i / 3600 {
+        0 => U0[offset]
+        1 => U1[offset]
+        2 => U2[offset]
+        3 => U3[offset]
+        4 => U4[offset]
+        5 => U5[offset]
+        6 => U6[offset]
+        7 => U7[offset]
+        8 => U8[offset]
+        9 => U9[offset]
+        10 => U10[offset]
+        11 => U11[offset]
+        12 => U12[offset]
+        13 => U13[offset]
+        14 => U14[offset]
+        15 => U15[offset]
+        16 => U16[offset]
+        17 => U17[offset]
+        18 => U18[offset]
+        19 => U19[offset]
+        20 => U20[offset]
+        _ => 0
+    }
+}

@@ -1,0 +1,92 @@
+/// Cra d0fc6914 CommandBarScore, CommandBarRanking and SuggestionEngine (MIT, see NOTICE.md).
+namespace shell
+
+/// Match alphanumeric prefixes separately from punctuation-bearing substrings.
+priv fn word_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b >= 128
+}
+
+/// One clock sample per query, with ages in seconds.
+priv fn recency(age: u64) -> f64 {
+    if age < 600 { return 30.0 }
+    if age < 3600 { return 22.0 }
+    if age < 86400 { return 14.0 }
+    if age < 604800 { return 7.0 }
+    0.0
+}
+
+/// Count runs of skipped characters, including an initial gap.
+priv fn fuzzy(q: str, title: str) -> f64 {
+    if q.len() < 3 || q.len() > title.len() { return 0.0 }
+    let next = 0u64
+    let gaps = 0u64
+    let gap = false
+    for i in 0..title.len() {
+        if title.byte(i) != q.byte(next) {
+            gap = true
+            continue
+        }
+        if gap { gaps += 1 }
+        gap = false
+        next += 1
+        assert gaps <= next
+        assert next <= q.len()
+        if next == q.len() { return 25.0 + 25.0 * (1.0 - gaps.to_f64() / next.to_f64()) }
+    }
+    0.0
+}
+
+/// Prefer a later word boundary over an earlier infix.
+priv fn title_score(q: str, title: str) -> f64 {
+    if title.starts_with(q) { return 100.0 }
+    if !title.contains(q) {
+        let scattered = fuzzy(q, title)
+        assert scattered == 0.0 || scattered >= 25.0
+        assert scattered <= 50.0
+        return scattered
+    }
+    for i in 0..q.len() { if !word_byte(q.byte(i)) { return 65.0 } }
+    for i in 1..title.len() {
+        if !word_byte(title.byte(i-1)) && title[i..].starts_with(q) { return 85.0 }
+    }
+    65.0
+}
+
+/// Keys are folded once at index construction. The query is folded by the caller.
+priv fn match_score(q: str, candidate: Candidate) -> f64 {
+    let title = candidate.title
+    let url = candidate.address
+    let host = candidate.host
+    if q.len() > 2048 { return 0.0 }
+    if q.contains(" ") {
+        if title.starts_with(q) { return 95.0 }
+        let words = q.split_whitespace()
+        if words.is_empty() { return 0.0 }
+        let hits = 0u64
+        for token in words {
+            if title.contains(token) || url.contains(token) { hits += 1 }
+        }
+        if hits == words.len() { return 75.0 }
+        assert hits < words.len()
+        return 30.0 * hits.to_f64() / words.len().to_f64()
+    }
+    let score = title_score(q, title)
+    assert score >= 0.0
+    assert score <= 100.0
+    if score == 100.0 { return score }
+    if host.starts_with(q) || (host.starts_with("www.") && host[4..].starts_with(q)) {
+        return 95.0
+    }
+    if host.contains(q) { return score.max(70.0) }
+    if url.contains(q) { return score.max(55.0) }
+    score
+}
+
+/// SuggestionEngine.nameScore gives trigger prefixes priority over infixes.
+priv fn name_score(q: str, name: str, trigger: str) -> f64 {
+    if name.starts_with(q) { return 80.0 }
+    for word in name.split(" ") { if word.starts_with(q) { return 68.0 } }
+    if trigger.starts_with(q) { return 70.0 }
+    if name.contains(q) { return 50.0 }
+    0.0
+}

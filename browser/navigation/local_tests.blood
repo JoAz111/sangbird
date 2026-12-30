@@ -1,0 +1,19 @@
+/// A local file is re-read on traversal; even the same path must get a new principal.
+namespace browser_navigation
+
+test "local navigation admits a file URL and gives each document an opaque origin" {
+    let (frame, sender) = navigation.bind(1, 1)?
+    let ids = navigation.Routes.open()
+    defer navigation.Routes.dispose(move ids)
+    let state = State.new(frame)
+    let file = address.parse("file:///fixtures/index.html")?
+    for i in 1..3 {
+        let start = start_navigation(mut state, mut ids, sender, file, true, .None)?
+        assert start.len() == 1
+        let p = state.pending.clone() ?? fail navigation.Exhausted {}
+        let doc = navigation.document(i)?
+        let _ = handle_ready(mut state, mut ids, sender, p.nav_id, doc)?
+        assert state.history[i-1].origin_serialized == "null"
+    }
+    assert !policy.same_origin(state.documents[0].origin, state.documents[1].origin)
+}

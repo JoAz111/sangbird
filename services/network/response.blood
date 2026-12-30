@@ -1,0 +1,339 @@
+/// HTTPWG 4e84bd7a RFC 9112 sections 4–7: incremental response framing for one GET.
+/// No socket, time, callback or retry state. A parse error permanently closes the decoder.
+namespace network
+
+pub const BODY_BYTES_MAX: u64 = 2 << 20
+priv const META_BYTES_MAX: u64 = 65536
+@derive(Copy, Eq)
+priv enum Phase { Status, Fields, Fixed, Close, Size, Chunk, Cr, Lf, Trailers, Done, Failed }
+pub struct Decoder {
+    priv body_limit: u64 = BODY_BYTES_MAX
+    priv meta_limit: u64 = META_BYTES_MAX
+    priv phase: Phase = .Status
+    priv line: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv cr: bool = false
+    priv meta: u64 = 0
+    priv fields: u64 = 0
+    priv status: u16 = 0
+    priv length: Option<u64> = .None
+    priv chunked: bool = false
+    priv http11: bool = false
+    priv head: bool = false
+    priv closing: bool = false
+    priv left: u64 = 0
+    priv encoding: str = ""
+    priv location: Option<str> = .None
+    priv body: Vec<u8> = []
+    priv wire_bytes: u64 = 0
+    priv headers: Vec<Header> = []
+    priv trailers: Vec<Header> = []
+    priv information: Vec<Informational> = []
+}
+pub struct Informational { pub status: u16, pub headers: Vec<Header> }
+pub struct Response {
+    pub headers: Vec<Header>
+    pub trailers: Vec<Header>
+    pub information: Vec<Informational>
+    pub status: u16
+    pub location: Option<str>
+    pub body: Vec<u8>
+}
+
+/// Retain duplicates and order. The last piece includes any trailers.
+priv fn response(d: Decoder, move bytes: Vec<u8>) -> Response {
+    Response { status: d.status, location: d.location.clone(), body: move bytes,
+        information: d.information.clone(), headers: d.headers.clone(),
+        trailers: d.trailers.clone() }
+}
+
+/// RFC 9110 §5.5 obs-text: map each octet to the scalar with the same value.
+priv fn isomorphic(bytes: [u8]) -> str {
+    for b in bytes {
+        if b > 127 {
+            let text = ""
+            for value in bytes { std.text.push_scalar(mut text, value.to_u32()) }
+            return text
+        }
+    }
+    std.text.from_utf8_slice(bytes) ?? ""
+}
+
+/// HPACK charges original octets, including each high byte exactly once.
+priv fn octets(text: str) -> u64 {
+    let count: u64 = 0
+    for b in std.bytes.of_str(text) { if (b & 192) != 128 { count += 1 } }
+    count
+}
+
+/// Preserve all octets except HTTP optional whitespace.
+priv fn ows(text: str) -> str {
+    std.text.trim_bytes(text) { b => b == 32 || b == 9 }
+}
+
+/// Each provisional response gets its own field list, under the shared metadata budget.
+priv fn interim(mut d: Decoder) fails { Failure } {
+    if d.information.len() >= 16 { fail .Limit }
+    let headers = std.mem.take(mut d.headers)
+    d.information.push(Informational { status: d.status, headers })
+    d.encoding = ""
+    d.location = .None
+    d.status = 0
+    d.phase = .Status
+}
+
+/// A new GET starts before the status line, with no inherited framing metadata.
+pub fn decoder() -> Decoder { Decoder {} }
+
+/// Require complete, unsigned decimal or hexadecimal digits with no suffix or overflow.
+priv fn number(text: str, radix: u8) -> u64 fails { Failure } {
+    let at: u64 = 0
+    let value = std.bytes.parse_u64(text, radix, mut at) ?? fail Failure.Invalid
+    if at == 0 || at != text.len() { fail Failure.Invalid }
+    value
+}
+
+/// A response cannot smuggle another length via a comma list or a second header.
+priv fn field(mut d: Decoder, line: str) fails { Failure } {
+    d.fields += 1
+    if d.fields > 128 { fail Failure.Limit }
+    let parts = line.splitn(":", 2)
+    if parts.len() != 2 || !resources.valid_header(parts[0], "") { fail Failure.Invalid }
+    record(mut d, parts[0], ows(parts[1]))?
+}
+
+/// HTTP/2 already separates the octet sequences; avoid rebuilding an HTTP/1 field line.
+priv fn record(mut d: Decoder, key: str, value: str) fails { Failure } {
+    let name = std.text.ascii_lower_str(key)
+    for b in std.bytes.of_str(value) {
+        if (b < 32 && b != 9) || b == 127 { fail .Invalid }
+    }
+    let entry = Header { name: key.clone(), value: value.clone() }
+    if d.phase == .Trailers {
+        match name {
+            "content-length" | "transfer-encoding" | "connection" | "content-encoding" |
+            "host" | "trailer" => fail .Invalid
+            _ => d.trailers.push(entry)
+        }
+        return
+    }
+    d.headers.push(entry)
+    match name {
+        "connection" => {
+            for option in std.text.ascii_lower_str(value).split(",") {
+                if option.trim() == "close" { d.closing = true }
+            }
+        }
+        "content-length" => {
+            if d.chunked { fail Failure.Invalid }
+            for part in value.split(",") {
+                let size = number(part.trim(), 10)?
+                if d.length is .Some(old) && size != old { fail Failure.Invalid }
+                d.length = .Some(size)
+            }
+        }
+        "transfer-encoding" => {
+            if d.chunked || d.length.is_some() { fail Failure.Invalid }
+            if std.text.ascii_lower_str(value) != "chunked" { fail Failure.Unsupported }
+            d.chunked = true
+        }
+        "location" => {
+            if d.location.is_some() { fail Failure.Invalid }
+            d.location = .Some(value.clone())
+        }
+        "content-encoding" => {
+            if !d.encoding.is_empty() || value.is_empty() { fail Failure.Invalid }
+            d.encoding = std.text.ascii_lower_str(value)
+        }
+        _ => {}
+    }
+}
+
+/// Informational responses precede a final status and share the same metadata budget.
+priv fn framing(mut d: Decoder) fails { Failure } {
+    if d.status == 101 { fail Failure.Unsupported }
+    if d.status < 200 {
+        if d.chunked || d.length.is_some() { fail Failure.Invalid }
+        interim(mut d)?
+    } else if d.head || d.status == 204 || d.status == 304 {
+        if d.status == 204 && (d.chunked || d.length.is_some()) { fail .Invalid }
+        d.encoding = ""
+        d.phase = .Done
+    } else if d.chunked {
+        d.phase = .Size
+    } else if d.length is .Some(n) {
+        if n > d.body_limit { fail Failure.Limit }
+        d.left = n
+        d.phase = if n == 0 { .Done } else { .Fixed }
+    } else {
+        d.phase = .Close
+    }
+}
+
+/// Chunk extensions count against the metadata bound; trailers cannot alter framing.
+priv fn line_done(mut d: Decoder) fails { Failure } {
+    let line = isomorphic(d.line.view_of())
+    d.line = std.bytes.Bytes.new()
+    match d.phase {
+        .Status => {
+            d.http11 = line.starts_with("HTTP/1.1 ")
+            if !line.starts_with("HTTP/1.1 ") && !line.starts_with("HTTP/1.0 ") {
+                fail Failure.Invalid
+            }
+            if line.len() < 13 || line.byte(12) != ' ' { fail Failure.Invalid }
+            let code = number(line[9..12], 10)?
+            if code < 100 || code > 599 { fail Failure.Invalid }
+            d.status = code.to_u16()
+            d.phase = .Fields
+        }
+        .Fields => if line.is_empty() { framing(mut d)? } else { field(mut d, line)? }
+        .Size => {
+            let size = number(line.splitn(";", 2)[0].trim(), 16)?
+            if size > d.body_limit - d.wire_bytes { fail Failure.Limit }
+            // Chunk syntax has a per-line bound; do not exhaust header credit on video.
+            d.meta -= octets(line) + 2
+            d.left = size
+            d.phase = if size == 0 { .Trailers } else { .Chunk }
+        }
+        .Trailers => if line.is_empty() { d.phase = .Done } else { field(mut d, line)? }
+        _ => fail Failure.Invalid
+    }
+}
+
+/// RFC 9112 §9.3: only an explicit message boundary permits another request.
+priv fn persistent(d: Decoder) -> bool {
+    d.phase == .Done && d.http11 && !d.closing
+}
+
+test "RFC 9112 section 9.3 close dominates and all response bytes must be consumed" {
+    let d = decoder()
+    assert !feed(mut d, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\no")?
+    assert !persistent(d)
+    assert feed(mut d, "k")?
+    assert persistent(d)
+    let closing = decoder()
+    assert feed(mut closing, "HTTP/1.1 204 OK\r\nConnection: A, ClOsE\r\n\r\n")?
+    assert !persistent(closing)
+}
+
+/// Consume exactly one octet, preserving partial CRLF and chunk sizes across reads.
+priv fn octet(mut d: Decoder, byte: u8) fails { Failure } {
+    match d.phase {
+        .Done | .Failed => fail Failure.Invalid
+        .Chunk | .Fixed | .Close => fail Failure.Invalid
+        .Cr => {
+            if byte != 13 { fail Failure.Invalid }
+            d.phase = .Lf
+        }
+        .Lf => {
+            if byte != 10 { fail Failure.Invalid }
+            d.phase = .Size
+        }
+        _ => {
+            if d.meta == d.meta_limit { fail Failure.Limit }
+            d.meta += 1
+            if d.cr {
+                if byte != 10 { fail Failure.Invalid }
+                d.cr = false
+                line_done(mut d)?
+            } else if byte == 13 {
+                d.cr = true
+            } else {
+                if d.line.len() == 8192 { fail Failure.Limit }
+                if byte == 127 || (byte < 32 && byte != 9) { fail Failure.Invalid }
+                d.line.push_byte(byte)
+            }
+        }
+    }
+}
+
+/// A caller may stop reading immediately when the frame is complete.
+pub fn feed(mut d: Decoder, bytes: [u8]) -> bool fails { Failure } {
+    if d.phase == .Failed { fail Failure.Canceled }
+    try {
+        let at: u64 = 0
+        for _ in 0..bytes.len {
+            if at == bytes.len { break }
+            if d.phase == .Fixed || d.phase == .Chunk || d.phase == .Close {
+                let n = if d.phase == .Close { bytes.len-at }
+                    else { std.num.min(bytes.len-at, d.left) }
+                if n > d.body_limit-d.wire_bytes { fail Failure.Limit }
+                d.body.push_bytes(bytes[at..at+n])
+                d.wire_bytes += n
+                at += n
+                if d.phase == .Close { continue }
+                d.left -= n
+                if d.left == 0 { d.phase = if d.phase == .Chunk { .Cr } else { .Done } }
+            } else {
+                octet(mut d, bytes[at])?
+                at += 1
+            }
+        }
+        d.phase == .Done
+    } catch {
+        error => {
+            d.phase = .Failed
+            fail error
+        }
+    }
+}
+
+/// Exercise the same octet loop as a socket response; output length keeps the work observable.
+priv fn measure(mut b: std.perf.Bencher, size: u64) -> u64 {
+    let data = Vec.filled<u8>(size, 65)
+    let total: u64 = 0
+    // Ends: the benchmark harness supplies a finite iteration count.
+    while b.step() {
+        let decoder = Decoder { phase: .Fixed, left: size }
+        if feed(mut decoder, data) ?? false {
+            total = total.wrapping_add(decoder.body.len())
+        }
+    }
+    total
+}
+
+/// One, two and four 16 KiB input windows expose accidental repeated body copies.
+pub fn bench_body_16k(mut b: std.perf.Bencher) -> u64 { measure(mut b, 16384) }
+/// Two windows of uncompressed input.
+pub fn bench_body_32k(mut b: std.perf.Bencher) -> u64 { measure(mut b, 32768) }
+/// Four windows of uncompressed input.
+pub fn bench_body_64k(mut b: std.perf.Bencher) -> u64 { measure(mut b, 65536) }
+
+/// Treat EOF as a delimiter only for close-delimited responses. Decode within a second cap.
+pub fn finish(move d: Decoder) -> Response fails { Failure } {
+    if d.phase != .Done && d.phase != .Close { fail Failure.Truncated }
+    let page = response(d, [])
+    page.body = match d.encoding {
+        "" | "identity" => move d.body
+        "gzip" | "deflate" | "br" => collect(d.encoding, d.body)?
+        _ => fail Failure.Unsupported
+    }
+    page
+}
+
+/// Cancellation is terminal and drops retained response data immediately.
+pub fn abort(mut d: Decoder) {
+    d = Decoder { phase: .Failed }
+}
+
+test "one byte partitions preserve chunk boundaries, extensions, trailers and interim headers" {
+    let wire = "HTTP/1.1 103 Early Hints\r\n\r\nHTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n"
+    wire.push("\r\n3;key=x\r\nabc\r\n2\r\nde\r\n0\r\nFoo: bar\r\n\r\n")
+    let decoder = Decoder {}
+    for b in std.bytes.of_str(wire) { let _ = feed(mut decoder, [b])? }
+    assert finish(move decoder)?.body == std.bytes.of_str("abcde")
+}
+
+test "conflicts, oversized lengths, invalid chunks, cancellation and truncation fail closed" {
+    for suffix in ["Content-Length: 1, 2\r\n", "Content-Length: 1\r\nContent-Length: 2\r\n",
+        "Transfer-Encoding: chunked\r\nContent-Length: 3\r\n", "Content-Length: 2097153\r\n\r\n",
+        "Transfer-Encoding: chunked\r\n\r\n2\r\nabX", "Foo: bar\n", "Content-Length: -1\r\n"] {
+        let d = Decoder {}
+        assert (try feed(mut d, "HTTP/1.1 200 OK\r\n$suffix")) is .Err(_)
+    }
+    let d = Decoder {}
+    assert !feed(mut d, "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nab")?
+    assert (try finish(move d)) is .Err(.Truncated)
+    let canceled = Decoder {}
+    abort(mut canceled)
+    assert (try feed(mut canceled, "HTTP")) is .Err(_)
+}

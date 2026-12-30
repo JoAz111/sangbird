@@ -1,0 +1,49 @@
+/// Whole collections share a cache entry. Least recent is at the back.
+namespace fonts_macos
+
+priv const FILE_MAX: u64 = 83886080
+priv const CACHE_MAX: u64 = 100663296
+
+priv struct Location { id: u64, path: str, size: u64 }
+priv struct Blob { path: str, bytes: Vec<u8> }
+priv struct Store {
+    files: Vec<Location> = []
+    blobs: Vec<Blob> = []
+    retained: u64 = 0
+}
+
+priv fn lookup(mut state: Store, path: str) -> Option<Vec<u8>> {
+    for i in 0..state.blobs.len() {
+        if state.blobs[i].path != path { continue }
+        let blob = state.blobs.remove(i) ?? return .None
+        let bytes = blob.bytes.clone()
+        state.blobs.insert(0,blob) ?? return .None
+        return .Some(bytes)
+    }
+    .None
+}
+
+priv fn remember(mut state: Store, path: str, bytes: Vec<u8>, max: u64) {
+    let cost = bytes.cap()
+    if cost > max { return }
+    // Ends: evict at most 64 entries before inserting the newest.
+    while state.retained+cost > max || state.blobs.len() >= 64 {
+        let old = state.blobs.pop() ?? return
+        state.retained -= old.bytes.cap()
+    }
+    state.blobs.insert(0,Blob { path: path.clone(), bytes: bytes.clone() }) ?? return
+    state.retained += cost
+}
+
+test "cache access refreshes recency and capacity includes spare bytes" {
+    let store = Store {}
+    let bytes = Vec.filled<u8>(32,1)
+    let budget = bytes.cap()*2
+    remember(mut store,"A",bytes,budget)
+    remember(mut store,"B",bytes,budget)
+    assert lookup(mut store,"A").is_some()
+    remember(mut store,"C",bytes,budget)
+    assert lookup(mut store,"B").is_none()
+    assert lookup(mut store,"A").is_some()
+    assert store.retained <= budget
+}

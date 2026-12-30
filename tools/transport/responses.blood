@@ -1,0 +1,121 @@
+/// Live TLS response framing, deadline and cancellation tests for the HTTP owner.
+namespace transport_tests
+
+priv const STATUS: str = "HTTP/1.1 200 OK\r\n"
+priv const CHUNKS: str = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+
+/// Require a real decrypted request before counting any decoder failure as evidence.
+priv fn frame(root: str, wire: str, expected: Option<network.Failure>)
+    needs { transport.Backend, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Stdio }
+    fails { transport.Failure, std.sys.IoError } {
+    let result = scenario(root, Peer {}, wire)?
+    std.sys.Stdio.eprintln("response bytes=${wire.len()} observed=${result.result}")
+    if result.bytes == 0 || result.result != expected { fail transport.Failure.Io }
+}
+
+/// Withhold all response data. Only fetch drives the clock and the connection.
+priv fn silent(root: str)
+    needs { transport.Backend, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Stdio }
+    fails { transport.Failure, std.sys.IoError } {
+    let port = free_port()?
+    let url = address.parse("https://local.test:$port/") ?? fail transport.Failure.Invalid
+    let child = listener(root, port, Peer {})?
+    std.sys.Clock.sleep(std.time.millis(100))
+    let start = std.sys.Clock.now()
+    let result = try network.fetch(url)
+    let elapsed = std.sys.Clock.now().saturating_sub(start)
+    let output = child.close()?
+    std.sys.Stdio.eprintln("silent server elapsed_ms=${elapsed / 1000000}")
+    if !(result is .Err(.Timeout)) || elapsed < 2000000000 || elapsed > 3500000000 {
+        fail transport.Failure.Timeout
+    }
+    if output.stdout != (network.request(url) ?? "") { fail transport.Failure.Io }
+}
+
+/// Stop after the selected operation. For partial responses wait until the decoder consumes
+/// input; WouldBlock is the only retry and every path consumes the linear exchange.
+priv fn interrupt(root: str, stage: str, prefix: str)
+    needs { transport.Backend, std.sys.Clock, std.sys.Process, std.sys.Net, transport_macos.Native }
+    fails { transport.Failure, std.sys.IoError } {
+    let port = free_port()?
+    let url = address.parse("https://local.test:$port/") ?? fail transport.Failure.Invalid
+    let child = listener(root, port, Peer {})?
+    defer child.abort()
+    std.sys.Clock.sleep(std.time.millis(100))
+    let x = network.begin(url) ?? fail transport.Failure.Io
+    defer network.cancel(move x)
+    if stage == "open" { return }
+    if stage == "verify" {
+        pending()?
+        return
+    }
+    progress(mut x) ?? fail transport.Failure.Handshake
+    if stage == "send" { return }
+    if (try network.advance(mut x)) != .Err(.WouldBlock) { fail transport.Failure.Io }
+    if stage == "receive" { return }
+    child.write_all(prefix)?
+    for _ in 0..2000 {
+        match try network.advance(mut x) {
+            .Err(.WouldBlock) => std.sys.Clock.sleep(std.time.millis(1))
+            .Ok(done) => if done == (stage == "complete") { return }
+            _ => fail transport.Failure.Io
+        }
+    }
+    fail transport.Failure.Timeout
+}
+
+/// Kill a peer after decrypted input has reached the decoder. The transport may report
+/// ordinary EOF, but accepting that input as a complete response would lose integrity.
+priv fn cut_response(root: str) needs {
+    transport.Backend, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Stdio
+} fails { transport.Failure, std.sys.IoError } {
+    let port = free_port()?
+    let url = address.parse("https://local.test:$port/") ?? fail transport.Failure.Invalid
+    let x = {
+        let child = listener(root, port, Peer { eof: "-ign_eof" })?
+        defer child.abort()
+        std.sys.Clock.sleep(std.time.millis(100))
+        let request = network.begin(url) ?? fail transport.Failure.Io
+        errdefer network.cancel(move request)
+        progress(mut request) ?? fail transport.Failure.Handshake
+        child.write_all("${STATUS}\r\nok")?
+        progress(mut request) ?? fail transport.Failure.Io
+        move request
+    }
+    let result = try receive_page(move x)
+    if result != .Err(.Truncated) { fail transport.Failure.Io }
+    std.sys.Stdio.eprintln("HTTPS cut after body without close_notify: Truncated")
+}
+
+/// Check both fixed and cumulative chunk budgets before allocating a large payload.
+priv fn response_cases(root: str) needs {
+    transport.Backend, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Stdio,
+    transport_macos.Native
+} fails { transport.Failure, std.sys.IoError } {
+    frame(root, "${STATUS}Content-Length: 3\r\n\r\nok", .Some(.Truncated))?
+    frame(root, "${CHUNKS}3\r\nok", .Some(.Truncated))?
+    frame(root, "${CHUNKS}2\r\nok\r\n", .Some(.Truncated))?
+    frame(root, "${CHUNKS}2\r\nok\r\n0\r\n\r\n", .None)?
+    frame(root, "${STATUS}Content-Length: 2097153\r\n\r\n", .Some(.Limit))?
+    frame(root, "${CHUNKS}1\r\no\r\n200000\r\n", .Some(.Limit))?
+    let fields = STATUS.clone()
+    for _ in 0..128 { fields.push("X: y\r\n") }
+    fields.push("Content-Length: 2\r\n\r\nok")
+    frame(root, fields, .Some(.Limit))?
+    let line = "${STATUS}X: "
+    for _ in 0..8190 { line.push("x") }
+    line.push("\r\nContent-Length: 2\r\n\r\nok")
+    frame(root, line, .Some(.Limit))?
+    cut_response(root)?
+    silent(root)?
+    drain()?
+    for (stage, prefix) in [
+        ("open", ""), ("verify", ""), ("send", ""), ("receive", ""), ("status", "HTTP/"),
+        ("headers", "${STATUS}Content-Len"), ("fixed", "${STATUS}Content-Length: 2\r\n\r\no"),
+        ("chunk", "${CHUNKS}2\r\no"), ("trailers", "${CHUNKS}0\r\nX: "), ("complete", PAGE),
+    ] {
+        interrupt(root, stage, prefix)?
+        drain()?
+        std.sys.Stdio.eprintln("cancel $stage drained")
+    }
+}

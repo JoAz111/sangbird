@@ -1,0 +1,220 @@
+/// Iterative precedence climbing. Member references stay on the stack until consumption.
+namespace js
+
+/// Recognize simple arrow parameter lists without speculative compilation.
+priv fn is_arrow(p: Parser) -> bool {
+    let at = p.at
+    if p.tokens[at].kind == .Word {
+        return !p.tokens[at + 1].newline && p.tokens[at + 1].spelling == "=>"
+    }
+    if p.tokens[at].spelling != "(" { return false }
+    for i in at + 1..p.tokens.len() {
+        let t = p.tokens[i]
+        if t.spelling == ")" {
+            return !p.tokens[i + 1].newline && p.tokens[i + 1].spelling == "=>"
+        }
+        if t.kind != .Word && t.spelling != "," { return false }
+    }
+    false
+}
+
+/// Larger binding powers bind first; zero is reserved for nonoperators.
+priv fn precedence(op: str) -> u64 {
+    assert op.len() <= SOURCE_BYTES_MAX
+    let rank: u64 = match op {
+        "," => 1
+        "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "^=" | "|=" |
+        "<<=" | ">>=" | ">>>=" | "**=" => 2
+        "?" => 3
+        "||" | "??" => 4
+        "&&" => 5
+        "|" => 6
+        "^" => 7
+        "&" => 8
+        "==" | "!=" | "===" | "!==" => 9
+        "<" | "<=" | ">" | ">=" | "in" | "instanceof" => 10
+        "<<" | ">>" | ">>>" => 11
+        "+" | "-" => 12
+        "*" | "/" | "%" => 13
+        "**" => 16
+        "++" | "--" => 18
+        "(" => 18
+        "." | "[" => 19
+        _ => 0
+    }
+    assert rank <= 19
+    rank
+}
+
+/// A property name following a dot can be a reserved word.
+priv fn key_text(s: str) -> Op {
+    let units = std.utf16.utf8_to_utf16(s)
+    assert units.len() <= s.len()
+    assert units.is_empty() == s.is_empty()
+    .Push { value: .Text { units } }
+}
+
+/// Resolve references once; compound assignment saves both base and computed key.
+priv fn assign(mut p: Parser, operator: str, post: bool) fails { Fault } {
+    let f = p.active
+    let last = p.bodies[f].ops.pop() ?? fail syntax(p)
+    let update = operator == "++" || operator == "--"
+    let compound = operator != "="
+    assert !operator.is_empty()
+    assert !post || update
+    if last is .Load { name } {
+        if name == "this" { fail syntax(p) }
+        if compound { p.bodies[f].ops.push(last.clone()) }
+        p.work.push(.Emit { op: .Store { name: name.clone() } })
+        if !post { p.work.push(.Emit { op: .Dup }) }
+    } else if last is .Read { keep: 0 } {
+        if compound { p.bodies[f].ops.push(.Read { keep: 2 }) }
+        p.work.push(.Emit { op: .Set { post } })
+    } else { fail syntax(p) }
+    if compound {
+        let op = operator[..operator.len() - 1].clone()
+        p.work.push(.Emit { op: .Binary { operator: binary_tag(op)? } })
+    }
+    if update {
+        p.bodies[f].ops.push(.Unary { operator: .Positive })
+        if post { p.bodies[f].ops.push(.Dup) }
+        p.bodies[f].ops.push(.Push { value: .Number { value: 1.0 } })
+    } else { p.work.push(.Expression { floor: 2 }) }
+}
+
+/// Convert a value read into a reference-sensitive operation when required.
+priv fn prefix_op(mut p: Parser, operator: str) fails { Fault } {
+    let f = p.active
+    assert f < p.bodies.len()
+    assert !operator.is_empty()
+    if operator == "new" {
+        if eat(mut p, "(") {
+            p.work.push(.Arguments { method: false, count: 0, construct: true })
+        } else { p.bodies[f].ops.push(.Call { method: false, count: 0, construct: true }) }
+        return
+    }
+    if operator == "++" || operator == "--" {
+        assign(mut p, operator, false)?
+        return
+    }
+    let pc = p.bodies[f].ops.len() - 1
+    let last = p.bodies[f].ops[pc].clone()
+    if operator == "delete" && last is .Read { .. } {
+        p.bodies[f].ops[pc] = .Delete
+        return
+    }
+    if operator == "typeof" {
+        if last is .Load { name } {
+            p.bodies[f].ops[pc] = .TypeOf { name: name.clone() }
+            return
+        }
+    }
+    p.bodies[f].ops.push(.Unary { operator: unary_tag(operator)? })
+}
+
+/// Consume a single suffix; schedule the rest after its right operand.
+priv fn suffix(mut p: Parser, floor: u64) fails { Fault } {
+    let f = p.active
+    let operator = p.tokens[p.at].spelling.clone()
+    let rank = precedence(operator)
+    if rank == 0 || rank < floor { return }
+    let update = operator == "++" || operator == "--"
+    if update && p.tokens[p.at].newline { return }
+    let pc = p.bodies[f].ops.len()
+    assert pc > 0
+    assert p.at + 1 < p.tokens.len()
+    p.at += 1
+    p.work.push(.More { floor })
+    if operator == "." {
+        let t = p.tokens[p.at]
+        if t.kind != .Word { fail syntax(p) }
+        p.bodies[f].ops.push(key_text(t.spelling))
+        p.bodies[f].ops.push(.Read { keep: 0 })
+        p.at += 1
+    } else if operator == "[" {
+        p.work.push(.Emit { op: .Read { keep: 0 } })
+        p.work.push(.Expect { token: "]" })
+        p.work.push(.Expression { floor: 0 })
+    } else if operator == "(" {
+        let method = p.bodies[f].ops[pc - 1] is .Read { keep: 0 }
+        if method { p.bodies[f].ops[pc - 1] = .Read { keep: 1 } }
+        p.work.push(.Arguments { method, count: 0, construct: false })
+    } else if update || rank == 2 {
+        assign(mut p, operator, update)?
+    } else if rank == 3 {
+        p.bodies[f].ops.push(.Branch { target: 0 })
+        p.work.push(.Choice { pc })
+        p.work.push(.Expression { floor: 2 })
+    } else {
+        if rank == 1 { p.bodies[f].ops.push(.Drop) }
+        else if rank == 4 || rank == 5 {
+            p.bodies[f].ops.push(.Short { operator, target: 0 })
+            p.work.push(.Patch { pc })
+        } else { p.work.push(.Emit { op: .Binary { operator: binary_tag(operator)? } }) }
+        p.work.push(.Expression { floor: if rank == 16 { rank } else { rank + 1 } })
+    }
+}
+
+/// Only the selected branch contributes a value to the merge.
+priv fn choice(mut p: Parser, pc: u64) fails { Fault } {
+    if !eat(mut p, ":") { fail syntax(p) }
+    let f = p.active
+    let end = p.bodies[f].ops.len()
+    assert pc < end
+    assert p.bodies[f].ops[pc] is .Branch { .. }
+    p.bodies[f].ops[pc] = .Branch { target: end + 1 }
+    p.bodies[f].ops.push(.Jump { target: 0 })
+    p.work.push(.Patch { pc: end })
+    p.work.push(.Expression { floor: 2 })
+}
+
+/// Duplicate the literal under each initialization so the literal survives the write.
+priv fn field(mut p: Parser, array: bool, index: u64) fails { Fault } {
+    let f = p.active
+    assert f < p.bodies.len()
+    assert index <= TOKENS_MAX
+    if eat(mut p, if array { "]" } else { "}" }) { return }
+    p.bodies[f].ops.push(.Dup)
+    if array && eat(mut p, ",") {
+        p.bodies[f].ops.push(key_text("length"))
+        p.bodies[f].ops.push(.Push { value: .Number { value: (index + 1).to_f64() } })
+        p.bodies[f].ops.push(.Set { post: false })
+        p.bodies[f].ops.push(.Drop)
+        p.work.push(.Field { array, index: index + 1 })
+        return
+    }
+    p.work.push(.FieldEnd { array, index })
+    if array { p.bodies[f].ops.push(key_text("$index")) }
+    else if eat(mut p, "[") {
+        p.work.push(.Expression { floor: 2 })
+        p.work.push(.Expect { token: ":" })
+        p.work.push(.Expect { token: "]" })
+        p.work.push(.Expression { floor: 0 })
+        return
+    } else {
+        let t = p.tokens[p.at].clone()
+        if t.kind == .Word { p.bodies[f].ops.push(key_text(t.spelling)) }
+        else if t.kind == .String {
+            p.bodies[f].ops.push(.Push { value: .Text { units: t.units.clone() } })
+        } else if t.kind == .Numeric { p.bodies[f].ops.push(key_text(decimal(t.number))) }
+        else { fail syntax(p) }
+        p.at += 1
+        if !eat(mut p, ":") {
+            if t.kind != .Word { fail syntax(p) }
+            p.bodies[f].ops.push(.Load { name: t.spelling })
+            return
+        }
+    }
+    p.work.push(.Expression { floor: 2 })
+}
+
+/// Require a separator or closing delimiter after every initialized property.
+priv fn field_end(mut p: Parser, array: bool, index: u64) fails { Fault } {
+    let f = p.active
+    assert f < p.bodies.len()
+    assert index < TOKENS_MAX
+    p.bodies[f].ops.push(.Set { post: false })
+    p.bodies[f].ops.push(.Drop)
+    if eat(mut p, ",") { p.work.push(.Field { array, index: index + 1 }) }
+    else if !eat(mut p, if array { "]" } else { "}" }) { fail syntax(p) }
+}

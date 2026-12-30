@@ -1,0 +1,11 @@
+#!/bin/sh
+# Check what is about to be committed. An unstaged fix cannot hide a staged mistake.
+set -eu
+PATH="$HOME/.blood/bin:$PATH"
+cd "$(git rev-parse --show-toplevel)"
+if ! git diff --cached --diff-filter=ACMRT --name-only -z |
+    xargs -0 git --literal-pathspecs diff --quiet --; then
+    echo "Part of a staged file differs on disk. Stage its final contents or unstage it." >&2
+    exit 1
+fi
+exec nice -n 12 blood --frozen run check.main -- --quick

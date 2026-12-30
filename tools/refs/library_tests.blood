@@ -1,0 +1,57 @@
+/// Recheck the standard library assumptions behind the browser plan on each toolchain change.
+namespace refs
+
+test "UTF-16 code units survive storage including lone surrogates" {
+    for i in 0..65536 {
+        let units: Vec<u16> = [i.to_u16()]
+        let bytes = std.utf16.utf16_to_wtf8(units)
+        assert std.utf16.wtf8_to_utf16(bytes)? == units
+    }
+    let mixed: Vec<u16> = [0xd800, 0xd83d, 0xde00, 0xdc00]
+    assert std.utf16.wtf8_to_utf16(std.utf16.utf16_to_wtf8(mixed))? == mixed
+    assert (try std.utf16.utf16_to_utf8_strict(mixed)) is .Err(std.Malformed { at: 0 })
+    assert std.utf16.utf16_to_utf8_lossy(mixed) == "\u{fffd}\u{1f600}\u{fffd}"
+}
+
+test "a SlotMap generation protects only its own table" {
+    let first = std.SlotMap.new<u64>()
+    let second = std.SlotMap.new<u64>()
+    let old = first.insert(17)
+    let other = second.insert(42)
+    assert old.raw() == other.raw()
+    assert first.remove(old) == .Some(17)
+    let current = first.insert(23)
+    assert !first.contains(old)
+    assert first.contains(current)
+    assert first.remove(old).is_none()
+    assert first.remove(current) == .Some(23)
+    assert second.remove(other) == .Some(42)
+}
+
+test "shortest round trip digits need ECMAScript presentation rules" {
+    let cases: [(f64, str, str); 5] = [
+        (-0.0, "-0.0", "-0"),
+        (1e-6, "1e-6", "1e-6"),
+        (1e16, "1e16", "1e16"),
+        (1e21, "1e21", "1e21"),
+        (std.f64.INFINITY, "inf", "inf"),
+    ]
+    for (value, normal, compact) in cases {
+        let text = ""
+        std.text.push_f64_shortest(mut text, value)
+        assert text == normal
+        text = ""
+        std.text.push_f64_shortest_compact(mut text, value)
+        assert text == compact
+    }
+}
+
+test "signed BigInt division truncates toward zero" {
+    let dividend = std.bigint.BigInt.from_i64(-7)
+    let divisor = std.bigint.BigInt.from_i64(3)
+    let (quotient, remainder) = dividend.div_rem(divisor)?
+    assert quotient.to_str() == "-2"
+    assert remainder.to_str() == "-1"
+    let zero = std.bigint.BigInt.from_i64(0)
+    assert (try dividend.div_rem(zero)) is .Err(std.DivByZero { .. })
+}

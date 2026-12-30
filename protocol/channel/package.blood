@@ -1,0 +1,10 @@
+/// Renderer IPC values.
+Package {
+    name: "channel"
+    version: "0.0.1"
+    caps: []
+    deps: [
+        Dep { name: "display", caps: [] }
+        Dep { name: "resources", caps: [] }
+    ]
+}

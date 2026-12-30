@@ -1,0 +1,63 @@
+/// HTML dfb63a41 lifecycle, dynamic markup and callback queues under eager collection.
+namespace page
+
+test "document writes publish elements synchronously and preserve nested suffixes" {
+    let s = "<body><script>document.write('<p id=x>1');"
+    s.push("if(document.getElementById('x'))document.write('<script>document.write(2)</scr'+")
+    s.push("'ipt>3');document.write('4')</script>5")
+    let state = load(s, Options { stress: true })?
+    let d = parsed(move state)
+    let id = dom.by_id(d, std.utf16.utf8_to_utf16("x")) ?? fail Problem { reason: "missing p" }
+    let tail = d.nodes[id].last_child ?? fail Problem { reason: "missing text" }
+    assert dom.data(d, tail) == "2345"
+}
+
+test "template innerHTML replaces inert contents and serializes SVG and instructions" {
+    let s = "<template id=t>old</template><script>var t=document.getElementById('t');"
+    s.push("t.innerHTML='<svg viewBox=\"0\"><g/></svg><?pi x?>';")
+    s.push("document.title=t.innerHTML</script>")
+    let state = load(s, Options { stress: true })?
+    assert title(state) == "<svg viewBox=\"0\"><g></g></svg><?pi x?>"
+}
+
+test "token replacement preserves order and dataset checks reversible keys" {
+    let s = "<body class='a b c'><script>var b=document.body;b.classList.replace('a','c');"
+    s.push("b.dataset.someId='x';try{b.dataset['some-id']='bad'}catch(e){")
+    s.push("document.title=b.className+b.dataset.someId+e.name}</script>")
+    assert title(load(s, Options { stress: true })?) == "c bxSyntaxError"
+}
+
+test "load targets the document and DOMContentLoaded bubbles to Window" {
+    let s = "<body><script>var log=document.readyState;"
+    s.push("document.addEventListener('DOMContentLoaded',function(e){")
+    s.push("if(this===e.target)log+=':'+document.readyState});")
+    s.push("window.addEventListener('DOMContentLoaded',()=>log+=':window');")
+    s.push("window.addEventListener('load',function(e){if(this===window&&e.target===document)")
+    s.push("document.title=log+':'+document.readyState})</script>")
+    assert title(load(s, Options { stress: true })?) == "loading:interactive:window:complete"
+}
+
+test "all adjacent positions preserve existing identities and deep copies are independent" {
+    let s = "<body><main></main><script>var m=document.querySelector('main');"
+    s.push("m.innerHTML='<b>X</b>';var n=m.firstChild;n.dataset.aB='y';n.classList.add('c');")
+    s.push("n.insertAdjacentHTML('BeforeBegin','1');n.insertAdjacentHTML('afterend','4');")
+    s.push("n.insertAdjacentHTML('afterbegin','2');n.insertAdjacentHTML('beforeend','3');")
+    s.push("var copy=m.cloneNode(true);n.textContent='z';var item=copy.querySelector('.c');")
+    s.push("if(item.closest('main')===copy && n.matches('b.c'))")
+    s.push("document.title=copy.textContent+item.dataset.aB+m.textContent</script>")
+    assert title(load(s, Options { stress: true })?) == "12X34y1z4"
+}
+
+test "interval self cancellation and animation snapshots tolerate throwing callbacks" {
+    let s = "<body><script>var log='',h=setInterval(()=>{log+='i';clearInterval(h)},1);"
+    s.push("requestAnimationFrame(()=>{throw 1});requestAnimationFrame(t=>{log+=t;")
+    s.push("cancelAnimationFrame(late);queueMicrotask(()=>log+='m');")
+    s.push("requestAnimationFrame(t=>document.title=log+':'+t)});")
+    s.push("var late=requestAnimationFrame(()=>log+='wrong')</script>")
+    let state = load(s, Options { stress: true })?
+    assert tick(mut state, 16)? == 1
+    assert deadline(state) == .Some(32)
+    assert tick(mut state, 32)? == 0
+    assert title(state) == "i16m:32"
+    assert deadline(state).is_none()
+}

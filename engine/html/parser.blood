@@ -1,0 +1,266 @@
+/// HTML dfb63a41 source §13.2.3–6. Only ASCII can delimit a token, so each pending UTF-8
+/// prefix stays in its destination buffer until a delimiter or EOF permits lossy decoding.
+namespace web_html
+
+pub const BODY_BYTES_MAX: u64 = 4194304
+priv const DEPTH_MAX: u64 = 512
+priv const TAG_BYTES_MAX: u64 = 1048576
+priv const COMMENT_BYTES_MAX: u64 = 1048576
+priv const TEXT_BYTES_MAX: u64 = BODY_BYTES_MAX * 3
+pub struct Invalid { pub reason: str }
+pub enum Event {
+    More
+    Inserted { id: u64 }
+    Script { source: str }
+    External { id: u64 }
+    Style { source: str }
+}
+
+@derive(Copy, Eq)
+priv enum Mode {
+    Initial, BeforeHtml, BeforeHead, InHead, AfterHead, InBody, Text, AfterBody, AfterAfterBody,
+    InTable, InTableBody, InRow, InCell, InHeadNoscript,
+    InTemplate, InCaption, InColumnGroup, InFrameset, AfterFrameset, AfterAfterFrameset,
+}
+@derive(Copy, Eq)
+priv enum State {
+    Data, Rcdata, Rawtext, ScriptData, Plaintext, TagOpen, EndTagOpen, TagName,
+    RcdataLessThan, RcdataEndTagOpen, RcdataEndTagName,
+    RawtextLessThan, RawtextEndTagOpen, RawtextEndTagName,
+    ScriptDataLessThan, ScriptDataEndTagOpen, ScriptDataEndTagName,
+    ScriptDataEscapeStart, ScriptDataEscapeStartDash, ScriptDataEscaped, ScriptDataEscapedDash,
+    ScriptDataEscapedDashDash, ScriptDataEscapedLessThan, ScriptDataEscapedEndTagOpen,
+    ScriptDataEscapedEndTagName, ScriptDataDoubleEscapeStart, ScriptDataDoubleEscaped,
+    ScriptDataDoubleEscapedDash, ScriptDataDoubleEscapedDashDash, ScriptDataDoubleEscapedLessThan,
+    ScriptDataDoubleEscapeEnd, BeforeAttributeName, AttributeName, AfterAttributeName,
+    BeforeAttributeValue, AttributeValueDoubleQuoted, AttributeValueSingleQuoted,
+    AttributeValueUnquoted, AfterAttributeValueQuoted, SelfClosingStartTag,
+    BogusComment, MarkupDeclarationOpen, CommentStart, CommentStartDash, Comment, CommentLessThan,
+    CommentEndDash, CommentEnd, CommentEndBang, Doctype, BeforeDoctypeName, DoctypeName,
+    AfterDoctypeName, BogusDoctype, Keyword, BeforePublic, PublicIdentifier, AfterPublic,
+    BeforeSystem, SystemIdentifier, AfterSystem, Instruction, Cdata,
+}
+
+pub struct Parser {
+    pub encoding: Encoding = .Utf8
+    priv first: Option<u8> = .None
+    priv high: Option<u16> = .None
+    priv context: str = ""
+    pub scripting: bool = true
+    pub quirks: dom.QuirksMode = .Quirks
+    priv templates: Vec<Mode> = []
+    priv form: Option<u64> = .None
+    priv frameset_ok: bool = true
+    // Conservative negative cache: only a full unsuccessful stack scan can clear it.
+    priv may_have_p: bool = false
+    pub doctype: DoctypeToken = DoctypeToken {}
+    priv comment_bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv last_comment: Option<str> = .None
+    priv head: Option<u64> = .None
+    priv state: State = .Data
+    priv mode: Mode = .Initial
+    priv original: Mode = .Initial
+    priv open: Vec<u64> = []
+    priv active: Vec<Formatting> = []
+    priv bytes: u64 = 0
+    priv data: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv token: Tag = Tag {}
+    priv start: u64 = 0
+    priv raw: str = ""
+    priv probe: str = ""
+    priv quote: u8 = 0
+    priv cr: bool = false
+    priv done: bool = false
+    priv skip_lf: bool = false
+}
+
+/// Create one independent stream; no input or document state is shared.
+pub fn parser() -> Parser {
+    let p = Parser {}
+    assert p.open.is_empty()
+    assert p.mode == .Initial
+    p
+}
+
+/// HTML whitespace excludes vertical tab.
+priv fn space(b: u8) -> bool {
+    b == 9 || b == 10 || b == 12 || b == 13 || b == 32
+}
+
+/// Paused scripts can detach stack entries that later tokens must still be able to reach.
+pub fn roots(p: Parser) -> Vec<u64> {
+    if p.done { return [] }
+    let ids = p.open.clone()
+    if p.head is .Some(head) { ids.push(head) }
+    if p.form is .Some(form) { ids.push(form) }
+    for entry in p.active {
+        if entry.id != dom.NODES_MAX { ids.push(entry.id) }
+    }
+    assert ids.len() >= p.open.len()
+    assert ids.len() <= 2 * DEPTH_MAX + 2
+    ids
+}
+
+/// Preserve malformed maximal subparts and replace tokenizer NULLs in non-data states.
+priv fn decoded(buf: std.bytes.Bytes) -> str {
+    let s = std.text.from_utf8_lossy(buf.view_of())
+    assert s.len() <= buf.len() * 3
+    assert s.len() >= buf.len()
+    s.replace("\0", "�")
+}
+
+/// Finish a character run, resolving references before the tree builder ignores data NULLs.
+priv fn flush(mut p: Parser, mut doc: dom.Document) -> str fails { Invalid, dom.Invalid } {
+    if p.data.is_empty() {
+        p.skip_lf = false
+        return ""
+    }
+    assert p.data.len() <= TEXT_BYTES_MAX
+    let text = std.text.from_utf8_lossy(p.data.view_of())
+    p.data.clear()
+    if p.bytes >= 3 && p.start == 0 && doc.nodes.is_empty() && text.starts_with("﻿") {
+        text = text[3..].clone()
+    }
+    if p.state != .Cdata && (p.raw.is_empty() || p.raw == "title" || p.raw == "textarea") {
+        text = references(text, false)?
+    }
+    let html = if parent(p) is .Some(id) { integration(p, doc, id, "") } else { true }
+    let keep_frameset = !html && p.frameset_ok && stripped(text.replace("\0", "")).is_empty()
+    if p.raw.is_empty() && html { text = text.replace("\0", "") }
+    else { text = text.replace("\0", "�") }
+    if p.skip_lf && text.starts_with("\n") { text = text[1..].clone() }
+    p.skip_lf = false
+    if text.len() > TEXT_BYTES_MAX { fail Invalid { reason: "text bytes" } }
+    assert p.data.is_empty()
+    characters(mut p, mut doc, text)?
+    if keep_frameset { p.frameset_ok = true }
+    text
+}
+
+/// Consume a byte, suppressing only a consecutive LF after CR, even across calls.
+pub fn push(mut p: Parser, mut doc: dom.Document, byte: u8) -> Event fails {
+    Invalid, dom.Invalid
+} {
+    let limit = if p.encoding == .Utf8 { BODY_BYTES_MAX } else { TEXT_BYTES_MAX }
+    if p.done || p.bytes >= limit { fail Invalid { reason: "HTML input limit" } }
+    if p.bytes == 0 && p.context.is_empty() { doc.scripting = p.scripting }
+    p.bytes += 1
+    let skip = p.cr && byte == '\n'
+    p.cr = byte == '\r'
+    if skip { return .More }
+    let b: u8 = if p.cr { '\n' } else { byte }
+    assert p.data.len() < p.bytes
+    assert p.open.len() <= DEPTH_MAX
+    if p.state == .Data {
+        if b == '<' { p.state = .TagOpen } else { p.data.push_byte(b) }
+        return .More
+    }
+    if p.state == .TagOpen || p.state == .EndTagOpen {
+        let closing = p.state == .EndTagOpen
+        if !closing && b == '/' {
+            p.state = .EndTagOpen
+            return .More
+        }
+        if !closing && b != '!' && b != '?' && !std.text.is_ascii_alpha(b) {
+            p.data.push_byte('<')
+            if b != '<' {
+                p.data.push_byte(b)
+                p.state = .Data
+            }
+            return .More
+        }
+        let _ = flush(mut p, mut doc)?
+        p.skip_lf = false
+        p.start = p.bytes
+        if std.text.is_ascii_alpha(b) {
+            p.token = Tag { closing }
+            p.token.name.push_byte(std.text.ascii_lower(b))
+            p.state = .TagName
+        } else if !closing && b == '!' {
+            p.probe = ""
+            p.comment_bytes.clear()
+            p.state = .MarkupDeclarationOpen
+        } else if b == '>' { p.state = .Data }
+        else {
+            p.comment_bytes.clear()
+            p.comment_bytes.push_byte(b)
+            p.state = if !closing && b == '?' { .Instruction } else { .BogusComment }
+        }
+        return .More
+    }
+    if attribute_state(p.state) { return tag_byte(mut p, mut doc, b)? }
+    if p.mode == .Text { return raw_byte(mut p, mut doc, b)? }
+    markup(mut p, mut doc, b)?
+}
+
+/// CDATA recognition depends on namespace, even at HTML integration points.
+priv fn markup(mut p: Parser, mut doc: dom.Document, b: u8) -> Event
+    fails { Invalid, dom.Invalid } {
+    assert p.mode != .Text
+    assert p.state != .Data
+    if p.state == .Cdata {
+        cdata(mut p, mut doc, b)?
+        return .More
+    }
+    if p.state == .MarkupDeclarationOpen && (b == '[' || p.probe.starts_with("[")) {
+        let expected = "[CDATA["
+        if b < 128 && p.probe.len() < expected.len() && expected.byte(p.probe.len()) == b {
+            p.probe.push_byte(b)
+            p.comment_bytes.push_byte(b)
+            if p.probe == expected {
+                p.state = .BogusComment
+                if parent(p) is .Some(id) && doc.nodes[id].ns != .Html {
+                    p.state = .Cdata
+                    p.comment_bytes.clear()
+                }
+            }
+            return .More
+        }
+        p.state = .BogusComment
+    }
+    if p.state == .Instruction {
+        if b == '>' { instruction(mut p, mut doc, false)? }
+        else if p.comment_bytes.len() >= COMMENT_BYTES_MAX {
+            fail Invalid { reason: "instruction bytes" }
+        } else { p.comment_bytes.push_byte(b) }
+        return .More
+    }
+    let d = doctype_state(p.state)
+    let initial = p.mode == .Initial
+    declaration(mut p, b)?
+    if p.state == .Data { publish(mut p, mut doc, d, initial)? }
+    .More
+}
+
+/// EOF drops incomplete tags, preserves pending literal delimiters and implies missing roots.
+pub fn finish(mut p: Parser, mut doc: dom.Document) fails { Invalid, dom.Invalid } {
+    if p.done { fail Invalid { reason: "second EOF" } }
+    assert p.bytes <= TEXT_BYTES_MAX
+    if p.high.is_some() || p.first.is_some() {
+        for b in std.bytes.of_str("�") { let _ = push(mut p, mut doc, b)? }
+    }
+    if p.state == .TagOpen { p.data.push_byte('<') }
+    if p.state == .EndTagOpen { p.data.push_str("</") }
+    if p.state == .Instruction { instruction(mut p, mut doc, true)? }
+    else if doctype_state(p.state) {
+        let initial = p.mode == .Initial
+        end_doctype(mut p, true)
+        publish(mut p, mut doc, true, initial)?
+    }
+    else if p.mode != .Text && p.state != .Cdata && p.state != .Data && p.state != .TagOpen &&
+        p.state != .EndTagOpen && !attribute_state(p.state) {
+        end_comment(mut p)
+        publish(mut p, mut doc, false, false)?
+    }
+    let _ = flush(mut p, mut doc)?
+    if p.mode == .Text {
+        pop(mut p)
+        p.mode = p.original
+    }
+    for _ in 0..p.templates.len() {
+        if !end_template(mut p, doc) { break }
+    }
+    prepare(mut p, mut doc, "", false)?
+    assert !p.open.is_empty()
+    p.done = true
+}

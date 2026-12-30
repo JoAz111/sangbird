@@ -1,0 +1,118 @@
+/// Time only the UTF-16 front end, including resolution. Input sizes count ASCII bytes.
+namespace syntaxtests
+
+/// A failed parse or incomplete tree invalidates the measurement.
+priv fn sample(label: str, source: str) needs { std.sys.Clock, std.sys.Stdio }
+    fails { syntax.Error, std.sys.IoError } {
+    let units = std.utf16.utf8_to_utf16(source)
+    let start = std.sys.Clock.now()
+    let tree = syntax.parse(units, .Script)?
+    let ns = std.sys.Clock.now() - start
+    assert tree.nodes[tree.root].end.to_u64() == units.len()
+    assert tree.nodes.len() == tree.edges.len() + 1
+    let rate = source.len() * 1000000 / std.num.max(ns, 1u64)
+    std.sys.Stdio.write_out("$label ${source.len()} bytes $ns ns $rate kB/s\n")?
+}
+
+/// Exercise independent deep stacks and a repeated function with a captured parameter.
+priv fn stress() -> u8 needs { std.sys.Clock, std.sys.Stdio } {
+    try {
+        covers()?
+        let row = std.mem.size_of<syntax.Node>()
+        std.sys.Stdio.write_out("node $row bytes\n")?
+        for (left, right) in [("(", ")"), ("[", "]")] {
+            let src = ""
+            for _ in 0..100000 { src.push(left) }
+            src.push("x")
+            for _ in 0..100000 { src.push(right) }
+            sample(left, src)?
+        }
+        let src = ""
+        for bytes in [250000u64, 500000, 1000000] {
+            // Ends: append one complete statement per pass.
+            while src.len() < bytes { src.push("function f(value){return ()=>value+1;}") }
+            sample("functions", src)?
+        }
+    } catch {
+        syntax.Error { at, reason } => {
+            std.sys.Stdio.eprintln("$at $reason")
+            return 1
+        }
+        std.sys.IoError { .. } => return 2
+    }
+    0
+}
+
+/// Concatenate module sources while retaining their boundaries: two default exports from
+/// different files cannot legally be combined into a single ECMAScript module.
+priv fn libraries(root: str) needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs }
+    fails { std.sys.IoError, std.Malformed } {
+    let dir = "$root/test/language/real"
+    let source: Vec<u16> = []
+    let ends: Vec<(u64, u64)> = []
+    let names: Vec<str> = []
+    for f in std.sys.Fs.list(dir)? {
+        if f.kind == .File && f.name.starts_with("lib") && f.name.ends_with("_module.js") {
+            names.push(f.name.clone())
+        }
+    }
+    names.sort()
+    let capacity: u64 = 0
+    for name in names {
+        let file = "$dir/$name"
+        let stat = std.sys.Fs.lstat(file)?
+        if stat.kind != .File || stat.len > 8388608 { fail std.sys.io(.Invalid, file) }
+        capacity += stat.len
+        if capacity > 134217728 { fail std.sys.io(.Invalid, file) }
+    }
+    source.reserve(capacity)
+    for name in names {
+        let file = "$dir/$name"
+        if std.sys.Fs.lstat(file)?.len > 8388608 || source.len() > 134217728 {
+            fail std.sys.io(.Invalid, file)
+        }
+        let text = std.sys.Fs.read_text(file)?
+        source.append_copy(std.utf16.utf8_to_utf16(text))
+        ends.push((source.len(), text.len()))
+    }
+    let ns: u64 = 0
+    let bytes: u64 = 0
+    let start: u64 = 0
+    let rows: u64 = 0
+    for i in 0..ends.len() {
+        let (end, size) = ends[i]
+        let input = source.view_linear()[start..end]
+        let before = std.sys.Clock.now()
+        let result = try syntax.parse(input, .Module)
+        let elapsed = std.sys.Clock.now() - before
+        match result {
+            .Ok(tree) => {
+                ns += elapsed
+                bytes += size
+                rows += tree.nodes.len()
+            }
+            .Err(e) => std.sys.Stdio.write_out("${names[i]} ${e.at} ${e.reason}\n")?
+        }
+        start = end
+    }
+    let rate = bytes * 1000000 / std.num.max(ns, 1u64)
+    std.sys.Stdio.write_out("${names.len()} files $bytes bytes $rows nodes $ns ns $rate kB/s\n")?
+}
+
+/// Compare nested group and default-assignment covers at three depths without host recursion.
+priv fn covers() needs { std.sys.Clock, std.sys.Stdio } fails { syntax.Error, std.sys.IoError } {
+    for depth in [10000u64, 20000, 40000] {
+        let labels = ""
+        for j in 0..depth { labels.push("loop$j:") }
+        labels.push("while(true){continue loop0}")
+        sample("labels depth=$depth", labels)?
+        for left in ["(", "(a="] {
+            let src = ""
+            for _ in 0..depth { src.push(left) }
+            src.push("x")
+            for _ in 0..depth { src.push(")") }
+            if left == "(a=" { src.push("=>a") }
+            sample("$left depth=$depth", src)?
+        }
+    }
+}

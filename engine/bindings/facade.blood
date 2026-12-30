@@ -1,0 +1,199 @@
+/// DOM b86566b9 DOMTokenList; HTML dfb63a41 DOMStringMap. Each read observes live attributes.
+namespace bindings
+
+/// Convert one JS primitive, preserving conversion failures at the original call site.
+priv fn string(value: js.Value) -> str fails { js.Fault } {
+    let units = js.stringify(value)?
+    let s = std.utf16.utf16_to_utf8_lossy(units)
+    assert s.len() <= 3 * units.len()
+    assert s.len() >= units.len()
+    s
+}
+
+/// DOM ordered sets split on ASCII whitespace, excluding vertical tab.
+priv fn whitespace(b: u8) -> bool { b == 9 || b == 10 || b == 12 || b == 13 || b == 32 }
+
+/// Bound the ordered set independently of the DOMString budget.
+priv fn classes(s: str) -> Vec<str> fails { dom.Invalid } {
+    let words: Vec<str> = []
+    let start: u64 = 0
+    for i in 0..s.len() + 1 {
+        if i < s.len() && !whitespace(s.byte(i)) { continue }
+        if start < i {
+            let word = s[start..i].clone()
+            if !words.contains(word) { words.push(word) }
+            if words.len() > 4096 { fail dom.Invalid { reason: "class token count" } }
+        }
+        start = i + 1
+    }
+    assert words.len() <= s.len()
+    assert words.len() <= 4096
+    words
+}
+
+/// DOM b86566b9:11540 validates both names first, then keeps the earliest of the two positions.
+priv fn replace_token(mut doc: dom.Document, id: u64, mut list: Vec<str>, args: Vec<js.Value>)
+    -> Reply fails { Rejected, dom.Invalid, js.Fault } {
+    if args.len() < 2 { fail Rejected {} }
+    let old = string(args[0])?
+    let next = string(args[1])?
+    if old.is_empty() || next.is_empty() { fail dom.Invalid { reason: "SyntaxError" } }
+    for word in [old.clone(), next.clone()] {
+        for b in std.bytes.of_str(word) {
+            if whitespace(b) { fail dom.Invalid { reason: "InvalidCharacterError" } }
+        }
+    }
+    let i = list.index_of(old) ?? return .Result { value: .Boolean { value: false } }
+    let j = list.index_of(next) ?? list.len()
+    if i != j && j < list.len() {
+        let _ = list.remove(std.num.max(i, j)) ?? fail Rejected {}
+    }
+    let pos = std.num.min(i, j)
+    assert pos < list.len()
+    list[pos] = next.clone()
+    assert (list.index_of(next) ?? list.len()) == pos
+    dom.set_attribute(mut doc, id, "class", std.utf16.utf8_to_utf16(std.text.join(list, " ")))?
+    .Result { value: .Boolean { value: true } }
+}
+
+/// Validate all tokens before publishing a change, including multi-argument calls.
+priv fn tokens(mut doc: dom.Document, id: u64, call: js.Call)
+    -> Reply fails { Rejected, dom.Invalid, js.Fault } {
+    let key = call.name
+    assert dom.occupied(doc, id)
+    assert !doc.nodes[id].tag.starts_with("#")
+    let raw = dom.attribute(doc, id, "class") ?? []
+    let list = classes(std.utf16.utf16_to_utf8_lossy(raw))?
+    if call.kind is .Method && key == "toString" { return .Result { value: .Text { units: raw } } }
+    if call.kind is .Method && key == "replace" {
+        return replace_token(mut doc, id, mut list, call.args)?
+    }
+    if call.kind is .Get {
+        if key == "value" { return .Result { value: .Text { units: raw } } }
+        if key == "length" { return .Result { value: .Number { value: list.len().to_f64() } } }
+        for i in 0..list.len() {
+            if key == "$i" { return .Result { value: .Text { units: std.utf16.utf8_to_utf16(
+                list[i]) } } }
+        }
+        return .Result {}
+    }
+    if key == "value" && call.kind is .Set { .. } {
+        dom.set_attribute(mut doc, id, "class", js.stringify(call.args[0])?)?
+        return .Result {}
+    }
+    if !listed(key, ["add", "remove", "toggle", "contains", "item"]) { fail Rejected {} }
+    let result = js.Value.Undefined
+    for i in 0..call.args.len() {
+        let word = string(call.args[i])?
+        if key == "item" {
+            for j in 0..list.len() {
+                if word == "$j" {
+                    return .Result { value: .Text { units: std.utf16.utf8_to_utf16(list[j]) } }
+                }
+            }
+            return .Result { value: .Null }
+        }
+        let has = list.contains(word)
+        if key == "contains" { return .Result { value: .Boolean { value: has } } }
+        if word.is_empty() { fail dom.Invalid { reason: "SyntaxError" } }
+        for b in std.bytes.of_str(word) {
+            if whitespace(b) { fail dom.Invalid { reason: "InvalidCharacterError" } }
+        }
+        let add = key == "add"
+        if key == "toggle" {
+            add = !has
+            if call.args.len() > 1 { add = call.args[1] is .Boolean { value: true } }
+            result = .Boolean { value: add }
+            if add == has { return .Result { value: result } }
+        }
+        if add && !has { list.push(word.clone()) }
+        if !add && has {
+            let pos = list.index_of(word) ?? fail Rejected {}
+            let _ = list.remove(pos) ?? fail Rejected {}
+        }
+        if key == "toggle" { break }
+    }
+    if list.is_empty() && !dom.has_attribute(doc, id, "class") { return .Result { value: result } }
+    let units = std.utf16.utf8_to_utf16(std.text.join(list, " "))
+    dom.set_attribute(mut doc, id, "class", units)?
+    assert dom.attribute(doc, id, "class") == .Some(units)
+    .Result { value: result }
+}
+
+/// Convert ASCII capitals only; other UTF-8 bytes stay unchanged.
+priv fn dashed(name: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for b in std.bytes.of_str(name) {
+        if b >= 65 && b <= 90 { out.push_byte('-') }
+        out.push_byte(std.text.ascii_lower(b))
+    }
+    assert out.len() >= name.len()
+    assert out.len() <= name.len() * 2
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Reflect simple inline declarations without mutating unrelated properties.
+priv fn inline_style(mut doc: dom.Document, id: u64, call: js.Call)
+    -> Reply fails { Rejected, dom.Invalid, js.Fault } {
+    let units = dom.attribute(doc, id, "style") ?? []
+    assert dom.occupied(doc, id)
+    let key = call.name
+    let setting = call.kind is .Set { .. }
+    if key == "cssText" {
+        if !setting { return .Result { value: .Text { units } } }
+        dom.set_attribute(mut doc, id, "style", js.stringify(call.args[0])?)?
+        return .Result {}
+    }
+    let name = dashed(key)
+    let value = ""
+    if setting { value = string(call.args[0])? }
+    if call.kind is .Method {
+        name = string(call.args.get(0) ?? fail Rejected {})?
+        if key == "setProperty" {
+            setting = true
+            value = string(call.args.get(1) ?? fail Rejected {})?
+        } else if key == "removeProperty" { setting = true }
+        else if key != "getPropertyValue" { fail Rejected {} }
+    }
+    let old = ""
+    let text = ""
+    for item in std.utf16.utf16_to_utf8_lossy(units).split(";") {
+        let parts = item.splitn(":", 2)
+        if parts.len() != 2 { continue }
+        if parts[0].trim() == name { old = parts[1].trim().clone() }
+        else { text.push("${item.trim()}; ") }
+    }
+    if setting {
+        if !value.is_empty() { text.push("$name: $value;") }
+        dom.set_attribute(mut doc, id, "style", std.utf16.utf8_to_utf16(text.trim()))?
+        assert dom.has_attribute(doc, id, "style")
+        if key != "removeProperty" { return .Result {} }
+    }
+    .Result { value: .Text { units: std.utf16.utf8_to_utf16(old) } }
+}
+
+/// A stale owner invalidates all associated objects, even across slot reuse.
+priv fn facade(mut doc: dom.Document, handle: u64, call: js.Call)
+    -> Reply fails { Rejected, dom.Invalid, js.Fault } {
+    let id = owner(doc, handle) ?? fail Rejected {}
+    assert dom.occupied(doc, id)
+    assert handle > dom.HANDLE_MAX
+    assert handle < EVENT_BASE
+    if handle <= 2 * dom.HANDLE_MAX { return tokens(mut doc, id, call)? }
+    if handle <= 3 * dom.HANDLE_MAX { return inline_style(mut doc, id, call)? }
+    // A dash followed by a lowercase letter cannot round-trip to a property name.
+    for i in 1..call.name.len() {
+        let b = call.name.byte(i)
+        if call.name.byte(i - 1) == '-' && b >= 97 && b <= 122 {
+            if call.kind is .Set { .. } { fail dom.Invalid { reason: "SyntaxError" } }
+            return .Result {}
+        }
+    }
+    let name = "data-${dashed(call.name)}"
+    if call.kind is .Set { .. } {
+        dom.set_attribute(mut doc, id, name, js.stringify(call.args[0])?)?
+        return .Result {}
+    }
+    let units = dom.attribute(doc, id, name) ?? return .Result {}
+    .Result { value: .Text { units } }
+}

@@ -1,0 +1,97 @@
+/// Cra d0fc6914 App/KeyBindings.swift and CommandBarShortcut.swift (MIT, see NOTICE.md).
+namespace shell
+
+pub struct Binding {
+    pub action: Key
+    pub name: str
+    pub chord: str
+    pub alternate: str = ""
+    pub trigger: str = ""
+    pub icon: str = "command"
+}
+
+/// One chord spelling feeds both presentation and the native key adapter. Omit absent tools.
+pub fn bindings(spaces: u64) -> Vec<Binding> {
+    let rows = [
+        Binding { action: .CmdT, name: "New Tab…", chord: "⌘T", icon: "plus" },
+        Binding { action: .Toolbar, name: "Toggle Toolbar", chord: "⇧⌘D", trigger: "toolbar" },
+        Binding { action: .CmdL, name: "Open Command Bar", chord: "⌘L", trigger: "address" },
+        Binding { action: .CmdW, name: "Close Tab", chord: "⌘W", icon: "xmark" },
+        Binding { action: .CmdShiftT, name: "Restore Last Closed Tab", chord: "⇧⌘T",
+            trigger: "reopen", icon: "arrow.uturn.left" },
+        Binding { action: .Reload, name: "Refresh the Page", chord: "⌘R",
+            trigger: "reload", icon: "arrow.clockwise" },
+        Binding { action: .CmdS, name: "Hide Sidebar", chord: "⌘S",
+            trigger: "show sidebar", icon: "sidebar.left" },
+        Binding { action: .Split, name: "Add Split View", chord: "⌃⇧=",
+            icon: "rectangle.split.2x1" },
+        Binding { action: .NextSpace, name: "Next Space", chord: "⌥⌘→" },
+        Binding { action: .PreviousSpace, name: "Previous Space", chord: "⌥⌘←" },
+        Binding { action: .NextTab, name: "Next Tab", chord: "⌥⌘↓", alternate: "⇧⌘]" },
+        Binding { action: .PreviousTab, name: "Previous Tab", chord: "⌥⌘↑",
+            alternate: "⇧⌘[" },
+        Binding { action: .Recent, name: "Next Recent Tab", chord: "⌃⇥" },
+        Binding { action: .PriorRecent, name: "Previous Recent Tab", chord: "⌃⇧⇥" },
+        Binding { action: .CmdShiftK, name: "Clear Today", chord: "⇧⌘K", trigger: "tidy" },
+        Binding { action: .Back, name: "Go Back", chord: "⌘[", alternate: "⌘←",
+            icon: "arrow.left" },
+        Binding { action: .Forward, name: "Go Forward", chord: "⌘]", alternate: "⌘→",
+            icon: "arrow.right" },
+        Binding { action: .CmdZ, name: "Undo", chord: "⌘Z" }
+    ]
+    for number in 1..std.num.min(spaces, 9u64)+1 {
+        rows.push(Binding {
+            action: .CtrlSpace { number }, name: "Go to Space $number", chord: "⌃$number"
+        })
+    }
+    assert rows.len() <= 27
+    assert rows.len() - 18 <= spaces
+    rows
+}
+
+/// Next and Previous visit the same visible preorder as the sidebar, skipping folder headers.
+priv fn cycle_tab(p: session.Space, key: Key) -> Option<session.Action> {
+    let order: Vec<u64> = []
+    for i in 0..p.items.len() {
+        if p.items[i].kind == .Favorite && p.items[i].archived == 0 { order.push(i) }
+    }
+    for e in pinned_entries(p) {
+        let r = p.items[e.index]
+        if r.kind != .Folder && r.archived == 0 { order.push(e.index) }
+    }
+    for i in 0..p.items.len() {
+        if p.items[i].kind == .Today && p.items[i].archived == 0 { order.push(i) }
+    }
+    if order.is_empty() { return .None }
+    assert order.len() <= p.items.len()
+    let next = 0u64
+    for i in 0..order.len() {
+        let row = p.items[order[i]]
+        if key == .Recent || key == .PriorRecent {
+            if p.selected == .Some(row.id) { continue }
+            let prior = p.items[order[next]]
+            if p.selected == .Some(prior.id) || (key == .Recent && row.shown > prior.shown)
+                || (key == .PriorRecent && row.shown < prior.shown) { next = i }
+        } else if p.selected == .Some(row.id) {
+            next = (i + (if key == .NextTab { 1 } else { order.len()-1 })) % order.len()
+            break
+        }
+    }
+    assert next < order.len()
+    .Some(.Select { item: p.items[order[next]].id })
+}
+
+/// Match the existing desktop split policy: use a loaded tab outside the group.
+pub fn split_action(p: session.Space) -> Option<session.Action> {
+    let index = std.num.max(1u64, p.panes.len())
+    for row in p.items {
+        if !row.loaded || p.selected == .Some(row.id) { continue }
+        let used = false
+        for pane in p.panes { if pane.item == row.id { used = true } }
+        if used { continue }
+        assert row.archived == 0
+        assert row.kind != .Folder
+        return .Some(.Split { item: row.id, axis: .Horizontal, index })
+    }
+    .None
+}

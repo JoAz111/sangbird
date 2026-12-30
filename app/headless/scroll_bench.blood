@@ -1,0 +1,36 @@
+/// Repeat actual scroll, paint and raster work after one layout. Each 40-cell
+/// word fits one 480px line, keeping the DOM below its separate node limit.
+namespace headless
+
+/// Alternate nearby offsets at the end of the document to include partial glyphs.
+priv fn repaint(mut b: std.perf.Bencher, lines: u64) -> u64 {
+    let html = "<style>body{margin:0}</style><body>"
+    for _ in 0..lines { html.push("0123456789012345678901234567890123456789 ") }
+    let sum: u64 = 0
+    try {
+        let doc = page.load(html, page.Options { width: 480, height: 400 })?
+        let end = page.scroll(mut doc, std.u64.MAX)?
+        assert end == lines * 20 - 400
+        let y = end
+        // Ends: Bencher controls the finite sample size.
+        while b.step() {
+            y = if y == end { end - 9 } else { end }
+            let _ = page.scroll(mut doc, y)?
+            let image = compositor.raster(page.frame(mut doc)?)?
+            sum = sum.wrapping_add(image.pixels[0].to_u64())
+        }
+    } catch {
+        page.Problem { .. } => { assert false }
+        display.Invalid { .. } => { assert false }
+    }
+    sum
+}
+
+/// Smallest sample in the doubling series.
+pub fn bench_scroll_2500(mut b: std.perf.Bencher) -> u64 { repaint(mut b, 2500) }
+
+/// Middle sample in the doubling series.
+pub fn bench_scroll_5000(mut b: std.perf.Bencher) -> u64 { repaint(mut b, 5000) }
+
+/// Target document size for interactive scrolling.
+pub fn bench_scroll_10000(mut b: std.perf.Bencher) -> u64 { repaint(mut b, 10000) }

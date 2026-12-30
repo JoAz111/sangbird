@@ -1,0 +1,194 @@
+/// A committed frame carries bounded fills, straight RGBA images and clipped glyph runs.
+namespace display
+
+pub const PIXELS_MAX: u64 = 1048576
+pub const WRITES_MAX: u64 = 16 * PIXELS_MAX
+pub const SIDE_MAX: u64 = 8192
+pub const FILLS_MAX: u64 = 16384
+pub const TEXT_RUNS_MAX: u64 = 8192
+pub const TEXT_BYTES_MAX: u64 = 262144
+pub const FONT_PX_MAX: u64 = 2048
+pub const IMAGES_MAX: u64 = 64
+pub const IMAGE_BYTES_MAX: u64 = 4 * 1048576
+priv const COORDINATE_MAX: u64 = 1 << 24
+pub struct Invalid { pub reason: str }
+
+@derive(Copy, Eq)
+pub struct Fill {
+    /// Zero is a solid rectangle. Shapes 1..3 are disc, circle and square.
+    pub marker: u32 = 0
+    pub diameter: u64 = 0, pub dx: u64 = 0, pub dy: u64 = 0
+    pub x: u64
+    pub y: u64
+    pub width: u64
+    pub height: u64
+    pub color: u32
+}
+/// The visible origin and source offsets preserve partially clipped glyphs.
+@derive(Eq)
+pub struct TextRun {
+    /// Zero uses bitmap cells. Otherwise x/y/width/height clip the signed pen origin.
+    pub face_id: u64 = 0, pub fraction: u64 = 0
+    pub origin: i64 = 0, pub baseline: i64 = 0
+    pub synthetic_bold: bool = false, pub synthetic_angle: i64 = 0
+    pub font_family: str = "serif"
+    pub font_style: str = "normal"
+    pub font_weight: u64 = 400
+    pub underline: bool = false
+    pub x: u64
+    pub y: u64
+    pub font_size: u64
+    pub color: u32
+    pub text: str
+    pub offset_x: u64 = 0
+    pub offset_y: u64 = 0
+    pub width: u64 = COORDINATE_MAX
+    pub height: u64 = COORDINATE_MAX
+}
+
+/// Nearest-neighbor destination rectangle and a tightly packed RGBA8 source.
+@derive(Eq)
+pub struct ImageBlit {
+    pub offset_x: u64 = 0
+    pub offset_y: u64 = 0
+    pub full_width: u64 = 0
+    pub full_height: u64 = 0
+    pub x: u64
+    pub y: u64
+    pub width: u64
+    pub height: u64
+    pub src_width: u64
+    pub src_height: u64
+    pub rgba: Vec<u8>
+}
+
+@derive(Eq)
+pub struct Frame {
+    pub truncated: bool = false
+    pub width: u64
+    pub height: u64
+    pub background: u32 = 0xffffff
+    pub revision: u64 = 0
+    pub fills: Vec<Fill> = []
+    pub text_runs: Vec<TextRun> = []
+    pub images: Vec<ImageBlit> = []
+}
+
+/// Bound operands before multiplying source dimensions or adding destination coordinates.
+pub fn validate_image(b: ImageBlit) fails { Invalid } {
+    let w = if b.full_width == 0 { b.width } else { b.full_width }
+    let h = if b.full_height == 0 { b.height } else { b.full_height }
+    if w > COORDINATE_MAX || h > COORDINATE_MAX || b.width > w.saturating_sub(b.offset_x)
+        || b.height > h.saturating_sub(b.offset_y) { fail Invalid { reason: "image clip" } }
+    if b.x > COORDINATE_MAX || b.y > COORDINATE_MAX || b.width == 0 || b.height == 0
+        || b.width > COORDINATE_MAX || b.height > COORDINATE_MAX
+        || b.src_width == 0 || b.src_height == 0 || b.src_width > SIDE_MAX
+        || b.src_height > SIDE_MAX || b.rgba.len() > IMAGE_BYTES_MAX
+        || b.rgba.len() != b.src_width * b.src_height * 4 {
+        fail Invalid { reason: "image range" }
+    }
+    assert b.src_width * b.src_height <= PIXELS_MAX
+    assert b.rgba.len() >= 4
+}
+
+/// Account for clipped raster work separately from the retained source byte budgets.
+priv fn media(frame: Frame) -> u64 fails { Invalid } {
+    if frame.images.len() > IMAGES_MAX || frame.text_runs.len() > TEXT_RUNS_MAX {
+        fail Invalid { reason: "media count" }
+    }
+    let bytes: u64 = 0
+    let work: u64 = 0
+    for b in frame.images {
+        validate_image(b)?
+        bytes += b.rgba.len()
+        if bytes > IMAGE_BYTES_MAX { fail Invalid { reason: "image bytes" } }
+        let w = std.num.min(frame.width.saturating_sub(b.x), b.width)
+        work += w * std.num.min(frame.height.saturating_sub(b.y), b.height)
+    }
+    bytes = 0
+    for r in frame.text_runs {
+        if r.face_id != 0 && (r.fraction >= 65536 || r.text.len() > 4096 || r.font_size > 512
+            || r.origin < -10000000 || r.origin > 10000000
+            || r.baseline < -10000000 || r.baseline > 10000000
+            || r.synthetic_angle < -89 || r.synthetic_angle > 89) {
+            fail Invalid { reason: "font geometry" }
+        }
+        if r.x > COORDINATE_MAX || r.y > COORDINATE_MAX || r.color > 0xffffff
+            || r.offset_x > COORDINATE_MAX || r.offset_y > COORDINATE_MAX
+            || r.width > COORDINATE_MAX || r.height > COORDINATE_MAX
+            || r.font_size == 0 || r.font_size > FONT_PX_MAX
+            || r.font_weight == 0 || r.font_weight > 1000
+            || r.font_family.len() > 64 || r.font_style.len() > 16
+            || r.text.len() > TEXT_BYTES_MAX - bytes {
+            fail Invalid { reason: "text range" }
+        }
+        bytes += r.text.len()
+        let w = std.num.min(frame.width.saturating_sub(r.x), r.width)
+        let h = std.num.min(frame.height.saturating_sub(r.y), r.height)
+        if r.face_id != 0 { work += w*h }
+        else { work += std.num.min(w, r.text.len() * r.font_size) * std.num.min(h, r.font_size) }
+    }
+    assert bytes <= TEXT_BYTES_MAX
+    assert work <= (TEXT_RUNS_MAX + IMAGES_MAX) * PIXELS_MAX
+    work
+}
+
+/// Reject malformed dimensions and overdraw before allocating a surface or executing a fill.
+pub fn validate(frame: Frame) fails { Invalid } {
+    if frame.width == 0 || frame.width > SIDE_MAX || frame.height == 0
+        || frame.height > SIDE_MAX || frame.width * frame.height > PIXELS_MAX {
+        fail Invalid { reason: "viewport pixels" }
+    }
+    if frame.background > 0xffffff || frame.fills.len() > FILLS_MAX {
+        fail Invalid { reason: "display list" }
+    }
+    let work = media(frame)?
+    if work > WRITES_MAX { fail Invalid { reason: "pixel writes" } }
+    for fill in frame.fills {
+        if fill.marker > 3 || fill.diameter > COORDINATE_MAX ||
+            (fill.marker == 0 && (fill.diameter != 0 || fill.dx != 0 || fill.dy != 0)) ||
+            (fill.marker != 0 && (fill.width > fill.diameter || fill.height > fill.diameter ||
+                fill.dx > fill.diameter-fill.width || fill.dy > fill.diameter-fill.height)) {
+            fail Invalid { reason: "marker range" }
+        }
+        if fill.x > COORDINATE_MAX || fill.y > COORDINATE_MAX || fill.color > 0xffffff
+            || fill.width > COORDINATE_MAX || fill.height > COORDINATE_MAX {
+            fail Invalid { reason: "fill range" }
+        }
+        let w = std.num.min(frame.width.saturating_sub(fill.x), fill.width)
+        let h = std.num.min(frame.height.saturating_sub(fill.y), fill.height)
+        assert w <= frame.width
+        assert h <= frame.height
+        work += w * h
+        if work > WRITES_MAX { fail Invalid { reason: "pixel writes" } }
+    }
+    assert frame.width * frame.height <= PIXELS_MAX
+}
+
+/// Stable hexadecimal notation for the headless display list.
+priv fn rgb(color: u32) -> str {
+    assert color <= 0xffffff
+    let digits = std.text.fmt_hex_u64(color.to_u64(), 6)
+    assert digits.len() == 6
+    "#$digits"
+}
+
+/// Describe the geometry independently of rasterization for replay comparisons.
+pub fn describe(frame: Frame) -> str fails { Invalid } {
+    validate(frame)?
+    let out = "canvas ${frame.width}x${frame.height} ${rgb(frame.background)}\n"
+    if frame.truncated { out.push("warning: display budget exhausted\n") }
+    for f in frame.fills {
+        out.push("fill ${f.x},${f.y} ${f.width}x${f.height} ${rgb(f.color)}\n")
+    }
+    for b in frame.images { out.push("image ${b.x},${b.y} ${b.width}x${b.height}\n") }
+    for r in frame.text_runs {
+        let quoted = std.bytes.Bytes.new()
+        std.json.push_str_bytes(mut quoted, r.text)
+        let label = std.text.from_utf8_lossy(quoted)
+        out.push("text ${r.x},${r.y} ${r.font_size} ${rgb(r.color)} $label\n")
+    }
+    assert out.starts_with("canvas ")
+    assert out.ends_with("\n")
+    out
+}

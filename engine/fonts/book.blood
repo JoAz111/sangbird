@@ -1,0 +1,73 @@
+/// One catalog generation per page. ID zero is reserved for the built-in bitmap.
+namespace fonts
+
+pub struct Book {
+    pub list: Vec<Description> = []
+    pub generic: Generics = Generics {}
+    pub ids: Vec<u64> = []
+    pub faces: Vec<Face> = []
+    pub refused: Vec<u64> = []
+    pub bytes: u64 = 0
+    pub matches: Vec<Match> = []
+}
+
+/// A computed family list belongs to one immutable catalog. Size changes reuse its order.
+pub struct Match {
+    pub families: str, pub weight: i64, pub style: Style, pub choices: Vec<Choice>
+}
+
+/// Admit only catalogued IDs. Count a shared collection once per parsed face.
+pub fn supply(mut b: Book, id: u64, data: [u8]) -> bool {
+    assert b.ids.len() == b.faces.len()
+    assert b.bytes <= 100663296
+    if id == 0 || b.ids.contains(id) || b.refused.contains(id) { return false }
+    for d in b.list {
+        if d.id != id { continue }
+        if b.faces.len() < 32 && data.len <= 100663296-b.bytes {
+            if (try parse_at(data,d.index)) is .Ok(face) {
+                b.faces.push(face)
+                b.ids.push(id)
+                b.bytes += data.len
+                return true
+            }
+        }
+        b.refused.push(id)
+        return false
+    }
+    false
+}
+
+/// Locate a loaded choice without copying its outlines.
+pub fn slot(b: Book, id: u64) -> Option<u64> {
+    assert b.ids.len() == b.faces.len()
+    assert b.ids.len() <= 32
+    for i in 0..b.ids.len() { if b.ids[i] == id { return .Some(i) } }
+    .None
+}
+
+/// Select a whole cluster. Report the first absent candidate to the embedder on demand.
+pub fn choose(b: Book, choices: Vec<Choice>, cluster: str, mut need: u64) -> Choice {
+    let result = Choice { id: 0, index: 0 }
+    let best = 0u64
+    for c in choices {
+        let .Some(i) = slot(b,c.id) else {
+            if !b.refused.contains(c.id) && need == 0 { need = c.id }
+            continue
+        }
+        let at = 0u64
+        // Ends: every covered scalar advances within one grapheme.
+        while at < cluster.len() {
+            let ch = std.text.decode_char(cluster,at)
+            if glyph(b.faces[i],ch.c) == 0 { break }
+            at += ch.len
+        }
+        if at == cluster.len() { return c }
+        assert at <= cluster.len()
+        if result.id == 0 || at > best {
+            result = c
+            best = at
+        }
+    }
+    assert best <= cluster.len()
+    result
+}

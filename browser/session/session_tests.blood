@@ -1,0 +1,254 @@
+/// CraCore PinnedNavigationTests.anotherHostOpensANewTab and peekFollowsTheHost.
+namespace session
+
+test "hosts compare without case or ports" {
+    let pin = "http://pin.lvh.me:47139/c.html"
+    assert leaves_host("http://away.lvh.me:47139/a.html", pin)
+    assert !leaves_host("http://pin.lvh.me:47139/away1.html", pin)
+    assert !leaves_host("https://GitHub.com/o/r", "https://github.com/")
+    assert !leaves_host("mailto:a@b.c", pin)
+    assert !leaves_host("not a url", pin)
+}
+
+/// Window routing is independent of the space under test.
+priv fn fresh(extra: bool) -> Session {
+    start(WindowId { value: 7 }, Profile { id: ProfileId { value: 1 } }, extra)
+}
+
+/// Require every accepted operation to publish exactly one revision.
+priv fn commit(mut s: Session, action: Action, now: u64) {
+    let revision = s.revision
+    let request = Intent { window: s.window, revision, action: action.clone(), now_ms: now }
+    assert apply(mut s, request) == .Applied
+    assert s.revision == revision + 1
+    let saved = s.clone()
+    assert apply(mut s, request) == .Stale
+    assert s == saved
+}
+
+/// Allocate a synthetic test page with an optional opener.
+priv fn add(mut s: Session, kind: Kind, url: str, source: Option<ItemId>) -> ItemId {
+    let action = Action.Open { kind, url: url.clone(), title: "", source, little: false }
+    commit(mut s, action, 0)
+    ItemId { value: s.revision }
+}
+
+test "pinned-tab-dragged-keeps-page and cross host creates Today" {
+    let s = fresh(false)
+    let pin = add(mut s, .Pinned, "https://pin.test/a", .None)
+    let _ = add(mut s, .Pinned, "https://other.test", .None)
+    commit(mut s, .Select { item: pin }, 1)
+    commit(mut s, .Navigate { url: "https://pin.test/b" }, 2)
+    commit(mut s, .Move { item: pin, space: SpaceId { value: 0 }, parent: .None, index: 1 }, 3)
+    let saved = snapshot(s, WindowId { value: 7 })
+    assert saved.space.items[1].saved_url == "https://pin.test/a"
+    assert saved.space.items[1].live_url == "https://pin.test/b"
+    commit(mut s, .Navigate { url: "https://away.test" }, 4)
+    assert s.spaces[0].items[0].kind == .Today
+    commit(mut s, .Close { item: pin, menu: false, prefer: .Above }, 5)
+    assert !s.spaces[0].items[2].loaded
+    assert s.spaces[0].items[2].live_url == "https://pin.test/a"
+    assert saved.space.items[1].loaded
+}
+
+test "CloseSuccessor prefers child then opener then previously shown pin" {
+    let s = fresh(false)
+    let a = add(mut s, .Today, "a", .None)
+    let b = add(mut s, .Today, "b", .Some(a))
+    let c = add(mut s, .Today, "c", .Some(b))
+    let pin = add(mut s, .Pinned, "s", .None)
+    commit(mut s, .Select { item: b }, 1)
+    commit(mut s, .Close { item: b, menu: false, prefer: .Above }, 2)
+    assert s.spaces[0].selected == .Some(c)
+    commit(mut s, .Close { item: c, menu: false, prefer: .Above }, 3)
+    assert s.spaces[0].selected == .Some(pin)
+    commit(mut s, .Restore, 4)
+    assert s.spaces[0].selected == .Some(c)
+    commit(mut s, .Restore, 5)
+    assert successor(s.spaces[0], c, .Above) == .Some(b)
+}
+
+test "clear-today-floating-undo preserves order and selection across two clears" {
+    let s = fresh(false)
+    let a = add(mut s, .Today, "a", .None)
+    let b = add(mut s, .Today, "b", .None)
+    let c = add(mut s, .Today, "c", .None)
+    commit(mut s, .Select { item: b }, 1)
+    commit(mut s, .ClearToday, 2)
+    assert find(s.spaces[0], b) == .Some(1)
+    assert find(s.spaces[0], a) == .None
+    assert find(s.spaces[0], c) == .None
+    commit(mut s, .ClearToday, 3)
+    assert s.spaces[0].selected == .None
+    commit(mut s, .Undo, 4)
+    assert s.spaces[0].selected == .Some(b)
+    assert find(s.spaces[0], a) == .None
+    commit(mut s, .Undo, 5)
+    assert find(s.spaces[0], c) == .Some(0)
+    assert find(s.spaces[0], b) == .Some(1)
+    assert find(s.spaces[0], a) == .Some(2)
+}
+
+test "split-swap-slides retains focus and rejects overflow without a partial edit" {
+    let s = fresh(false)
+    let a = add(mut s, .Today, "a", .None)
+    let b = add(mut s, .Today, "b", .None)
+    let c = add(mut s, .Today, "c", .None)
+    let d = add(mut s, .Today, "d", .None)
+    let e = add(mut s, .Today, "e", .None)
+    commit(mut s, .Split { item: a, axis: .Horizontal, index: 1 }, 1)
+    let focus_id = s.spaces[0].focused_pane
+    commit(mut s, .Swap { first: 0, second: 1 }, 2)
+    commit(mut s, .Split { item: b, axis: .Horizontal, index: 2 }, 3)
+    commit(mut s, .Split { item: c, axis: .Horizontal, index: 3 }, 4)
+    let before = s.clone()
+    let overflow = Intent {
+        window: s.window, revision: s.revision, now_ms: 5,
+        action: .Split { item: d, axis: .Horizontal, index: 4 }
+    }
+    assert apply(mut s, overflow) == .Rejected
+    assert s == before
+    commit(mut s, .Close { item: a, menu: false, prefer: .Above }, 6)
+    assert s.spaces[0].focused_pane == focus_id
+    assert s.spaces[0].selected == .Some(e)
+}
+
+test "CloseSuccessor commandWOnAFavoriteDeselectsItAsInArc and repeated closes" {
+    let s = fresh(false)
+    let a = add(mut s, .Favorite, "https://a.test", .None)
+    let b = add(mut s, .Favorite, "https://b.test", .None)
+    let c = add(mut s, .Favorite, "https://c.test", .None)
+    assert disposition(s.spaces[0].items[2], false) == .DeselectKeepingPage
+    assert disposition(s.spaces[0].items[2], true) == .UnloadToPinnedPage
+    commit(mut s, .Navigate { url: "https://c.test/away" }, 2)
+    assert disposition(s.spaces[0].items[2], false) == .DeselectGoingHome
+    commit(mut s, .Close { item: c, menu: false, prefer: .Above }, 3)
+    assert s.spaces[0].selected == .Some(b)
+    assert s.spaces[0].items[2].live_url == "https://c.test"
+    assert s.spaces[0].items[2].loaded
+    commit(mut s, .Close { item: b, menu: false, prefer: .Above }, 4)
+    assert s.spaces[0].selected == .Some(a)
+    commit(mut s, .Close { item: a, menu: false, prefer: .Above }, 5)
+    assert s.spaces[0].selected == .None
+    commit(mut s, .Select { item: a }, 6)
+    commit(mut s, .Audio { item: a, audible: true }, 7)
+    assert disposition(s.spaces[0].items[0], false) == .UnloadToPinnedPage
+    commit(mut s, .Close { item: a, menu: false, prefer: .Above }, 8)
+    assert !s.spaces[0].items[0].loaded
+    assert !s.spaces[0].items[0].audible
+}
+
+test "auto archive strict cutoff protects selected audible and pinned rows" {
+    let s = fresh(false)
+    let old = add(mut s, .Today, "old", .None)
+    let pin = add(mut s, .Pinned, "pin", .None)
+    let sound = add(mut s, .Today, "sound", .None)
+    commit(mut s, .Audio { item: sound, audible: true }, 0)
+    commit(mut s, .Open {
+        kind: .Today, url: "little", title: "", source: .None, little: true
+    }, 0)
+    let little = s.spaces[0].items[0].id
+    let focused = add(mut s, .Today, "focused", .None)
+    commit(mut s, .AutoArchive, 43200000)
+    assert find(s.spaces[0], little) == .None
+    assert find(s.spaces[0], old) != .None
+    commit(mut s, .AutoArchive, 43200001)
+    assert find(s.spaces[0], old) == .None
+    assert find(s.spaces[0], pin) != .None
+    assert find(s.spaces[0], focused) != .None
+    assert find(s.spaces[0], sound) != .None
+    commit(mut s, .Restore, 43200002)
+    assert s.spaces[0].selected == .Some(old)
+}
+
+test "private profile refuses a live move and does not expose other spaces in its dock" {
+    let s = fresh(false)
+    let item = add(mut s, .Today, "public", .None)
+    let profile = Profile { id: ProfileId { value: 2 }, is_private: true }
+    commit(mut s, .AddSpace { profile, name: "Private", theme: Theme { dark: true } }, 1)
+    let space = s.spaces[1].id
+    let before = s.clone()
+    let intent = Intent {
+        revision: s.revision, window: s.window, now_ms: 2,
+        action: .Move { item, space, parent: .None, index: 0 }
+    }
+    assert apply(mut s, intent) == .Rejected
+    assert s == before
+    commit(mut s, .Switch { space }, 3)
+    let view = snapshot(s, WindowId { value: 7 })
+    assert view.destinations.len() == 1
+    assert view.space.profile.is_private
+    assert view.space.items.is_empty()
+    assert view.space.theme.dark
+}
+
+test "extra setting admits eight vertical panes then rejects the ninth" {
+    let s = fresh(true)
+    let ids: Vec<ItemId> = []
+    for i in 0..9 { ids.push(add(mut s, .Today, "tab$i", .None)) }
+    for i in 1..8 {
+        commit(mut s, .Split { item: ids[i], axis: .Vertical, index: i }, i)
+    }
+    let before = s.clone()
+    assert before.spaces[0].panes.len() == 8
+    let intent = Intent {
+        revision: s.revision, window: s.window, now_ms: 9,
+        action: .Split { item: ids[0], axis: .Vertical, index: 8 }
+    }
+    assert apply(mut s, intent) == .Rejected
+    assert s == before
+}
+
+test "CloseSuccessor aSecondCloseWalksFurtherBack past the archived Today tab #1443" {
+    let s = fresh(false)
+    let p1 = add(mut s, .Pinned, "P1", .None)
+    let p2 = add(mut s, .Pinned, "P2", .None)
+    let today = add(mut s, .Today, "T", .None)
+    commit(mut s, .Close { item: today, menu: false, prefer: .Above }, 1)
+    assert s.spaces[0].selected == .Some(p2)
+    commit(mut s, .Close { item: p2, menu: false, prefer: .Above }, 2)
+    assert s.spaces[0].selected == .Some(p1)
+    assert !s.spaces[0].items[2].loaded
+}
+
+test "CloseSuccessor aPinnedSplitHandsOverToNothing even with a loaded predecessor" {
+    let s = fresh(false)
+    let _ = add(mut s, .Today, "D", .None)
+    let other = add(mut s, .Pinned, "P1", .None)
+    let item = add(mut s, .Pinned, "P2", .None)
+    commit(mut s, .Split { item: other, axis: .Horizontal, index: 1 }, 1)
+    assert s.spaces[0].focused_pane != .None
+    commit(mut s, .Close { item, menu: false, prefer: .Above }, 2)
+    assert s.spaces[0].selected == .None
+    assert s.spaces[0].focused_pane == .None
+}
+
+test "unloading an audible or menu-closed Favorite walks back to a loaded tab" {
+    let s = fresh(false)
+    let prior = add(mut s, .Today, "D", .None)
+    let item = add(mut s, .Favorite, "F", .None)
+    commit(mut s, .Audio { item, audible: true }, 1)
+    commit(mut s, .Close { item, menu: false, prefer: .Above }, 2)
+    assert s.spaces[0].selected == .Some(prior)
+    commit(mut s, .Select { item }, 3)
+    commit(mut s, .Close { item, menu: true, prefer: .Above }, 4)
+    assert s.spaces[0].selected == .Some(prior)
+    assert !s.spaces[0].items[1].loaded
+}
+
+test "CloseSuccessor sidebarOrderTakesTheRowBelowThenAbove and preferringAbove" {
+    let s = fresh(false)
+    let d = add(mut s, .Today, "d", .None)
+    let c = add(mut s, .Today, "c", .None)
+    let b = add(mut s, .Today, "b", .None)
+    let a = add(mut s, .Today, "a", .None)
+    let p = s.spaces[0].clone()
+    for i in 0..4 { p.items[i].loaded = false }
+    assert successor(p, a, .Below) == .Some(b)
+    assert successor(p, b, .Below) == .Some(c)
+    assert successor(p, d, .Below) == .Some(c)
+    assert successor(p, c, .Above) == .Some(b)
+    assert successor(p, b, .Above) == .Some(a)
+    assert successor(p, a, .Above) == .Some(b)
+    assert successor(p, ItemId { value: 99 }, .Above) == .None
+}

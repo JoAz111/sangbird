@@ -1,0 +1,338 @@
+/// Anonymous text fragments inherit the parent element's font and foreground.
+namespace layout
+
+priv const UNIT: i64 = 65536
+
+/// Share the exact style request between resource discovery and line breaking.
+pub fn choices(mut book: fonts.Book, s: style.Computed) -> Vec<fonts.Choice> {
+    if book.list.is_empty() || s.font_size == 0 || s.font_size > 512 { return [] }
+    let unit = style.get(s,"font-style").unit
+    let slope = if unit == "italic" { fonts.Style.Italic }
+        else if unit == "oblique" { fonts.Style.Oblique } else { fonts.Style.Normal }
+    let names = style.get(s,"font-family").unit
+    let weight = style.get(s,"font-weight").amount
+    for m in book.matches {
+        if m.weight == weight && m.style == slope && m.families == names {
+            return m.choices.clone()
+        }
+    }
+    let q = fonts.Request { families: names.split(","),style: slope,weight: weight.to_f64()/1000.0 }
+    let list = fonts.candidates(book.list,q,book.generic) ?? []
+    assert list.len() <= 64
+    assert list.len() <= book.list.len()
+    if book.matches.len() < 64 && names.len() <= 768 {
+        book.matches.push(fonts.Match {
+            families: names, weight,style: slope,choices: list.clone()
+        })
+    }
+    list
+}
+
+/// CSS2 §10.8.1: distribute leading equally around ascent and descent.
+priv fn scaled(face: fonts.Face, c: fonts.Choice, s: style.Computed, i: u64) -> Piece {
+    let m = fonts.metrics(face)
+    assert m.units >= 16
+    assert m.units <= 16384
+    let scale = s.font_size.to_f64()/m.units.to_f64()
+    let p = metrics(s,i)
+    let v = style.get(s,"line-height")
+    if v.unit != "" && v.unit != "px" {
+        p.height = std.num.max(1,((m.ascent-m.descent+m.gap).to_f64()*scale).round().to_i64())
+    }
+    p.ascent = ((p.height.to_f64()+(m.ascent+m.descent).to_f64()*scale)/2.0).round().to_i64()
+    p.face = c.id
+    p.bold = c.synthetic_bold
+    p.angle = c.synthetic_angle.to_i64()
+    p
+}
+
+/// The parent establishes a minimum line box, even for smaller descendants.
+priv fn font_strut(mut book: fonts.Book, s: style.Computed, id: u64) -> Piece {
+    for c in choices(mut book,s) {
+        assert c.id != 0
+        assert s.font_size > 0
+        if fonts.slot(book,c.id) is .Some(k) { return scaled(book.faces[k],c,s,id) }
+    }
+    metrics(s,id)
+}
+
+/// Add only the pairs crossing a potential line break, and discard them if it wraps.
+priv fn boundary(face: fonts.Face, left: str, right: str, space: bool) -> i64 {
+    assert !left.is_empty()
+    assert !right.is_empty()
+    let at = left.len()-1
+    // Ends: at most three UTF-8 continuation bytes precede the last scalar.
+    while at > 0 && left.byte(at)&192 == 128 { at -= 1 }
+    let a = fonts.glyph(face,std.text.decode_char(left,at).c)
+    let b = fonts.glyph(face,std.text.decode_char(right,0).c)
+    let gap = fonts.glyph(face,32)
+    if space {
+        fonts.kerning(face,a,gap)+fonts.advance(face,gap).to_i64()+fonts.kerning(face,gap,b)
+    } else { fonts.kerning(face,a,b) }
+}
+
+/// Cache a complete word or fallback segment once. Never remeasure the growing line.
+priv fn segment(mut row: Row, mut book: fonts.Book, s: style.Computed, i: u64,
+    c: fonts.Choice, value: str) {
+    let k = fonts.slot(book,c.id) ?? return
+    assert k < book.faces.len()
+    assert !value.is_empty()
+    let p = scaled(book.faces[k],c,s,i)
+    p.ink_baseline = p.ascent
+    align_piece(mut p,s,row.parent_size)
+    let m = fonts.measure_word(mut book.faces[k],value,s.font_size.to_f64()) ?? return
+    let scale = s.font_size.to_f64()/fonts.metrics(book.faces[k]).units.to_f64()
+    p.units = (m.width/scale).round().to_i64()
+    p.width = std.num.max(0,(m.width*65536.0).round().to_i64())
+    p.text = value.clone()
+    if row.word.is_empty() && !row.pieces.is_empty() {
+        let last = row.pieces.len()-1
+        if row.pieces[last].id == i && row.pieces[last].face == c.id
+            && row.pieces[last].text.len()+value.len()+1 <= 4096 {
+            // Accumulate design units, then round once for the entire candidate run.
+            let bridge = boundary(book.faces[k],row.pieces[last].text,value,row.gap>0)
+            p.joined = row.pieces[last].units+bridge+p.units
+            let total = (p.joined.to_f64()*scale*65536.0).round().to_i64()
+            p.join = std.num.max(0,total)-row.pieces[last].width-p.width-row.gap
+        }
+    }
+    row.word_width += p.width
+    row.word.push(p)
+}
+
+/// Break only at whitespace and hyphens. A font change is never a break opportunity.
+priv fn typeset(mut row: Row, mut items: Vec<Item>, mut text: Vec<Vec<web_text.Line>>,
+    i: u64, source: str, s: style.Computed, mut book: fonts.Book) {
+    let list = choices(mut book,s)
+    let need = 0u64
+    let base = fonts.choose(book,list," ",mut need)
+    let .Some(k) = fonts.slot(book,base.id) else {
+        words(mut row,mut items,mut text,i,source,s)
+        return
+    }
+    let gap = fonts.measure_word(mut book.faces[k]," ",s.font_size.to_f64()) ?? return
+    let mode = style.get(s,"white-space").unit
+    let preserve = mode == "pre" || mode == "pre-wrap" || mode == "break-spaces"
+    let wrap = mode != "pre" && mode != "nowrap"
+    if !preserve && mode != "pre-line" && std.text.is_ascii(source)
+        && list[0].id == base.id && fonts.covers_ascii(book.faces[k]) {
+        ascii_words(mut row,mut items,mut text,i,source,s,mut book,base,
+            (gap.width*65536.0).round().to_i64(),wrap)
+        return
+    }
+    let part = ""
+    let face = base
+    let at = 0u64
+    // Ends: consume one extended grapheme per step, including CRLF.
+    while at < source.len() {
+        let end = std.text.next_grapheme(source,at)
+        let ch = source.byte(at)
+        let hard = (preserve || mode == "pre-line") && (ch == 10 || ch == 13 || ch == 12)
+        if hard || (!preserve && separator(ch)) {
+            if !part.is_empty() {
+                segment(mut row,mut book,s,i,face,part)
+                part = ""
+            }
+            commit_word(mut row,mut items,mut text)
+            if hard { finish_row(mut row,mut items,mut text,scaled(book.faces[k],base,s,i)) }
+            else if row.gap == 0 { row.gap = (gap.width*65536.0).round().to_i64() }
+            row.wrap = wrap
+            at = end
+            continue
+        }
+        if row.word.is_empty() && part.is_empty() { row.wrap = wrap }
+        let value = if ch == 9 { "        " } else { source[at..end] }
+        let c = fonts.choose(book,list,value,mut need)
+        if !part.is_empty() && (face.id != c.id || part.len()+value.len() > 4096) {
+            segment(mut row,mut book,s,i,face,part)
+            part = ""
+        }
+        face = c
+        part.push(value)
+        if wrap && (ch == 45 || separator(ch)) {
+            segment(mut row,mut book,s,i,face,part)
+            part = ""
+            commit_word(mut row,mut items,mut text)
+        }
+        at = end
+    }
+    assert at == source.len()
+    assert k < book.faces.len()
+    if !part.is_empty() { segment(mut row,mut book,s,i,face,part) }
+}
+
+/// Every printable character is mapped by the primary face. Slice once per word;
+/// don't decode each character or build a temporary string to look it up.
+priv fn ascii_words(mut row: Row,mut items: Vec<Item>,mut text: Vec<Vec<web_text.Line>>,
+    i: u64,source: str,s: style.Computed,mut book: fonts.Book,base: fonts.Choice,
+    gap: i64,wrap: bool) {
+    let start = 0u64
+    if row.word.is_empty() { row.wrap = wrap }
+    for at in 0..source.len() {
+        let ch = source.byte(at)
+        let space = separator(ch)
+        let soft = wrap && ch == 45
+        if !space && !soft && at+1-start < 4096 { continue }
+        let end = if space { at } else { at+1 }
+        assert end-start <= 4096
+        if end > start { segment(mut row,mut book,s,i,base,source[start..end].clone()) }
+        if soft || space {
+            commit_word(mut row,mut items,mut text)
+            if space && row.gap == 0 { row.gap = gap }
+            row.wrap = wrap
+        }
+        start = at+1
+    }
+    assert start <= source.len()
+    if start < source.len() { segment(mut row,mut book,s,i,base,source[start..].clone()) }
+}
+
+/// Offset into the glyph mask and extent after intersecting all ancestor clips.
+@derive(Eq)
+pub struct TextRun {
+    pub face_id: u64 = 0, pub fraction: u64 = 0
+    pub baseline: i64 = 0, pub origin: i64 = 0
+    pub synthetic_bold: bool = false, pub synthetic_angle: i64 = 0
+    pub font_family: str = "serif"
+    pub font_style: str = "normal"
+    pub font_weight: u64 = 400
+    pub underline: bool = false
+    pub x: u64
+    pub y: u64
+    pub width: u64
+    pub height: u64
+    pub offset_x: u64
+    pub offset_y: u64
+    pub font_size: u64
+    pub color: u32
+    pub text: str
+}
+
+/// Preserve a potential separator between adjacent inline boxes, never at line start.
+priv fn separator(c: u8) -> bool {
+    c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == 12
+}
+
+/// Measure text once for both intrinsic and final layout. Metadata never enters line flow.
+priv fn anonymous(tag: str, source: str, parent: u64, container: Item, s: style.Computed,
+    mut lines: Vec<web_text.Line>, mut book: fonts.Book) -> Item {
+    let item = Item { parent, anonymous: true, inline_level: true }
+    if source.is_empty() || s.font_size == 0 || tag == "head" || tag == "style"
+        || tag == "script" || tag == "title" || tag == "template" {
+        item.skip = true
+        return item
+    }
+    if !container.flex { return item }
+    let text = web_text.collapse_whitespace(source, false)
+    if text.is_empty() && container.flex {
+        item.skip = true
+        return item
+    }
+    let space = web_text.advance_px(32, s.font_size).to_i64()
+    if separator(source.byte(0)) { item.leading_space = space }
+    if separator(source.byte(source.len() - 1)) { item.trailing_space = space }
+    let width = inner(container.axes[0]).to_u64()
+    if !book.faces.is_empty() { lines = isolated(text,s,width,mut book) }
+    else { lines = web_text.wrap_lines(text, s.font_size, width) }
+    for line in lines {
+        assert !book.faces.is_empty() || line.width <= std.num.max(width, space.to_u64())
+        assert !book.faces.is_empty() || line.height >= s.font_size
+        item.axes[0].size = std.num.max(item.axes[0].size, line.width.to_i64())
+        if line.top is .Some(top) {
+            item.axes[1].size = std.num.max(item.axes[1].size,top+line.height.to_i64())
+        } else { item.axes[1].size += line.height.to_i64() }
+    }
+    if lines.len() > 1 { item.inline_level = false }
+    item
+}
+
+/// Reuse inline fitting for an anonymous flex child or an isolated list ordinal.
+priv fn isolated(source: str,s: style.Computed,width: u64,mut book: fonts.Book)
+    -> Vec<web_text.Line> {
+    let items: Vec<Item> = [Item { parent: 1, anonymous: true }]
+    let text: Vec<Vec<web_text.Line>> = [[]]
+    let row = Row {
+        remaining: LINES_MAX, limit: width.to_i64()*UNIT, full: width.to_i64(), align: "left",
+        parent_size: s.font_size.to_i64()
+    }
+    typeset(mut row,mut items,mut text,0,source,s,mut book)
+    commit_word(mut row,mut items,mut text)
+    finish_row(mut row,mut items,mut text,font_strut(mut book,s,0))
+    assert text.len() == 1
+    assert text[0].len() <= LINES_MAX
+    text[0].clone()
+}
+
+/// Translate local content coordinates and carry partial glyph clips through to rasterization.
+priv fn emit(mut scene: Scene, lines: Vec<web_text.Line>, item: Item, parent: Item,
+    s: style.Computed, clip: Clip, base: u32) {
+    let alpha = style.get(s, "color").alpha
+    if lines.is_empty() { return }
+    let origin_x = parent.axes[0].origin + parent.axes[0].start + item.axes[0].origin
+    let origin_y = parent.axes[1].origin + parent.axes[1].start + item.axes[1].origin
+    let x = origin_x
+    let y = origin_y
+    let left = std.num.max(clip.left, x)
+    // Line boxes contribute leading too, independently of the glyph ink and visibility.
+    let end = std.num.min(clip.bottom, y.saturating_add(item.axes[1].size))
+    if end > std.num.max(clip.top, y) && left < std.num.min(clip.right, x + item.axes[0].size) {
+        scene.scroll_height = std.num.max(scene.scroll_height, end.to_u64())
+    }
+    if !s.visible || alpha == 0 { return }
+    let color = blend(s.color, alpha, base)
+    let underline = style.get(s, "text-decoration-line").unit == "underline"
+    for line in lines {
+        x = origin_x + line.left
+        if line.top is .Some(offset) { y = origin_y + offset }
+        let pad = if line.face_id == 0 { 0i64 } else { s.font_size.to_i64() }
+        left = std.num.max(clip.left, x-pad)
+        let top = std.num.max(clip.top, y+line.baseline-2*pad)
+        let right = std.num.min(clip.right, x + line.width.to_i64()+pad)
+        let bottom = std.num.min(clip.bottom, y + s.font_size.to_i64()+pad+line.baseline)
+        if left < right && top < bottom {
+            assert left >= 0
+            assert top >= 0
+            assert right - left <= line.width.to_i64()+2*pad
+            assert bottom - top <= s.font_size.to_i64()+3*pad
+            let run = TextRun {
+                face_id: line.face_id, fraction: line.fraction,
+                origin: x, baseline: y+line.baseline,
+                synthetic_bold: line.synthetic_bold, synthetic_angle: line.synthetic_angle,
+                font_family: style.get(s, "font-family").unit,
+                font_style: style.get(s, "font-style").unit,
+                font_weight: style.get(s, "font-weight").amount.to_u64() / 1000,
+                x: left.to_u64(), y: top.to_u64(), width: (right - left).to_u64(),
+                height: (bottom - top).to_u64(), offset_x: std.num.max(0,left-x).to_u64(),
+                offset_y: std.num.max(0,top-y).to_u64(), font_size: s.font_size, color,
+                text: line.text.clone(), underline,
+            }
+            if run.width > 1 << 24 || run.offset_x > 1 << 24 || run.text.len() > 262144 {
+                crop(mut run)
+            }
+            scene.text_runs.push(run)
+        }
+        y += line.height.to_i64()
+    }
+}
+
+/// Very long words may exceed display coordinates. Drop only complete invisible cells
+/// and retain one maximum-width viewport of glyphs, including both partial edge cells.
+priv fn crop(mut run: TextRun) {
+    let step = web_text.advance_px(32, run.font_size)
+    assert step > 0
+    let skipped = run.offset_x / step
+    let start: u64 = 0
+    for _ in 0..skipped {
+        if start == run.text.len() { break }
+        start += std.text.decode_char(run.text, start).len
+    }
+    let end = start
+    for _ in 0..8192 / step + 2 {
+        if end == run.text.len() { break }
+        end += std.text.decode_char(run.text, end).len
+    }
+    run.offset_x %= step
+    run.width = std.num.min(run.width, 8192)
+    run.text = run.text[start..end].clone()
+    assert run.text.len() <= 4 * 8194
+}

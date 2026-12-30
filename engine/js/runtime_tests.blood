@@ -1,0 +1,233 @@
+/// Offline acceptance and negative controls for execution, collection and validation.
+namespace js
+
+test "a pending return alone roots its text and aliases survive later appends" {
+    let s = "function f(x){try{return x+'z'}finally{x='gone'}}"
+    s.push("var a='';a+='a';var b=f.apply(null,[a]);var c=a;a+='b';")
+    s.push("var ok=b==='az' && c==='a' && a==='ab' && f.call(null,c)==='az';")
+    check_script(s)?
+}
+
+test "arguments and returns through finally preserve the text handle" {
+    let vm = realm()
+    let s = "function read(x){var y=arguments[0];try{return y}finally{}}"
+    s.push("var a='';for(var i=0;i<1024;i++)a+='abcdef';")
+    s.push("for(i=0;i<300;i++)a=read(a);var ok=a.length===6144;")
+    start(mut vm, s)?
+    assert exhaust(mut vm) == ""
+    assert global(vm, "ok") == .Boolean { value: true }
+}
+
+test "parameter loads and drops never copy the text payload" {
+    let vm = realm()
+    let s = "var a='';for(var i=0;i<1024;i++)a+='abcdef';"
+    s.push("function read(x){x;x;x;x;}for(i=0;i<300;i++)read(a);var ok=a.length===6144;")
+    start(mut vm, s)?
+    assert exhaust(mut vm) == ""
+    assert global(vm, "ok") == .Boolean { value: true }
+}
+
+test "parameter fallback handles arity changes, captured values and thrown calls" {
+    let s = "function f(x){return x}function g(x){throw x}function h(x){return ()=>x}"
+    s.push("var a=h(7),ok=f()===undefined && f(4,5)===4 && a()===7 && f.call(null,2)===2;")
+    s.push("try{g(1)}catch(e){ok=ok && e===1 && f(9)===9}")
+    check_script(s)?
+}
+
+test "noncaptured parameters stay rooted across a host suspension without heap activation" {
+    let vm = realm()
+    expose(mut vm, "pause", .Native { name: "pause" })?
+    start(mut vm, "function f(x){pause();x=x.n;return x}var x=7,a={n:8};")?
+    assert run(mut vm, 100)? is .Done
+    let before = vm.heap.len()
+    start(mut vm, "var y=f(a);")?
+    assert run(mut vm, 100)? is .Request { .. }
+    assert vm.heap.len() == before
+    resume(mut vm, .Undefined)?
+    let _ = collect(mut vm, [])
+    assert run(mut vm, 100)? is .Done
+    assert global(vm, "y") == .Number { value: 8.0 }
+    assert global(vm, "x") == .Number { value: 7.0 }
+}
+
+test "long string accumulation keeps a captured prefix immutable" {
+    let vm = realm()
+    let source = "var s='',saved;for(var i=0;i<12000;i++){s+='x';if(i===999)saved=s;}"
+    source.push("var ok=saved.length===1000 && s.length===12000 && s[11999]==='x';")
+    start(mut vm, source)?
+    assert exhaust(mut vm) == ""
+    assert global(vm, "ok") == .Boolean { value: true }
+}
+
+test "array truncation stops at the highest permanent index after reordered insertion" {
+    let s = "var a=[];for(var i=0;i<40;i++)a['k'+i]=i;"
+    s.push("a[9]=1;a[1]=2;Object.defineProperty(a,'5',{value:3});")
+    s.push("delete a.k3;a.k3=42;a.length=0;")
+    s.push("var ok=a.length===6 && !(9 in a) && a[1]===2 && a[5]===3")
+    s.push(" && a.k39===39 && Object.keys(a).pop()==='k3'")
+    check_script(s)?
+}
+
+test "for lexical declarations capture a different cell per iteration" {
+    let s = "var a=[];for(let i=0;i<3;i++){a.push(()=>i)}"
+    s.push("var ok=a[0]()===0 && a[1]()===1 && a[2]()===2")
+    check_script(s)?
+}
+
+test "boxed primitives and Number methods preserve identity and value" {
+    let s = "var n=new Number(12); var ok=typeof n==='object' && n instanceof Number"
+    s.push(" && n.valueOf()===12 && n.toString(2)==='1100' && n+3===15")
+    s.push(" && new Boolean(true)==1 && new String('hi')=='hi'")
+    s.push(" && Number.isSafeInteger(42) && !Number.isSafeInteger(1e16)")
+    check_script(s)?
+}
+
+test "property order descriptors lookup and creation" {
+    let s = "var x=3,o={z:0,2:1,'1':2,[x]:4,x};var a=Object.create(o);a.y=5;"
+    s.push("Object.defineProperty(a,'q',{value:6});a.q=8;var t=Object.assign({},o);")
+    s.push("var ok=Object.keys(t).join()=='1,2,3,z,x' && Object.values(o).join()=='2,1,4,0,3'")
+    s.push(" && Object.entries(o)[2][1]===4 && a.q===6 && Object.keys(a).join()==='y'")
+    s.push(" && a.x===3 && !a.hasOwnProperty('x') && Object.getPrototypeOf(a)===o;")
+    check_script(s)?
+}
+
+test "array mutation holes and callback continuations" {
+    let s = "var a=[1,,3,];var ok=a.length===3 && !(1 in a) && a.includes(undefined);"
+    s.push("a[1]=2;a.push(4);a.unshift(0);a.shift();a.pop();var old=a.splice(1,1,7,8);")
+    s.push("var b=a.slice(1).concat([5]).reverse();var n=0;b.forEach(x=>n+=x);")
+    s.push("ok=ok && old.join()==='2' && a.join()==='1,7,8,3' && n===23 && b.indexOf(7)===3")
+    s.push(" && b.filter(x=>x>4).map(x=>x+1).reduce((x,y)=>x+y,0)===23 && Array.isArray(b)")
+    check_script(s)?
+}
+
+test "UTF16 escapes slicing and literal string operations" {
+    let s = "var a='\\u{1f600}\\ud800\\x61\\v\\b\\f\\0';"
+    s.push("var ok=a.length===8 && a.charCodeAt(2)===0xd800 && a.charAt(3)==='a'")
+    s.push(" && a.slice(0,2)==='😀' && ' abc '.trim().toUpperCase()==='ABC'")
+    s.push(" && 'ABC'.toLowerCase()==='abc' && 'abc'.substring(2,0)==='ab'")
+    s.push(" && 'abca'.lastIndexOf('a')===3 && 'abc'.indexOf('bc')===1")
+    s.push(" && 'abc'.startsWith('a') && 'abc'.endsWith('c') && 'abc'.includes('b')")
+    s.push(" && 'a-b'.replace('-',':').split(':').join()==='a,b'")
+    check_script(s)?
+}
+
+test "number arithmetic coercion precedence and short circuits" {
+    let s = "var i=0;false && ++i;true || ++i;0 ?? ++i;var a={x:4};a.x>>=1;"
+    s.push("var ok=i===0 && a.x===2 && 2**3**2===512 && 1/0===Infinity && 0/0!==0/0")
+    s.push(" && -1>>>0===4294967295 && -4>>1===-2 && ~0===-1 && (3&1|4)===5")
+    s.push(" && +true===1 && null==undefined && 1e-6===.000001 && 1e+3===1000")
+    s.push(" && Math.sqrt(9)===3 && Math.round(-1.5)===-1 && Math.min(2,3)===2")
+    s.push(" && parseInt('0x10')===16 && parseFloat('-1.25e2x')===-125")
+    s.push(" && (null ?? 5)===5 && (1,2)===2 && (true?3:4)===3 && delete a.x && !('x' in a)")
+    check_script(s)?
+}
+
+test "function call apply and a nested conversion suspended by the host" {
+    let vm = realm()
+    expose(mut vm, "device", .Host { id: 1 })?
+    let s = "function f(x){return this.y+x}var a={y:2,valueOf:function(){return device.read()}};"
+    s.push("var ok=f.call(a,3)===5 && f.apply(a,[4])===6 && 2+a===11")
+    start(mut vm, s)?
+    assert run(mut vm, 1000)? is .Request { .. }
+    resume(mut vm, .Number { value: 9.0 })?
+    let _ = collect(mut vm, [])
+    assert run(mut vm, 1000)? is .Done
+    assert global(vm, "ok") == .Boolean { value: true }
+}
+
+test "dead cycles disappear and generations protect reused slots" {
+    let vm = realm()
+    let n = vm.heap.len()
+    start(mut vm, "var a={},b={};a.b=b;b.a=a;")?
+    assert run(mut vm, 100)? is .Done
+    let old = global(vm, "a")
+    let raw = handle_of(vm, old) ?? fail Fault { reason: "missing handle" }
+    start(mut vm, "a=null;b=null;")?
+    assert run(mut vm, 100)? is .Done
+    assert collect(mut vm, [old.clone()]) == 0
+    assert collect(mut vm, []) == 2
+    assert vm.heap.len() == n
+    let replacement = create(mut vm, false)?
+    let fresh = handle_of(vm, replacement) ?? fail Fault { reason: "missing replacement" }
+    assert raw & 0xffffffff == fresh & 0xffffffff
+    assert fresh != raw
+    assert locate(vm, raw).is_none()
+    assert locate(vm, fresh).is_some()
+}
+
+test "host jobs keep closure cycles alive until release" {
+    let vm = realm()
+    let s = "function make(){var a={};a.f=function(){return a};return a.f}var j=make()"
+    start(mut vm, s)?
+    assert run(mut vm, 200)? is .Done
+    let job = global(vm, "j")
+    start(mut vm, "j=null")?
+    assert run(mut vm, 100)? is .Done
+    assert collect(mut vm, [job.clone()]) == 0
+    callback(mut vm, job)?
+    assert run(mut vm, 100)? is .Done
+    assert collect(mut vm, []) >= 5
+    assert (try callback(mut vm, job)) is .Err(Fault { reason: "expired handle", .. })
+}
+
+/// Drive a script the way the page does, collecting at each allocation safe point.
+priv fn exhaust(mut vm: Realm) -> str {
+    for _ in 0..STEPS_MAX {
+        try {
+            if run(mut vm, STEPS_MAX + 1)? is .Done { return "" }
+        } catch {
+            Fault { reason, .. } => return reason
+        }
+        let _ = collect(mut vm, [])
+    }
+    "yields"
+}
+
+test "hard budgets bypass guest handlers and the next task starts fresh" {
+    for (source, reason) in [
+        ("while(true);", "instruction count"),
+        ("for(;;)({});", "instruction count"),
+        ("var a=[];for(;;)a=[a];", "heap capacity"),
+    ] {
+        let vm = realm()
+        start(mut vm, "try{$source}catch(e){var caught=true}")?
+        assert exhaust(mut vm) == reason
+        assert global(vm, "caught") is .Undefined
+        abort(mut vm)
+        start(mut vm, "a=null")?
+        let _ = collect(mut vm, [])
+        assert exhaust(mut vm) == ""
+        let _ = collect(mut vm, [])
+        start(mut vm, "var after=1+1")?
+        assert exhaust(mut vm) == ""
+        assert global(vm, "after") == .Number { value: 2.0 }
+    }
+}
+
+test "validator rejects underflow inconsistent backward edges and invalid handlers" {
+    let under = Body { ops: [.Drop, .Return] }
+    assert (try validate(under, 1)) is .Err(Fault { .. })
+    let back = Body { ops: [.Push { value: .Null }, .Jump { target: 0 }] }
+    assert (try validate(back, 1)) is .Err(Fault { reason: "bytecode join", .. })
+    let cycle = Body { ops: [.Jump { target: 0 }] }
+    validate(cycle, 1)?
+    cycle.handlers.push(Handler { try_start: 1, levels: 0 })
+    assert (try validate(cycle, 1)) is .Err(Fault { .. })
+}
+
+test "dense and reordered arrays agree with a scan across tail operations" {
+    let s = "var a=[],i;for(i=0;i<40;i++)a.push(i,i+1);var ok=a.length===80 && a[79]===40;"
+    s.push("delete a[3];ok=ok && !(3 in a) && a[4]===2;a[3]=9;ok=ok && a[3]===9 && a[5]===3;")
+    s.push("ok=ok && a.pop()===40 && a.length===79 && a[79]===undefined && !(79 in a);")
+    s.push("a.length=2;ok=ok && a[2]===undefined && a.push()===2 && a.push(7)===3 && a[2]===7;")
+    s.push("var e=[];ok=ok && e.pop()===undefined && e.length===0;")
+    s.push("var o={length:1,push:a.push,pop:a.pop};ok=ok && o.push(5)===2 && o[1]===5")
+    s.push(" && o.pop()===5 && o.length===1 && !(1 in o)")
+    check_script(s)?
+}
+
+test "bulk array work spends the task budget" {
+    let vm = realm()
+    start(mut vm, "var a=[];a.length=60000;for(;;)a.indexOf(1)")?
+    assert exhaust(mut vm) == "instruction count"
+}

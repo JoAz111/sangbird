@@ -1,0 +1,295 @@
+/// Resumable local document scheduling and a temporary link activation bridge.
+namespace page
+
+/// HTML dfb63a41 source:69454,69932–70003,153487–153508. The local host services
+/// ready async work at parser task boundaries and blocking waits. Deferred scripts
+/// wait for EOF and earlier styles; images never delay parsing.
+priv struct Job { node: u64, demand: resources.Demand }
+priv struct Queue { jobs: Vec<Job> = [], first: u64 = 0 }
+priv struct Schedule {
+    count: u64 = 0
+    sheets: Queue = Queue {}
+    asap: Queue = Queue {}
+    delayed: Queue = Queue {}
+    pictures: Queue = Queue {}
+    block: Option<web_html.Event> = .None
+    blocking: Option<Job> = .None
+    active: Option<Job> = .None
+}
+
+pub struct Loader {
+    priv state: Page
+    priv schedule: Schedule = Schedule {}
+    priv complete: bool = false
+    priv remaining: u64 = resources.DOCUMENT_BYTES_MAX
+}
+
+/// Create a fresh parser and request namespace for one navigation.
+pub fn loader(options: Options) -> Loader fails { Problem } {
+    let state = begin(options)?
+    assert !state.loaded
+    assert state.bytes == 0
+    Loader { state }
+}
+
+/// Bound the number of retained jobs over the lifetime of a document.
+priv fn waiting(q: Queue) -> bool { q.first < q.jobs.len() }
+
+/// Consume without moving the rest of a potentially long queue.
+priv fn dequeue(mut q: Queue) -> Option<Job> {
+    if !waiting(q) { return .None }
+    let index = q.first
+    q.first += 1
+    assert q.first <= q.jobs.len()
+    assert q.jobs.len() <= resources.REQUESTS_MAX
+    .Some(q.jobs[index].clone())
+}
+
+/// HTML attribute absence and an empty URL are different states.
+priv fn attr(doc: dom.Document, node: u64, name: str) -> Option<str> {
+    assert node < doc.nodes.len()
+    let units = dom.attribute(doc, node, name) ?? return .None
+    let value = std.utf16.utf16_to_utf8_lossy(units)
+    assert value.len() <= 3 * units.len()
+    .Some(move value)
+}
+
+/// HTML space-separated link types are ASCII case-insensitive.
+priv fn stylesheet(doc: dom.Document, node: u64) -> bool {
+    if dom.attribute(doc, node, "disabled").is_some() { return false }
+    let rel = attr(doc, node, "rel") ?? return false
+    let tokens = std.text.ascii_lower_str(rel).replace("\t", " ").replace("\r", " ")
+    let words = tokens.replace("\n", " ").replace("\x0c", " ").split(" ")
+    words.contains("stylesheet") && !words.contains("alternate")
+}
+
+/// Invalid or over-budget requests report failure on their own element.
+priv fn enqueue(mut state: Page, mut q: Schedule, node: u64, kind: resources.Destination)
+{
+    let name = if kind == .Style { "href" } else { "src" }
+    let reference = attr(state.doc, node, name) ?? return
+    if q.count == resources.REQUESTS_MAX || reference.len() > 4096 {
+        resource_error(mut state, node)
+        return
+    }
+    let demand = resources.Demand { kind, reference, slot: q.count }
+    q.count += 1
+    let job = Job { node, demand }
+    assert q.count <= resources.REQUESTS_MAX
+    assert q.block.is_none()
+    if kind == .Image {
+        q.pictures.jobs.push(move job)
+    } else if kind == .Style {
+        q.sheets.jobs.push(move job)
+    } else if dom.attribute(state.doc, node, "async").is_some() {
+        q.asap.jobs.push(move job)
+    } else if dom.attribute(state.doc, node, "defer").is_some() {
+        q.delayed.jobs.push(move job)
+    } else {
+        q.blocking = .Some(move job)
+        q.block = .Some(.External { id: node })
+    }
+}
+
+/// Hold the triggering parser event until preceding styles are installed in source order.
+priv fn schedule_event(mut state: Page, mut q: Schedule, move event: web_html.Event)
+    fails { Problem, bindings.Rejected }
+{
+    assert q.active.is_none()
+    assert q.block.is_none()
+    match event {
+        .Inserted { id } => {
+            accept(mut state, event)?
+            if !state.doc.nodes[id].connected || state.doc.nodes[id].ns != .Html { return }
+            if state.doc.nodes[id].tag == "img" {
+                enqueue(mut state, mut q, id, .Image)
+            } else if state.doc.nodes[id].tag == "link" && stylesheet(state.doc, id) {
+                enqueue(mut state, mut q, id, .Style)
+            }
+        }
+        .External { id } => enqueue(mut state, mut q, id, .Script)
+        .Style { .. } | .Script { .. } => {
+            if waiting(q.sheets) { q.block = .Some(move event) }
+            else { accept(mut state, event)? }
+        }
+        .More => {}
+    }
+}
+
+/// Never propagate a failed resource as a failed document.
+priv fn resource_error(mut state: Page, node: u64) {
+    assert node < state.doc.nodes.len()
+    assert !state.draining
+    complain(mut state, "unavailable ${label(state.doc, node)}")
+    let _ = dispatch_element(mut state, node, "error") ?? false
+}
+
+/// Return at most one demand. The caller retains the same immutable source until EOF.
+pub fn demand(mut loader: Loader, source: [u8]) -> Option<resources.Demand> fails { Problem } {
+    if loader.complete { return .None }
+    if loader.state.bytes == 0 { loader.state.parser.encoding = web_html.sniff(source) }
+    if loader.schedule.active.is_some() || loader.state.bytes > source.len {
+        fail Problem { reason: "invalid loader continuation" }
+    }
+    // Ends: each pass consumes parser input, retires a blocked event, yields or closes.
+    while true {
+        let job = dequeue(mut loader.schedule.asap)
+        if job.is_none() && (loader.schedule.block.is_some() || loader.state.loaded) {
+            job = dequeue(mut loader.schedule.sheets)
+        }
+        if job.is_none() && loader.schedule.block.is_some() {
+            let event = loader.schedule.block.take() ?? fail Problem { reason: "parser block" }
+            if event is .External { .. } {
+                job = loader.schedule.blocking.take()
+            } else {
+                try { accept(mut loader.state, event)? } catch {
+                    bindings.Rejected { reason } => fail Problem { reason }
+                    _ => ?
+                }
+            }
+        }
+        if job.is_none() && loader.state.loaded {
+            job = dequeue(mut loader.schedule.delayed)
+            if job.is_none() { job = dequeue(mut loader.schedule.pictures) }
+            if job.is_none() {
+                loader.complete = true
+                return .None
+            }
+        }
+        if job is .Some(next) {
+            let request = next.demand.clone()
+            assert request.slot < loader.schedule.count
+            assert next.node < loader.state.doc.nodes.len()
+            loader.schedule.active = move job
+            return .Some(move request)
+        }
+        let offset = loader.state.bytes
+        assert offset <= source.len
+        consume(mut loader.state, source[offset..], mut loader.schedule, true)?
+        assert loader.state.bytes >= offset
+        if loader.schedule.block.is_none() &&
+            (loader.state.bytes == source.len || loader.state.truncated) {
+            close(mut loader.state)?
+        }
+    }
+    .None
+}
+
+/// Each response must match the suspended request. Late deliveries cannot advance parsing.
+pub fn respond(mut loader: Loader, slot: u64, ok: bool, body: [u8]) -> bool fails { Problem } {
+    let .Some(active) = loader.schedule.active else { return false }
+    if active.demand.slot != slot { return false }
+    let node = active.node
+    let kind = active.demand.kind
+    loader.schedule.active = .None
+    if !ok || body.len > resources.BODY_BYTES_MAX || body.len > loader.remaining {
+        resource_error(mut loader.state, node)
+        return true
+    }
+    loader.remaining -= body.len
+    assert loader.remaining <= resources.DOCUMENT_BYTES_MAX
+    assert node < loader.state.doc.nodes.len()
+    if kind == .Image { return true }
+    let source = std.text.from_utf8_lossy(body)
+    try {
+        if kind == .Style { accept(mut loader.state, .Style { source })? }
+        else if !loader.state.loaded && !dom.has_attribute(loader.state.doc, node, "async") {
+            parser_script(mut loader.state, source)?
+        } else { execute(mut loader.state, source)? }
+    } catch {
+        bindings.Rejected { reason } => fail Problem { reason }
+        _ => ?
+    }
+    let _ = dispatch_element(mut loader.state, node, "load") ?? false
+    true
+}
+
+/// The loaded page can only move out once all owned continuations have drained.
+pub fn loaded(move loader: Loader) -> Page fails { Problem } {
+    if !loader.complete { fail Problem { reason: "unsettled document" } }
+    assert loader.state.loaded
+    assert loader.schedule.active.is_none()
+    loader.state
+}
+
+/// DOM b86566b9 dispatch: pick the activation target before listeners, then honor
+/// cancellation and read the possibly mutated href after dispatch.
+pub fn click_href(mut state: Page, x: u64, y: u64) -> Option<str> fails { Problem } {
+    if x >= state.options.width || y >= state.options.height { return .None }
+    synchronize(mut state)?
+    let target = hit(state.viewport, x, y.saturating_add(state.viewport.y)) ?? return .None
+    let link: Option<u64> = .None
+    for id in dom.event_path(state.doc, target) {
+        if state.doc.nodes[id].tag == "a" && dom.attribute(state.doc, id, "href").is_some() {
+            link = .Some(id)
+        }
+    }
+    assert state.doc.nodes[target].connected
+    state.failed = true
+    let allowed = dispatch_element(mut state, target, "click")?
+    state.failed = false
+    if !allowed { return .None }
+    let anchor = link ?? return .None
+    assert anchor < state.doc.nodes.len()
+    let value = dom.attribute(state.doc, anchor, "href") ?? return .None
+    .Some(std.utf16.utf16_to_utf8_lossy(value))
+}
+
+/// Event slots may be reused after collection. Take cancellation directly from dispatch.
+priv fn dispatch_element(mut state: Page, target: u64, kind: str) -> bool fails { Problem } {
+    assert state.dispatches.is_empty()
+    let click = kind == "click"
+    let event = bindings.Event { kind: kind.clone(), bubbles: click, cancelable: click }
+    try {
+        let index = bindings.create_event(mut state.platform, event)?
+        begin_dispatch(mut state, target, index)?
+        assert state.platform.events[index].active
+        // Ends: every invocation consumes a listener from the bounded dispatch path.
+        while listener(mut state)? { checkpoint(mut state)? }
+        let allowed = end_dispatch(mut state)?
+        assert state.dispatches.is_empty()
+        assert !state.platform.events[index].active
+        if state.platform.events.len() >= 512 { collect(mut state)? }
+        allowed
+    } catch {
+        bindings.Rejected { reason } => fail Problem { reason }
+        _ => ?
+    }
+}
+
+test "repeated canceled link activations never assume the event slot is fresh" {
+    let style = "<style>a{display:block;width:80px;height:60px}</style>"
+    let js = "document.getElementById('a').addEventListener('click',e=>e.preventDefault())"
+    let html = "$style<a id=a href='b.html'>next</a><script>$js</script>"
+    let doc = load(html, Options { width: 120, height: 80 })?
+    for _ in 0..4 { assert click_href(mut doc, 30, 30)?.is_none() }
+}
+
+test "styles block parser scripts, async wins over defer, stale delivery cannot resume" {
+    let input = "<title>start</title><link rel=stylesheet href='a.css'>"
+    input.push("<script>document.title='inline'</script>")
+    input.push("<script defer src='d.js'></script><script defer async src='a.js'></script>")
+    input.push("<script src='b.js'></script><div id='tail'></div>")
+    let l = loader(Options {})?
+    let first = demand(mut l, input)? ?? fail Problem { reason: "sheet" }
+    assert first.reference == "a.css"
+    assert title(l.state) == "start"
+    assert !respond(mut l, 900, true, "bad")?
+    assert respond(mut l, first.slot, true, "body{color:red}")?
+    let asap = demand(mut l, input)? ?? fail Problem { reason: "async" }
+    assert title(l.state) == "inline"
+    assert asap.reference == "a.js"
+    assert !respond(mut l, first.slot, false, [])?
+    assert respond(mut l, asap.slot, true, "document.title+='A'")?
+    let block = demand(mut l, input)? ?? fail Problem { reason: "blocking" }
+    assert block.reference == "b.js"
+    assert !l.state.loaded
+    assert respond(mut l, block.slot, false, [])?
+    let last = demand(mut l, input)? ?? fail Problem { reason: "defer" }
+    assert last.reference == "d.js"
+    assert l.state.loaded
+    assert respond(mut l, last.slot, true, "document.title+='D'")?
+    assert demand(mut l, input)?.is_none()
+    assert title(l.state) == "inlineAD"
+    assert l.state.trace.contains("unavailable")
+}

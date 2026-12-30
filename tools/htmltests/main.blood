@@ -1,0 +1,290 @@
+/// Compare the streaming parser with WPT html/syntax/parsing/resources.
+namespace htmltests
+
+priv const BASELINE: str = "tools/htmltests/baseline.md"
+
+/// Sort names as DOMStrings, including supplementary characters before high BMP values.
+priv fn earlier(a: str, b: str) -> bool {
+    let x = std.utf16.utf8_to_utf16(a)
+    let y = std.utf16.utf8_to_utf16(b)
+    for i in 0..std.num.min(x.len(), y.len()) {
+        if x[i] != y[i] { return x[i] < y[i] }
+    }
+    x.len() < y.len()
+}
+
+/// WPT sorts the namespace-prefixed display names, not qualified DOM names.
+priv fn display_name(attr: dom.Attribute) -> str {
+    if attr.ns == .None { return attr.name.clone() }
+    if attr.name == "xmlns" { return "xmlns xmlns" }
+    attr.name.replace(":", " ")
+}
+
+/// Use positions so sorting never copies potentially large attribute values.
+priv fn attributes(mut out: str, attrs: Vec<dom.Attribute>, pad: str) {
+    let order: Vec<u64> = []
+    for i in 0..attrs.len() {
+        order.push(i)
+        let j = i
+        // Ends: move left through at most dom.ATTRIBUTES_MAX predecessors.
+        while j > 0 && earlier(display_name(attrs[i]), display_name(attrs[order[j - 1]])) {
+            let prev = order[j - 1]
+            order[j] = prev
+            j -= 1
+        }
+        order[j] = i
+    }
+    for i in order {
+        let attr = attrs[i]
+        let value = std.utf16.utf16_to_utf8_lossy(attr.value)
+        let key = display_name(attr)
+        out.push("\n$pad  $key=\"$value\"")
+    }
+}
+
+/// Compare raw lines, without trimming whitespace, escaping newlines or recursing.
+priv fn equal_tree(doc: dom.Document, expected: str, root: Option<u64>) -> bool {
+    let depths = Vec.filled(doc.nodes.len(), 0u64)
+    let out = ""
+    let ids = if root is .Some(r) { dom.subtree(doc, r) } else { dom.preorder(doc) }
+    let stack: Vec<u64> = []
+    for i in 0..ids.len() { stack.push(ids[ids.len() - 1 - i]) }
+    for _ in 0..doc.nodes.len() {
+        let id = stack.pop() ?? break
+        if root == .Some(id) { continue }
+        let node = doc.nodes[id]
+        if node.parent is .Some(p) {
+            let depth = if root == .Some(p) { 0u64 } else { depths[p] + 1 }
+            depths[id] = depth
+        }
+        let pad = "| "
+        for _ in 0..depths[id] { pad.push("  ") }
+        if !out.is_empty() { out.push("\n") }
+        let text = dom.data(doc, id)
+        if node.tag == "#fragment" { out.push("${pad}content") }
+        else if node.tag == "#text" { out.push("$pad\"$text\"") }
+        else if node.tag == "#comment" { out.push("$pad<!-- $text -->") }
+        else if node.tag == "#pi" { out.push("$pad<?${dom.target(doc, id)} $text?>") }
+        else if node.tag == "#doctype" {
+            out.push("$pad<!DOCTYPE $text")
+            if !doc.public_id.is_empty() || !doc.system_id.is_empty() {
+                out.push(" \"${doc.public_id}\" \"${doc.system_id}\"")
+            }
+            out.push(">")
+        }
+        else {
+            let prefix = ""
+            if node.ns == .Svg { prefix = "svg " }
+            if node.ns == .Math { prefix = "math " }
+            out.push("$pad<$prefix${node.tag}>")
+            attributes(mut out, dom.attributes(doc, id), pad)
+            if doc.contents.lookup(id) is .Some(content) {
+                depths[content] = depths[id] + 1
+                let children = dom.subtree(doc, content)
+                for i in 0..children.len() { stack.push(children[children.len() - 1 - i]) }
+            }
+        }
+        if out.len() > expected.len() { return false }
+    }
+    out == expected
+}
+
+/// Replay executable inputs in the page engine so parser pauses see real DOM mutations.
+priv fn matches(input: str, expected: str, enabled: bool) -> bool {
+    let p = web_html.parser()
+    p.scripting = enabled
+    let doc = dom.document()
+    for b in std.bytes.of_str(input) {
+        let event = web_html.push(mut p, mut doc, b) ?? return false
+        if event is .External { .. } { return false }
+        if event is .Script { .. } {
+            let state = page.load(input, page.Options {}) ?? return false
+            return equal_tree(page.parsed(move state), expected, .None)
+        }
+    }
+    web_html.finish(mut p, mut doc) ?? return false
+    equal_tree(doc, expected, .None)
+}
+
+/// Compare children of the temporary root, excluding the context itself.
+priv fn compare(context: str, input: str, expected: str, enabled: bool) -> bool {
+    if context.is_empty() { return matches(input, expected, enabled) }
+    let doc = dom.document()
+    let id = web_html.fragment(mut doc, context, input, enabled) ?? return false
+    equal_tree(doc, expected, .Some(id))
+}
+
+@derive(Copy)
+priv struct Counts { passed: u64 = 0, total: u64 = 0, runs: u64 = 0, won: u64 = 0 }
+
+/// WPT 268d47fe resources/README.md. Preserve every LF inside data and tree sections.
+priv fn cases(name: str, text: str, mut rows: str) -> Counts fails { std.Malformed } {
+    let result = Counts {}
+    let digest = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(text)))
+    rows.push("$name $digest\n")
+    let lines = text.split("\n")
+    let i: u64 = 0
+    // Ends: consume at least one line per iteration, including empty sections.
+    while i < lines.len() {
+        if lines[i] == "" {
+            i += 1
+            continue
+        }
+        if lines[i] == "#description" {
+            // Ends: scan to the required data heading or EOF.
+            while i < lines.len() && lines[i] != "#data" { i += 1 }
+        }
+        if i == lines.len() || lines[i] != "#data" { fail std.Malformed { at: i } }
+        i += 1
+        let data: Vec<str> = []
+        // Ends: one raw data line per step.
+        while i < lines.len() && lines[i] != "#errors" {
+            data.push(lines[i].clone())
+            i += 1
+        }
+        let context = ""
+        let on = true
+        let off = true
+        // Ends: ignore error descriptions until the required document heading.
+        while i < lines.len() && lines[i] != "#document" {
+            if lines[i] == "#document-fragment" {
+                context = lines.get(i + 1) ?? fail std.Malformed { at: i }
+            }
+            if lines[i] == "#script-off" { on = false }
+            if lines[i] == "#script-on" { off = false }
+            if lines[i] == "#data" { fail std.Malformed { at: i } }
+            i += 1
+        }
+        if i == lines.len() || (!on && !off) { fail std.Malformed { at: i } }
+        i += 1
+        let tree: Vec<str> = []
+        // Ends: blank lines may be part of a multiline text node.
+        while i < lines.len() && lines[i] != "#data" && lines[i] != "#description" {
+            tree.push(lines[i].clone())
+            i += 1
+        }
+        // Ends: drop one separator at a time. A quoted multiline value ends in a delimiter.
+        while !tree.is_empty() && tree[tree.len() - 1] == "" { tree.truncate(tree.len() - 1) }
+        result.total += 1
+        let passed = true
+        for enabled in [true, false] {
+            if (enabled && !on) || (!enabled && !off) { continue }
+            let ok = compare(context, std.text.join(data, "\n"),
+                std.text.join(tree, "\n"), enabled)
+            let mode = if enabled { "on" } else { "off" }
+            let verdict = if ok { "PASS" } else { "FAIL" }
+            rows.push("$name:${result.total}:$mode $verdict\n")
+            result.runs += 1
+            if ok { result.won += 1 } else { passed = false }
+        }
+        if passed { result.passed += 1 }
+    }
+    if result.total == 0 { fail std.Malformed { at: i } }
+    result
+}
+
+/// Accept improvements, reject changes to corpus bytes, identities or any previous pass.
+priv fn retained(old: str, now: str) -> bool {
+    let a = old.split("\n")
+    let b = now.split("\n")
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] && (!a[i].ends_with(" FAIL") ||
+            a[i].replace(" FAIL", " PASS") != b[i]) { return false }
+    }
+    true
+}
+
+/// Bound each regular file and reject truncated inventories instead of skipping failures.
+priv fn read(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let stat = std.sys.Fs.lstat(path)?
+    if stat.kind != .File || stat.len > 2097152 { fail std.sys.io(.Invalid, path) }
+    std.sys.Fs.read_text(path)?
+}
+
+/// Explicit baseline writes only; default to read-only regression checking.
+priv fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails {
+    std.sys.IoError, std.Malformed
+} {
+    let root = "references/src/wpt/html/syntax/parsing/resources"
+    if !args.is_empty() && args[0] == "--apis" { return api_suite(args)? }
+    let record = false
+    let list = false
+    for arg in args {
+        if arg == "--measure" { return measure()? }
+        if arg == "--record" { record = true }
+        else if arg == "--list" { list = true }
+        else if arg == "--check" { record = false }
+        else if arg.starts_with("-") { fail std.Malformed { at: 0 } }
+        else { root = arg.clone() }
+    }
+    let names = [e.name.clone() for e in std.sys.Fs.list(root)? if e.name.ends_with(".dat")]
+    if names.is_empty() || names.len() > 256 { fail std.Malformed { at: 0 } }
+    names.sort()
+    let rows = "```text\n"
+    let sum = Counts {}
+    for name in names {
+        let n = cases(name, read("$root/$name")?, mut rows)?
+        if rows.len() > 2097148 { fail std.Malformed { at: rows.len() } }
+        std.sys.Stdio.write_out("$name ${n.passed}/${n.total} cases ${n.won}/${n.runs} runs\n")?
+        sum.passed += n.passed
+        sum.total += n.total
+        sum.won += n.won
+        sum.runs += n.runs
+    }
+    rows.push("```\n")
+    if list { std.sys.Stdio.write_out(rows)? }
+    std.sys.Stdio.write_out("total ${sum.passed}/${sum.total} cases ${sum.won}/${sum.runs} runs\n")?
+    if record { std.sys.write_text(BASELINE, rows)? }
+    else if !retained(read(BASELINE)?, rows) {
+        std.sys.Stdio.eprintln("tree regression or corpus change")
+        return 1
+    }
+    0
+}
+
+/// Distinguish broken infrastructure from lost passes.
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try { run(std.os.args())? } catch {
+            std.sys.IoError { path, .. } => {
+                std.sys.Stdio.eprintln("I/O error: $path")
+                2
+            }
+            std.Malformed { at } => {
+                std.sys.Stdio.eprintln("malformed input at $at")
+                2
+            }
+        }
+    }
+}
+
+test "regression checks require the same identities and every previous pass" {
+    assert !retained("a PASS\n", "a FAIL\n")
+    assert !retained("a FAIL\n", "b PASS\n")
+    assert !retained("a FAIL\n", "")
+    assert retained("a FAIL\n", "a PASS\n")
+}
+
+test "dat preserves multiline data, counts both modes and compares fragment children" {
+    let s = "#description\nmultiline\n#data\n<p>A\n\nB \n#errors\n#new-errors\n"
+    s.push("#document\n| <html>\n|   <head>\n|   <body>\n|     <p>\n|       \"A\n\nB \"\n\n")
+    s.push("#data\n<p>\n#errors\n#document-fragment\ndiv\n#script-on\n#document\n| <p>\n")
+    let rows = ""
+    let count = cases("sample.dat", s, mut rows)?
+    assert count.total == 2
+    assert count.passed == 2
+    assert count.runs == 3
+    assert count.won == 3
+    assert rows.ends_with("sample.dat:2:on PASS\n")
+    assert !compare("div", "<p>", "| <b>", true)
+}
+
+test "wrong text and indentation fail independently of attribute order" {
+    let source = "<p z=2 a=1>x"
+    let root = "| <html>\n|   <head>\n|   <body>\n|     <p>\n"
+    let tree = "${root}|       a=\"1\"\n|       z=\"2\"\n|       \"x\""
+    assert matches(source, tree, true)
+    assert !matches(source, tree.replace("x", "y"), true)
+    assert !matches(source, tree.replace("     <p>", "   <p>"), true)
+}

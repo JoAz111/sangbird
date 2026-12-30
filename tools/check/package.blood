@@ -1,0 +1,7 @@
+/// Holds the repository to its own rules, which are in `rules.blood`.
+Package {
+    name: "check"
+    version: "0.0.1"
+    entry: "check.main"
+    caps: [.Env, .Fs, .Process, .Stdio]
+}

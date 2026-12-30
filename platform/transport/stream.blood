@@ -1,0 +1,93 @@
+/// One owner per connection. Only close consumes the handle.
+namespace transport
+
+pub linear struct Stream {
+    priv token: u64
+    priv secure: bool
+    priv alpn: str
+    priv ready: Option<Ready> = .None
+    priv stopped: Option<Failure> = .None
+    priv sent_end: bool = false
+    priv received_end: bool = false
+}
+
+/// Keep the original terminal reason even if the provider subsequently reports cancellation.
+priv fn stop(mut s: Stream, reason: Failure) -> Failure needs { Backend } {
+    if reason != .Busy && s.stopped.is_none() {
+        s.stopped = .Some(reason)
+        Backend.abort(s.token)
+    }
+    reason
+}
+
+/// Reject an inconsistent completion before releasing any application data.
+priv fn consistent(s: Stream, ready: Ready) -> bool {
+    match ready {
+        .Plain => !s.secure
+        .Secure(peer) => s.secure && peer.certificate.len() <= 1024
+            && !peer.certificate.is_empty() && offered(s.alpn, peer.alpn)
+    }
+}
+
+/// Match negotiated ALPN against complete identifiers in the caller's ordered offer.
+priv fn offered(list: str, selected: str) -> bool {
+    if selected.is_empty() { return true }
+    for token in list.split(",") { if token == selected { return true } }
+    false
+}
+
+/// Only the provider's authenticated ready completion can unlock secure streams.
+pub fn poll(mut s: Stream) -> Ready needs { Backend } fails { Failure } {
+    if s.stopped is .Some(reason) { fail reason }
+    if s.ready is .Some(info) { return info.clone() }
+    let info = match try Backend.poll(s.token) {
+        .Ok(peer) => peer
+        .Err(reason) => { fail stop(mut s, reason) }
+    }
+    if !consistent(s, info) { fail stop(mut s, .Handshake) }
+    s.ready = .Some(info.clone())
+    info
+}
+
+/// A single receive credit limits retained input; an empty chunk is never EOF.
+pub fn read(mut s: Stream, maximum: u64) -> Input needs { Backend } fails { Failure } {
+    if maximum == 0 || maximum > CHUNK_BYTES_MAX { fail .Limit }
+    let _ = poll(mut s)?
+    if s.received_end { return .End }
+    match try Backend.receive(s.token, maximum) {
+        .Err(reason) => { fail stop(mut s, reason) }
+        .Ok(.End) => {
+            s.received_end = true
+            .End
+        }
+        .Ok(.Bytes(data)) => {
+            if data.is_empty() || data.len() > maximum { fail stop(mut s, .Io) }
+            .Bytes(data)
+        }
+    }
+}
+
+/// Do not enqueue early writes, even when a backend could buffer them.
+pub fn write(mut s: Stream, bytes: [u8]) needs { Backend } fails { Failure } {
+    if bytes.len == 0 || bytes.len > CHUNK_BYTES_MAX { fail .Limit }
+    let _ = poll(mut s)?
+    if s.sent_end { fail .Closed }
+    if (try Backend.send(s.token, bytes)) is .Err(reason) { fail stop(mut s, reason) }
+}
+
+/// Finish the send direction exactly once; reads remain available.
+pub fn half_close(mut s: Stream) needs { Backend } fails { Failure } {
+    let _ = poll(mut s)?
+    if s.sent_end { return }
+    if (try Backend.finish(s.token)) is .Err(reason) { fail stop(mut s, reason) }
+    s.sent_end = true
+}
+
+pub fn cancel(mut s: Stream) needs { Backend } {
+    let _ = stop(mut s, .Cancelled)
+}
+
+pub fn close(move s: Stream) needs { Backend } {
+    let Stream { token, .. } = move s
+    Backend.release(token)
+}

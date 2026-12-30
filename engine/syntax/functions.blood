@@ -1,0 +1,230 @@
+/// ECMA-262 §15. Parameters and bodies use different await/yield and declaration contexts.
+namespace syntax
+
+/// Distinguish expression names from outer declarations and record function flags.
+priv fn function(mut p: Parser, declared: bool, arrow: bool, async_fn: bool, anon: bool)
+    fails { Error } {
+    assert !arrow || !declared
+    assert !anon || declared
+    let start = stamp(p)
+    let mark = p.values.len()
+    let flags: u64 = if declared { DECLARED } else { 0 }
+    if async_fn {
+        need(mut p, .KAsync)?
+        flags |= ASYNC
+    }
+    if !arrow {
+        need(mut p, .KFunction)?
+        if eat(mut p, .Mul) { flags |= GENERATOR }
+        if here(p) != .LParen || (declared && !anon) {
+            let ctx = p.ctx
+            if !declared {
+                p.ctx.generator = flags & GENERATOR != 0
+                p.ctx.async_fn = async_fn
+                p.ctx.static_await = false
+                p.ctx.field = false
+            }
+            name(mut p, true)?
+            p.ctx = ctx
+        }
+    }
+    let kind: Kind = if arrow { .Arrow } else { .Function }
+    let begin = start.at.to_u64()
+    p.jobs.push(.Wrap { kind, mark, token: start, begin, flags })
+    parameters(mut p, flags, arrow)?
+}
+
+/// Save the enclosing context and install the parameter grammar for this function.
+priv fn parameters(mut p: Parser, flags: u64, arrow: bool) fails { Error } {
+    assert !arrow || flags & (METHOD | GENERATOR) == 0
+    assert p.ctx.label_base <= p.labels.len()
+    let old = p.ctx
+    let paren = here(p) == .LParen
+    if !paren && !arrow { fail error(p, "parameters") }
+    let strict = old.strict
+    p.ctx = Context {
+        strict, function: true, params: true, static_await: arrow && old.static_await,
+        generator: flags & GENERATOR != 0 || (arrow && old.generator),
+        async_fn: flags & ASYNC != 0 || (arrow && old.async_fn), label_base: p.labels.len(),
+        method: if arrow { old.method } else { flags & METHOD != 0 },
+        super_call: if arrow { old.super_call } else { old.derived && flags & CONSTRUCTOR != 0 },
+        new_target: !arrow || old.new_target, field: arrow && old.field,
+    }
+    p.jobs.push(.Restore { ctx: old })
+    p.jobs.push(.FunctionBody { arrow, flags })
+    wrap(mut p, .Parameters, false, flags)
+    if paren {
+        advance(mut p)
+        p.jobs.push(.Items { kind: .Parameters, after: false })
+    } else { name(mut p, true)? }
+}
+
+/// Leave parameter grammar and schedule a block or concise arrow body.
+priv fn body(mut p: Parser, arrow: bool, flags: u64) fails { Error } {
+    assert p.ctx.params
+    assert p.ctx.function
+    assert p.ctx.loops == 0
+    assert p.ctx.switches == 0
+    p.ctx.static_await = false
+    p.ctx.params = false
+    p.ctx.async_fn = flags & ASYNC != 0
+    p.ctx.generator = flags & GENERATOR != 0
+    if arrow {
+        if token(p, p.i).newline { fail error(p, "arrow newline") }
+        need(mut p, .Arrow)?
+    }
+    if arrow && here(p) != .LBrace { p.jobs.push(.Expr { rank: 2, no_in: false }) }
+    else {
+        let params = p.values[p.values.len() - 1]
+        wrap(mut p, .Block, false, 0)
+        need(mut p, .LBrace)?
+        p.block_depth += 1
+        directives(mut p, params)?
+        p.jobs.push(.Statements { root: false })
+    }
+}
+
+/// Apply strict mode through heritage and class elements.
+priv fn class_start(mut p: Parser, declared: bool, anon: bool) fails { Error } {
+    assert !anon || declared
+    assert p.i <= p.source.len()
+    let ctx = p.ctx
+    p.ctx.strict = true
+    p.jobs.push(.Restore { ctx })
+    wrap(mut p, .Class, false, if declared { DECLARED } else { 0 })
+    need(mut p, .KClass)?
+    if (declared && !anon) || (here(p) != .LBrace && here(p) != .KExtends) { name(mut p, true)? }
+    else { empty(mut p) }
+    p.jobs.push(.ClassBody)
+    p.ctx.derived = eat(mut p, .KExtends)
+    if p.ctx.derived { p.jobs.push(.Expr { rank: 18, no_in: false }) }
+    else { empty(mut p) }
+}
+
+/// Begin a class element list under the previously installed strict context.
+priv fn class_body(mut p: Parser) fails { Error } {
+    assert p.ctx.strict
+    assert p.values.len() >= 2
+    need(mut p, .LBrace)?
+    p.jobs.push(.Items { kind: .Class, after: false })
+}
+
+priv const DIRECTIVE: u64 = 16384
+priv const METHOD: u64 = 8192
+
+/// Arrays may have elisions. Calls and parameters require an expression between separators.
+priv fn items(mut p: Parser, kind: Kind, after: bool) fails { Error } {
+    assert !after || !p.values.is_empty()
+    assert !after || kind != .Class
+    let end: Code = match kind { .Array => .RBracket, .Object | .Class => .RBrace, _ => .RParen }
+    if eat(mut p, end) { return }
+    if kind == .Class {
+        p.jobs.push(.Items { kind, after: false })
+        if eat(mut p, .Semi) { return }
+        return property(mut p, kind)?
+    }
+    if after {
+        need(mut p, .Comma)?
+        if eat(mut p, end) { return }
+    }
+    if kind == .Array && here(p) == .Comma {
+        leaf(mut p, .Hole)?
+        p.jobs.push(.Items { kind, after: false })
+        return
+    }
+    p.jobs.push(.Items { kind, after: true })
+    if here(p) == .Spread {
+        if kind == .DynamicImport { fail error(p, "import spread") }
+        wrap(mut p, .Spread, false, 0)
+        advance(mut p)
+    } else if kind == .Object { return property(mut p, kind)? }
+    p.jobs.push(.Expr { rank: 2, no_in: false })
+}
+
+/// Consume a literal key or schedule a computed key expression.
+priv fn key(mut p: Parser, class: bool) fails { Error } {
+    assert !class || p.ctx.strict
+    let k = token(p, p.i).kind
+    if here(p) == .LBracket {
+        wrap(mut p, .Computed, false, 0)
+        advance(mut p)
+        p.jobs.push(.Square)
+        p.jobs.push(.Expr { rank: 2, no_in: false })
+    } else if k == .Private && class { leaf(mut p, .Private)? }
+    else if k is .Word | .String | .Number | .BigInt { leaf(mut p, .Key)? }
+    else { fail error(p, "property key") }
+}
+
+/// Recognize method modifiers, fields and shorthand properties.
+priv fn property(mut p: Parser, kind: Kind) fails { Error } {
+    assert kind is .Object | .Class
+    assert kind != .Class || p.ctx.strict
+    let class = kind == .Class
+    let start = stamp(p)
+    let flags: u64 = 0
+    let next = word(p, p.i + 1)
+    if class && here(p) == .KStatic && !token(p, p.i).escaped && next != .LParen
+        && next != .Assign && next != .Semi && next != .RBrace {
+        flags |= STATIC
+        if next == .LBrace {
+            wrap(mut p, .StaticBlock, false, flags)
+            advance(mut p)
+            p.jobs.push(.Restore { ctx: p.ctx })
+            p.ctx = Context {
+                strict: true, field: true, static_await: true, method: true,
+                new_target: true, label_base: p.labels.len(),
+            }
+            p.jobs.push(.Block)
+            return
+        }
+        advance(mut p)
+    }
+    let after = word(p, p.i + 1)
+    if after != .LParen && after != .Comma && after != .RBrace && after != .Colon
+        && after != .Assign
+        && after != .Semi && !token(p, p.i).escaped {
+        let prefix: u64 = match here(p) {
+            .KAsync => if token(p, p.i + 1).newline { 0 } else { ASYNC }
+            .KGet => GETTER
+            .KSet => SETTER
+            _ => 0
+        }
+        if prefix != 0 {
+            flags |= prefix
+            advance(mut p)
+        }
+    }
+    if eat(mut p, .Mul) { flags |= GENERATOR }
+    let cooked = token(p, p.i).cooked
+    let ctor = here(p) == .KConstructor || p.tree.names[cooked] == "constructor"
+    if class && flags & STATIC == 0 && ctor { flags |= CONSTRUCTOR }
+    if !class && here(p) != .LBracket && word(p, p.i + 1) != .Colon && word(p, p.i + 1) != .LParen {
+        if flags != 0 || token(p, p.i).kind != .Word { fail error(p, "shorthand") }
+        wrap(mut p, .Property, false, SHORTHAND)
+        p.jobs.push(.Expr { rank: 2, no_in: false })
+    } else {
+        p.jobs.push(.AfterKey { class, flags, start })
+        key(mut p, class)?
+    }
+}
+
+/// Decide between method, field and property only after reducing the possibly computed key.
+priv fn after_key(mut p: Parser, class: bool, flags: u64, start: Stamp) fails { Error } {
+    assert top(p).kind is .Key | .Private | .Computed
+    assert start.index.to_u64() < p.i
+    let method = here(p) == .LParen
+    if !method && flags & (ASYNC | GETTER | SETTER | GENERATOR) != 0 {
+        fail error(p, "method parameters")
+    }
+    let kind: Kind = if method { .Method } else if class { .Field } else { .Property }
+    let begin = start.at.to_u64()
+    p.jobs.push(.Wrap { kind, mark: p.values.len() - 1, token: start, begin, flags })
+    if kind == .Method { return parameters(mut p, flags | METHOD, false)? }
+    if kind == .Field {
+        p.jobs.push(.Asi)
+        if !eat(mut p, .Assign) { return }
+        p.jobs.push(.Restore { ctx: p.ctx })
+        p.ctx = Context { strict: true, field: true, method: true, new_target: true }
+    } else { need(mut p, .Colon)? }
+    p.jobs.push(.Expr { rank: 2, no_in: false })
+}

@@ -1,0 +1,57 @@
+/// Close expectations adapted from Skia 721a284b tests/PathTest.cpp (Google 2011; NOTICE).
+namespace graphics
+
+test "half pixel triangle closes implicitly" {
+    let path = Path {}
+    path.begin(Point {})
+    path.line(Point { x: 1.0 })
+    path.line(Point { y: 1.0 })
+    let mask = raster(path, 1, 1, .Nonzero)
+    assert mask.alpha[0] == 128
+}
+
+test "close resets relative conic origin" {
+    let path = Path {}
+    path.begin(Point {})
+    path.line(Point { y: 100.0 })
+    path.line(Point { x: 100.0, y: 100.0 })
+    path.close()
+    let p = path.nodes[3].at
+    path.conic(Point { x: p.x+50.0, y: p.y+50.0 }, Point { x: p.x+85.0, y: p.y+85.0 }, 2.0)
+    let end = path.nodes[path.nodes.len()-1].at
+    assert end.x == 85.0
+    assert end.y == 85.0
+}
+
+test "sampled ellipse under scale and clip" (seed: u64, mut t: std.Tape) {
+    let r = t.uint_span(4, 15).to_f64()/16.0
+    let path = Path { matrix: Matrix { a: 0.5 } }
+    path.arc(Point {}, Point { x: r*2.0, y: r }, 0.0, 6.283185307179586, true)
+    let mask = raster(path, 2, 1, .Nonzero)
+    let count = 0u64
+    for y in 0..128 {
+        for x in 0..128 {
+            let a = x.to_f64()+0.5
+            let b = y.to_f64()+0.5
+            if a*a+b*b < r*r*16384.0 { count += 1 }
+        }
+    }
+    assert (mask.alpha[0].to_f64()-count.to_f64()*255.0/16384.0).abs() < 5.0
+    assert intersect(mut mask, raster(path, 2, 1, .EvenOdd))
+    clip_rect(mut mask, 1, 0, 2, 1)
+    assert mask.alpha[0] == 0
+}
+
+test "broken parity as winding is detected by duplicate contours" {
+    let path = Path {}
+    for i in 0..2 {
+        path.begin(Point {})
+        path.line(Point { x: 2.0 })
+        path.line(Point { y: 2.0 })
+    }
+    let broken = raster(path, 1, 1, .EvenOdd)
+    assert broken.alpha[0] == 0
+    assert raster(path, 1, 1, .Nonzero).alpha[0] == 255
+    path.line(Point { x: 1e200 })
+    assert raster(path, 1, 1, .Nonzero).alpha.is_empty()
+}

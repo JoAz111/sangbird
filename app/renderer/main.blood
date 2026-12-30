@@ -1,0 +1,141 @@
+/// One document per process. The browser owns the write end of the command pipe.
+namespace renderer
+
+/// Read exactly one record, preserving the next command for the next transition.
+priv fn packet() -> std.bytes.Bytes needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let data = std.bytes.Bytes.new()
+    let end: u64 = 8
+    // Ends: each read advances toward the header or bounded body, or encounters EOF.
+    while data.len() < end {
+        if std.sys.Stdio.read_in_max(mut data, end - data.len())? == 0 {
+            fail std.sys.io(.BrokenPipe, "command")
+        }
+        if data.len() == 8 {
+            end = 8 + std.bytes.load_u32_be(data, 4).to_u64()
+            if end < 32 || end > channel.PACKET_BYTES_MAX {
+                fail std.sys.io(.Invalid, "size")
+            }
+        }
+    }
+    data
+}
+
+/// Retain the realm between events. A second load needs a fresh process.
+priv fn update(mut doc: page.Page, command: channel.Message) -> Option<str> fails { page.Problem } {
+    match command {
+        .Resize { width, height } => page.resize(mut doc, width, height)?
+        .Input { x, y } => return page.click_href(mut doc, x, y)?
+        .Scroll(delta) => { let _ = page.scroll_by(mut doc, delta)? }
+        .Tick(ms) => { let _ = page.tick(mut doc, ms)? }
+        _ => fail page.Problem { reason: "unexpected command" }
+    }
+    .None
+}
+
+/// Issue one numbered demand at a time. Parser order can differ from discovery order.
+priv fn load(html: [u8], size: page.Options, mut route: channel.Route, mut reply: channel.Route,
+    mut assets: Vec<resources.Asset>) -> page.Page needs { std.sys.Stdio }
+    fails { std.sys.IoError, page.Problem } {
+    let loader = page.loader(size)?
+    for i in 0..resources.REQUESTS_MAX + 1 {
+        let .Some(d) = page.demand(mut loader, html)? else { break }
+        let event = channel.Message.Resource {
+            request: i + 1, url: d.reference.clone(), kind: d.kind
+        }
+        let wire = channel.encode(reply, event) ?? fail std.sys.io(.Invalid, "request")
+        std.sys.Stdio.write_out(wire)?
+        reply.next += 1
+        let data = packet()?
+        let answer = channel.receive(mut route, data, .Commands)
+        let .Some(.Answer { request, accepted, bytes }) = answer
+            else { fail std.sys.io(.Invalid, "answer") }
+        if request != i + 1 || !page.respond(mut loader, d.slot, accepted, bytes)? {
+            fail std.sys.io(.Invalid, "slot")
+        }
+        if accepted && d.kind == .Image {
+            let body = std.bytes.Bytes.from_vec(move bytes)
+            assets.push(resources.Asset { url: d.reference.clone(), bytes: body })
+        }
+    }
+    page.loaded(move loader)?
+}
+
+/// The original DOM reference indexes already approved bytes; decoding stays confined.
+priv fn image(assets: Vec<resources.Asset>, url: str, remaining: u64) -> Option<display.ImageBlit> {
+    for item in assets {
+        if item.url != url { continue }
+        let decoded = images.decode_bytes(item.bytes, remaining / 4, resources.BODY_BYTES_MAX)
+            ?? return .None
+        return try images.to_blit(decoded, 0, 0, decoded.width, decoded.height)
+    }
+    images.embedded(url, remaining)
+}
+
+/// One reply per command; closing either pipe revokes this process.
+priv fn serve(view: Option<sandbox_macos.FontView>) needs { std.sys.Stdio, sandbox_macos.Darwin }
+    fails { std.sys.IoError, page.Problem } {
+    let catalog = if view is .Some(mapped) { directory(mapped)? } else { page.catalog([]) }
+    let raw = packet()?
+    let route = channel.Route {
+        renderer: std.bytes.load_u64_be(raw, 8), document: std.bytes.load_u64_be(raw, 16)
+    }
+    let reply = route
+    let .Some(.Load { width, height, html }) = channel.receive(mut route, raw, .Commands)
+        else { fail std.sys.io(.Invalid, "load") }
+    let assets: Vec<resources.Asset> = []
+    let doc = load(html, page.Options { width, height }, mut route, mut reply, mut assets)?
+    let link: Option<str> = .None
+    for _ in 1..1000001 {
+        if view is .Some(mapped) {
+            resolve(mut doc, catalog, mapped, mut route, mut reply)?
+        }
+        page.resolve_with(mut doc, { url, remaining => image(assets, url, remaining) })
+        let title = page.title(doc)
+        if title.len() > 1024 { title = "" }
+        if link is .Some(url) && url.len() > 4096 { link = .None }
+        let event = channel.Message.Paint {
+            frame: page.frame(mut doc)?, title, link, deadline: page.deadline(doc) ?? std.u64.MAX
+        }
+        let wire = channel.encode(reply, event)
+            ?? fail std.sys.io(.Invalid, "frame")
+        std.sys.Stdio.write_out(wire)?
+        reply.next += 1
+        let data = packet()?
+        let command = channel.receive(mut route, data, .Commands)
+            ?? fail std.sys.io(.Invalid, "command")
+        if command is .Close || command is .Cancel {
+            let done = channel.encode(reply, .Exit(0)) ?? fail std.sys.io(.Invalid, "exit")
+            std.sys.Stdio.write_out(done)?
+            return
+        }
+        link = update(mut doc, command)?
+    }
+    fail std.sys.io(.Invalid, "command budget")
+}
+
+/// Exit without exposing guest data through diagnostics.
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.Unsafe } { provide { sandbox_macos.Host } {
+        try {
+            let args = std.os.args()
+            let view: Option<sandbox_macos.FontView> = if !args.is_empty() {
+                if args.len() != 2 || args[0] != "--font-map" { return 2 }
+                let fd = std.num.parse_i32(args[1]) ?? return 2
+                .Some(sandbox_macos.map_fonts(fd, channel.FONT_MAP_BYTES) ?? return 2)
+            } else { .None }
+            defer { if move view is .Some(m) { sandbox_macos.unmap_fonts(move m) } }
+            let status: u8 = match sandbox.Guard.enter(.PipesOnly) {
+                .Ready => 1
+                .Unsupported => 2
+                .Refused => 3
+            }
+            std.sys.Stdio.write_out([status])?
+            if status != 1 { return status }
+            serve(view)?
+            0
+        } catch {
+            page.Problem { .. } => 1
+            std.sys.IoError { .. } => 2
+        }
+    } }
+}

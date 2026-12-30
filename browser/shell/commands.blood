@@ -1,0 +1,133 @@
+/// Cra d0fc6914 CommandBarOpening, CommandBarRowWindow and PeekTrigger (MIT, see NOTICE.md).
+namespace shell
+
+@derive(Copy, Eq)
+pub enum Owner { NewTab, Address, Peek }
+@derive(Eq)
+pub struct Bar {
+    pub owner: Owner
+    pub query: str = ""
+    pub composing: bool = false
+    pub selected: u64 = 0
+    pub first: u64 = 0
+    pub revision: u64
+}
+@derive(Eq)
+pub enum Choice {
+    Shortcut { key: Key }
+    Action { action: session.Action }
+    Address { url: str }
+}
+pub struct Link {
+    pub url: str
+    pub shift: bool = false
+    pub new_tab: bool = false
+    pub shift_peek: bool = true
+    pub other_sites: bool = true
+    pub every_tab: bool = false
+}
+
+/// Shift-click takes precedence even when automatic cross-site Peek is disabled.
+pub fn opens_peek(link: Link, row: session.Item) -> bool {
+    if session.host(link.url).is_empty() { return false }
+    if link.shift { return link.shift_peek }
+    link.other_sites && (link.every_tab || row.kind != .Today)
+        && (link.new_tab || session.leaves_host(link.url, row.live_url))
+}
+
+/// Route ordinary Peek links inside the overlay; an explicit new tab belongs to the window.
+priv fn follow(mut view: State, snap: session.Snapshot, link: Link) -> Option<session.Action> {
+    if link.url.is_empty() || link.url.len() > 4096 { return .None }
+    let p = snap.space
+    let .Some(item) = p.selected else { return .None }
+    let .Some(i) = session.find(p, item) else { return .None }
+    assert p.items[i].loaded
+    assert p.items[i].kind != .Folder
+    if view.peek != .None {
+        if !link.new_tab || link.shift {
+            view.peek = .Some(link.url.clone())
+            return .None
+        }
+    } else if opens_peek(link, p.items[i]) {
+        view.peek = .Some(link.url.clone())
+        return .None
+    }
+    if link.new_tab {
+        return .Some(.Open {
+            kind: .Today, url: link.url.clone(), title: "", source: .Some(item), little: false
+        })
+    }
+    .Some(.Navigate { url: link.url.clone() })
+}
+
+/// The standalone shell has one space projection. Desktop adds profile and writer history.
+pub fn choices(bar: Bar, snap: session.Snapshot) -> Vec<Choice> {
+    if bar.revision != snap.revision { return [] }
+    let index = catalog(snap, 0)
+    let results = rank(index, bar.query)
+    assert results.len() <= 15
+    assert !bar.query.trim().is_empty() || results.len() <= 5
+    [row.choice.clone() for row in results]
+}
+
+/// Keep five rows visible; crossing the boundary scrolls one step and wrapping resets it.
+pub fn step(mut bar: Bar, count: u64, down: bool) {
+    if count == 0 || count > 15 { return }
+    if down {
+        bar.selected = (bar.selected % count + 1) % count
+    } else {
+        bar.selected = (bar.selected % count + count - 1) % count
+    }
+    if bar.selected < bar.first { bar.first = bar.selected }
+    if bar.selected >= bar.first + 5 { bar.first = bar.selected - 4 }
+    assert bar.selected < count
+    assert bar.first <= bar.selected
+    assert bar.selected - bar.first < 5
+}
+
+/// Cmd+T always opens the browser's bar. Cmd+L belongs to the frontmost page.
+priv fn open_bar(mut view: State, snap: session.Snapshot, edit: bool) {
+    let bar = Bar { owner: .NewTab, revision: snap.revision }
+    if edit {
+        if view.peek is .Some(url) {
+            bar.owner = .Peek
+            bar.query = url.clone()
+        } else if snap.space.selected is .Some(item) {
+            if session.find(snap.space, item) is .Some(i) {
+                bar.owner = .Address
+                bar.query = snap.space.items[i].live_url.clone()
+            }
+        }
+    }
+    assert bar.first == 0
+    assert !bar.composing
+    view.bar = .Some(bar)
+}
+
+/// Return while composing stays with the input method. Ignore stale result lists.
+priv fn submit(mut view: State, snap: session.Snapshot) -> Option<session.Action> {
+    let .Some(bar) = view.bar else { return .None }
+    if bar.composing { return .None }
+    let rows = choices(bar, snap)
+    if bar.selected >= rows.len() { return .None }
+    assert bar.revision == snap.revision
+    assert bar.selected < 15
+    let choice = rows[bar.selected]
+    let owner = bar.owner
+    view.bar = .None
+    match choice {
+        .Shortcut { key } => shortcut(mut view, snap, key)
+        .Action { action } => .Some(action.clone())
+        .Address { url } => {
+            if owner == .Peek {
+                view.peek = .Some(url.clone())
+                return .None
+            }
+            if owner == .Address { return .Some(.Navigate { url: url.clone() }) }
+            view.peek = .None
+            .Some(.Open {
+                kind: .Today, url: url.clone(), title: "", source: .None, little: false
+            })
+        }
+    }
+}

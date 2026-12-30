@@ -1,0 +1,126 @@
+/// Renderer-side font discovery. The only capability during resolution reads an opaque ID.
+namespace page
+
+pub service FontBytes {
+    fn fetch_face(id: u64) -> Option<Vec<u8>>
+}
+
+pub struct Catalog {
+    priv list: Vec<fonts.Description> = []
+    pub serif: str, pub sans: str, pub mono: str, pub interface_family: str
+    pub fallback: Vec<str>
+}
+
+/// Initialize host-selected generic mappings for a new catalog generation.
+pub fn catalog(fallback: Vec<str>) -> Catalog {
+    Catalog {
+        serif: "",sans: "",mono: "",interface_family: "",fallback: fallback.clone()
+    }
+}
+
+/// Decode bounded listing ranges without opening the complete collection.
+pub fn register(mut catalog: Catalog, id: u64, index: u64, names: [u8], os: [u8],
+    head: [u8], variable: bool) {
+    if catalog.list.len() >= 4096 || id == 0 || index >= 256 { return }
+    let d = fonts.describe_tables(names,os,head,variable,index,id) ?? return
+    assert d.id == id
+    assert d.index == index
+    catalog.list.push(d)
+    assert catalog.list.len() <= 4096
+}
+
+/// A named local test input substitutes for all generic families in an offline document.
+pub fn test_face(data: [u8]) -> Catalog fails { Problem } {
+    let d = fonts.describe(data,0,1) ?? fail Problem { reason: "test font" }
+    assert d.id == 1
+    assert d.index == 0
+    Catalog {
+        list: [d.clone()], serif: d.family.clone(), sans: d.family.clone(),
+        mono: d.family.clone(), interface_family: d.family.clone(), fallback: [d.family.clone()]
+    }
+}
+
+/// Resolve primary faces first, then request only fallback maps needed by missing clusters.
+priv fn demand_faces(mut book: fonts.Book, s: style.Computed, text: str)
+    needs { FontBytes } {
+    let list = layout.choices(mut book,s)
+    assert list.len() <= book.list.len()
+    if list.is_empty() { return }
+    if std.text.is_ascii(text) {
+        let primary = list[0].id
+        assert primary != 0
+        if !book.ids.contains(primary) && !book.refused.contains(primary)
+            && book.ids.len()+book.refused.len() < 32 {
+            let data = FontBytes.fetch_face(primary) ?? []
+            let _ = fonts.supply(mut book,primary,data)
+        }
+        if fonts.slot(book,primary) is .Some(k) && fonts.covers_ascii(book.faces[k]) {
+            return
+        }
+    }
+    let at = 0u64
+    // Ends: each iteration consumes a cluster. A refused ID is remembered for this page.
+    while at < text.len() {
+        let end = std.text.next_grapheme(text,at)
+        assert end <= text.len()
+        let cluster = if text.byte(at) < 32 { " " } else { text[at..end] }
+        for _ in 0..list.len() {
+            let id = 0u64
+            let _ = fonts.choose(book,list,cluster,mut id)
+            if id == 0 || book.ids.len()+book.refused.len() >= 32 { break }
+            let bytes = FontBytes.fetch_face(id) ?? []
+            let _ = fonts.supply(mut book,id,bytes)
+        }
+        assert end > at
+        at = end
+    }
+    assert at == text.len()
+}
+
+/// Called at the host boundary after loading and on document or stylesheet changes.
+pub fn resolve_fonts(mut state: Page, catalog: Catalog) needs { FontBytes } {
+    if state.font_revision == .Some((state.doc.revision,state.sheet_revision)) { return }
+    if state.book.list.is_empty() {
+        state.book.list = catalog.list.clone()
+        state.book.generic = fonts.Generics {
+            serif: catalog.serif.clone(), sans_serif: catalog.sans.clone(),
+            monospace: catalog.mono.clone(), system_family: catalog.interface_family.clone(),
+            fallback: catalog.fallback.clone()
+        }
+    }
+    let (doc,ids) = dom.snapshot_preorder(state.doc)
+    let styles = style.rebuild(doc,state.rules)
+    assert ids.len() == doc.nodes.len()
+    assert styles.len() == ids.len()
+    let hidden = Vec.filled(ids.len(),false)
+    for i in 0..ids.len() {
+        hidden[i] = styles[i].hidden || styles[i].display == "none"
+        let p = doc.nodes[i].parent ?? continue
+        assert p < i
+        if hidden[p] { hidden[i] = true }
+        if hidden[p] || doc.nodes[i].tag != "#text" { continue }
+        demand_faces(mut state.book,styles[p],dom.data(doc,i))
+        if p > 0 { demand_faces(mut state.book,styles[doc.nodes[p].parent ?? p]," ") }
+    }
+    state.font_revision = .Some((state.doc.revision,state.sheet_revision))
+    assert state.book.ids.len() == state.book.faces.len()
+    assert state.book.ids.len()+state.book.refused.len() <= 32
+    assert state.book.bytes <= 100663296
+    state.viewport.key = LayoutKey {}
+}
+
+/// A refusal stays on the bitmap path even when a catalog was supplied.
+priv layer NoBytes: FontBytes {
+    fn fetch_face(_id: u64) -> Option<Vec<u8>> { .None }
+}
+
+test "a failed face read leaves the page drawable" {
+    let doc = load("<body>Hello",Options { width: 160,height: 80 })?
+    let catalog = Catalog {
+        list: [fonts.Description { id: 1, family: "Test" }],
+        serif: "Test", sans: "", mono: "", interface_family: "", fallback: []
+    }
+    provide { NoBytes } { resolve_fonts(mut doc,catalog) }
+    assert doc.book.refused.len() == 1
+    assert frame(mut doc)?.text_runs[0].text == "Hello"
+}

@@ -1,0 +1,10 @@
+/// Deterministic desktop chrome.
+Package {
+    name: "shell"
+    version: "0.0.1"
+    caps: []
+    deps: [
+        Dep { name: "display", caps: [] }
+        Dep { name: "session", caps: [] }
+    ]
+}

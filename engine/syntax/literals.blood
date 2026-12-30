@@ -1,0 +1,176 @@
+/// ECMA-262 db75a09a §12.9. Preserve raw source ranges, including lone UTF-16 surrogates.
+namespace syntax
+
+/// Consume digits with separators only between digits.
+priv fn digits(s: [u16], mut i: u64, base: u32, separators: bool) -> bool {
+    let start = i
+    // Ends: each digit may consume one following separator.
+    while digit(unit(s, i)) < base {
+        i += 1
+        if separators && unit(s, i) == 95 {
+            i += 1
+            if digit(unit(s, i)) >= base { return false }
+        }
+    }
+    i > start
+}
+
+/// Scan a numeric literal and retain legacy and BigInt distinctions.
+priv fn number(s: [u16], mut i: u64, mut t: Token) fails { Error } {
+    assert i == t.at
+    assert t.kind == .Number
+    let bad = Error { at: i, reason: "number" }
+    let zero = unit(s, i) == 48
+    let next = unit(s, i + 1)
+    if zero && next == 95 { fail bad }
+    let base: u32 = if zero {
+        match next { 88 | 120 => 16, 66 | 98 => 2, 79 | 111 => 8, _ => 10 }
+    } else { 10 }
+    let integer = true
+    if base != 10 {
+        i += 2
+        if !digits(s, mut i, base, true) { fail bad }
+    } else {
+        t.legacy = zero && digit(next) < 10
+        let begin = i
+        let whole = digits(s, mut i, 10, !t.legacy)
+        if !whole && i != begin { fail bad }
+        let octal = t.legacy
+        if octal {
+            for j in begin..i { if digit(unit(s, j)) >= 8 { octal = false } }
+        }
+        if !octal && unit(s, i) == 46 {
+            i += 1
+            integer = false
+            if digit(unit(s, i)) < 10 && !digits(s, mut i, 10, true) { fail bad }
+        }
+        if !octal && (unit(s, i) == 69 || unit(s, i) == 101) {
+            integer = false
+            i += 1
+            if unit(s, i) == 43 || unit(s, i) == 45 { i += 1 }
+            if !digits(s, mut i, 10, true) { fail bad }
+        }
+    }
+    if integer && !t.legacy && unit(s, i) == 110 {
+        t.kind = .BigInt
+        i += 1
+    }
+    if ident(scalar(s, i), true) || digit(unit(s, i)) < 10 || unit(s, i) == 92 { fail bad }
+    assert i > t.at
+    assert i <= s.len()
+}
+
+/// Invalid escapes in tagged templates survive as an absent cooked value.
+priv fn quoted(s: [u16], mut i: u64, mut t: Token, template: bool) fails { Error } {
+    assert i == t.at
+    assert i < s.len()
+    assert template == (t.kind == .Tail)
+    let bad = Error { at: i, reason: "string" }
+    let quote = if template { 96u32 } else { unit(s, i) }
+    i += 1
+    // Ends: consume at least one code unit; interpolation hands control to the lexer.
+    while i < s.len() {
+        let c = unit(s, i)
+        i += 1
+        if c == quote { return }
+        if template && c == 36 && unit(s, i) == 123 {
+            t.kind = .Head
+            i += 1
+            return
+        }
+        if !template && (c == 10 || c == 13) { fail bad }
+        if c != 92 { continue }
+        if i == s.len() { fail bad }
+        t.escaped = true
+        let e = unit(s, i)
+        i += 1
+        if e == 13 && unit(s, i) == 10 { i += 1 }
+        if e == 117 || e == 120 {
+            let n: u64 = if e == 117 { 4 } else { 2 }
+            if hex(s, mut i, n).is_none() {
+                if !template { fail bad }
+                t.legacy = true
+            }
+        } else if digit(e) < 10 && (e != 48 || digit(unit(s, i)) < 10) { t.legacy = true }
+    }
+    fail bad
+}
+
+/// Scan only the lexical extent. Pattern syntax belongs to the RegExp parser.
+priv fn pattern_literal(s: [u16], mut i: u64) -> regexp.Program fails { Error } {
+    assert i < s.len()
+    assert unit(s, i) == 47
+    let bad = Error { at: i, reason: "regexp" }
+    let begin = i + 1
+    let bracket = false
+    i += 1
+    // Ends: consume an escape or one source unit.
+    while i < s.len() {
+        let c = unit(s, i)
+        if line(c) { fail bad }
+        i += 1
+        if c == 92 {
+            if i == s.len() || line(unit(s, i)) { fail bad }
+            i += 1
+        } else if c == 91 { bracket = true }
+        else if c == 93 { bracket = false }
+        else if c == 47 && !bracket {
+            let end = i - 1
+            let flags = ""
+            // Ends: at most eight distinct flags.
+            while i < s.len() && ident(scalar(s, i), false) {
+                let f = std.text.from_scalar(scalar(s, i))
+                if !"dgimsuvy".contains(f) || flags.contains(f) { fail bad }
+                flags.push(f)
+                i += 1
+            }
+            if flags.contains("u") && flags.contains("v") { fail bad }
+            if unit(s, i) == 92 { fail bad }
+            match try regexp.compile(s[begin..end], flags) {
+                .Ok(program) => return program
+                .Err(e) => fail Error { at: begin + e.at, reason: "regexp pattern" }
+            }
+        }
+    }
+    fail bad
+}
+
+/// StringValue for literal names, independent of the raw range retained for the VM.
+priv fn string_value(s: [u16], start: u64, end: u64) -> Option<str> {
+    assert start < end
+    assert end <= s.len()
+    let units: Vec<u16> = []
+    let i = start + 1
+    // Ends: consume each ordinary unit or complete escape within the validated literal.
+    while i + 1 < end {
+        let c = unit(s, i)
+        i += 1
+        if c == 92 {
+            let e = unit(s, i)
+            i += 1
+            if line(e) {
+                if e == 13 && unit(s, i) == 10 { i += 1 }
+                continue
+            }
+            c = match e {
+                117 => hex(s, mut i, 4) ?? return .None
+                120 => hex(s, mut i, 2) ?? return .None
+                98 => 8
+                102 => 12
+                110 => 10
+                114 => 13
+                116 => 9
+                118 => 11
+                48 => 0
+                _ => e
+            }
+        }
+        if c >= 65536 {
+            c -= 65536
+            units.push((0xd800 + (c >> 10)).to_u16())
+            c = 0xdc00 + (c & 1023)
+        }
+        units.push(c.to_u16())
+    }
+    .Some(std.utf16.utf16_to_utf8_strict(units) ?? return .None)
+}

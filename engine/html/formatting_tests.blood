@@ -1,0 +1,57 @@
+/// WPT adoption01.dat, plus attribute retention and a table text boundary.
+namespace web_html
+
+test "foreign namespaces distinguish literal CDATA from integrated HTML" {
+    let d = split_document("<svg viewBox='a'><g><![CDATA[<&amp;]]></g><foreignObject><b>", 31)?
+    assert d.nodes[3].ns == .Svg
+    assert dom.has_attribute(d, 3, "viewBox")
+    assert dom.data(d, 5) == "<&amp;"
+    assert d.nodes[6].tag == "foreignObject"
+    assert d.nodes[7].ns == .Html
+}
+
+test "template contents stay detached and table descendants use the template mode stack" {
+    let d = split_document("<!doctype html><template><td id=x>ok</template><p>after", 18)?
+    assert d.quirks == .NoQuirks
+    let content = d.contents.lookup(3) ?? fail Invalid { reason: "missing contents" }
+    assert !d.nodes[content].connected
+    assert d.nodes[3].first_child.is_none()
+    assert dom.by_id(d, std.utf16.utf8_to_utf16("x")).is_none()
+    assert d.nodes[content + 1].tag == "td"
+    assert d.nodes[content + 1].parent == .Some(content)
+}
+
+test "adoption moves a block and wraps its former children" {
+    let d = split_document("<a href=x>1<p>2</a>3</p>", 9)?
+    assert d.nodes[5].parent == .Some(2)
+    assert d.nodes[6].parent == .Some(7)
+    assert dom.attribute(d, 7, "href") == .Some(std.utf16.utf8_to_utf16("x"))
+    assert d.nodes[8].parent == .Some(5)
+    assert dom.check_tree_invariants(d)
+}
+
+test "reconstruction reopens only the unclosed formatting suffix" {
+    let d = split_document("<a>1<b>2</a>3</b>", 7)?
+    assert d.nodes[7].tag == "b"
+    assert d.nodes[7].parent == .Some(2)
+    assert dom.data(d, 8) == "3"
+    assert dom.check_tree_invariants(d)
+}
+
+test "mixed table text is fostered and whitespace alone is not" {
+    let d = split_document("A<table> B<tr> <td>x</td></tr>C</table>", 12)?
+    assert dom.data(d, 3) == "A BC"
+    assert d.nodes[4].prev_sibling == .Some(3)
+    assert dom.data(d, 7) == " "
+    assert dom.check_tree_invariants(d)
+}
+
+test "misnested formatting and table moves preserve the forest" (seed: u64, mut t: std.Tape) {
+    let tokens = ["<a>", "</a>", "<b>", "</b>", "<em>", "</em>", "<i>", "</i>",
+        "<table>", "</table>", "<td>", "</td>", "<tr>", "<div>", "</div>", "<p>", "x"]
+    let input = ""
+    for _ in 0..40 { input.push(tokens[t.pick(tokens.len())]) }
+    let d = split_document(input, t.pick(input.len()))?
+    assert dom.check_tree_invariants(d)
+    assert dom.preorder(d).len() == d.nodes.len()
+}

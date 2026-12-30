@@ -1,0 +1,10 @@
+/// Decode bounded in-memory image resources without host access.
+Package {
+    name: "images"
+    version: "0.0.1"
+    caps: []
+    deps: [
+        Dep { name: "display", caps: [] }
+        Dep { name: "image", source: .Blood, caps: [] }
+    ]
+}

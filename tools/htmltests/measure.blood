@@ -1,0 +1,62 @@
+/// Measure storage separately from allocator overhead. The reference layout is from 51c76c1.
+namespace htmltests
+
+priv struct Previous {
+    tag: str
+    parent: Option<u64>
+    text: str
+    attributes: Vec<dom.Attribute>
+    connected: bool
+    first_child: Option<u64>
+    last_child: Option<u64>
+    prev_sibling: Option<u64>
+    next_sibling: Option<u64>
+    listeners: Vec<dom.Listener>
+    raw: Option<Vec<u16>>
+}
+
+/// Report the inline record cost independently of attribute and text lengths.
+priv fn measure() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let old = std.mem.size_of<Previous>()
+    let size = std.mem.size_of<dom.Node>()
+    let text = size + std.mem.size_of<Vec<u16>>()
+    let attrs = size + std.mem.size_of<Vec<dom.Attribute>>()
+    std.sys.Stdio.write_out("previous $old bytes; element $size; attributed $attrs; text $text\n")?
+    0
+}
+
+/// Each sample builds mixed siblings, traverses to the final ID and moves all children.
+priv fn trees(mut b: std.perf.Bencher, n: u64) -> u64 {
+    let source = "<body>"
+    for _ in 0..n / 2 - 2 { source.push("<b>x</b>") }
+    source.push("<p id=last>")
+    let key = std.utf16.utf8_to_utf16("last")
+    let count: u64 = 0
+    // Ends: the benchmark controller supplies a finite iteration count.
+    while b.step() {
+        let parser = web_html.parser()
+        let doc = dom.document()
+        for byte in std.bytes.of_str(source) {
+            let _ = web_html.push(mut parser, mut doc, byte) ?? return 0
+        }
+        web_html.finish(mut parser, mut doc) ?? return 0
+        let last = dom.by_id(doc, key) ?? return 0
+        assert doc.nodes.len() == n
+        assert last + 1 == n
+        for _ in 0..n / 2 - 2 {
+            let id = doc.nodes[2].first_child ?? return 0
+            let _ = dom.append_child(mut doc, last, id) ?? return 0
+        }
+        count = count.wrapping_add(doc.revision)
+    }
+    count
+}
+
+/// Base size, including implied roots.
+pub fn bench_trees_1024(mut b: std.perf.Bencher) -> u64 { trees(mut b, 1024) }
+
+/// Twice the base size.
+pub fn bench_trees_2048(mut b: std.perf.Bencher) -> u64 { trees(mut b, 2048) }
+
+/// Four times the base size.
+pub fn bench_trees_4096(mut b: std.perf.Bencher) -> u64 { trees(mut b, 4096) }

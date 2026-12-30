@@ -1,0 +1,82 @@
+/// Selectors 4 a4b56897: index a necessary positive test of the subject compound.
+/// The full matcher still checks every compound of each candidate.
+namespace style
+
+/// Rule numbers preserve source order without copying declaration blocks.
+priv struct Buckets {
+    pub slots: std.BTreeMap<str, u64>
+    pub rows: Vec<Vec<u64>> = []
+}
+
+/// Prefer ID, then a case-sensitive class token, then tag. Negations cannot be required.
+priv fn subject(selector: css.Selector) -> str {
+    if selector.chain.is_empty() { return "" }
+    let key = ""
+    for t in selector.chain[0].tests {
+        if t.group != 0 { continue }
+        if t.kind == "id" { return "#${t.value}" }
+        if t.kind == "~" && t.name == "class" && !t.fold { key = ".${t.value}" }
+        if t.kind == "tag" && key.is_empty() { key = ":${t.name}" }
+    }
+    key
+}
+
+/// Each rule occupies exactly one row, including the fallback row for universal probes.
+priv fn index_rules(rules: Vec<css.Rule>) -> Buckets {
+    assert rules.len() <= css.RULES_MAX
+    let index = Buckets { slots: std.BTreeMap.new() }
+    for i in 0..rules.len() {
+        let key = subject(rules[i].selector)
+        let row = index.slots.get_cloned(key) ?? index.rows.len()
+        if row == index.rows.len() {
+            index.slots.insert(key, row)
+            index.rows.push([])
+        }
+        assert row < index.rows.len()
+        index.rows[row].push(i)
+    }
+    assert index.rows.len() <= rules.len()
+    index
+}
+
+/// A repeated class token must not duplicate a whole bucket. Stamps are node IDs plus one.
+priv fn gather(index: Buckets, key: str, stamp: u64, mut seen: Vec<u64>, mut ids: Vec<u64>) {
+    let row = index.slots.get_cloned(key) ?? return
+    assert row < seen.len()
+    assert seen[row] <= stamp
+    if seen[row] == stamp { return }
+    seen[row] = stamp
+    for i in index.rows[row] { ids.push(i) }
+    assert ids.len() <= css.RULES_MAX
+}
+
+/// Tokenize HTML classes on ASCII whitespace and merge candidate rows in cascade order.
+priv fn candidates(doc: dom.Document, id: u64, index: Buckets, mut seen: Vec<u64>) -> Vec<u64> {
+    assert id < doc.nodes.len()
+    assert seen.len() == index.rows.len()
+    let tag = doc.nodes[id].tag
+    if tag == "#text" || index.rows.is_empty() { return [] }
+    let result: Vec<u64> = []
+    let stamp = id + 1
+    gather(index, "", stamp, mut seen, mut result)
+    gather(index, ":$tag", stamp, mut seen, mut result)
+    for attr in dom.attributes(doc, id) {
+        if attr.name != "id" && attr.name != "class" { continue }
+        let value = std.utf16.utf16_to_utf8_lossy(attr.value)
+        if attr.name == "id" {
+            gather(index, "#$value", stamp, mut seen, mut result)
+            continue
+        }
+        let start: u64 = 0
+        for i in 0..value.len() + 1 {
+            if i < value.len() {
+                let c = value.byte(i)
+                if c != 32 && c != 9 && c != 10 && c != 12 && c != 13 { continue }
+            }
+            if start < i { gather(index, ".${value[start..i]}", stamp, mut seen, mut result) }
+            start = i + 1
+        }
+    }
+    result.sort_unstable()
+    result
+}

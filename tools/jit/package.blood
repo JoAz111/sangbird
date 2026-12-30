@@ -1,0 +1,12 @@
+/// Offline native differential tests and measurements.
+Package {
+    name: "jitlab"
+    version: "0.0.1"
+    entry: "jitlab.main"
+    caps: [.Stdio]
+    ffi: Ffi { symbols: [] }
+    deps: [
+        Dep { name: "codemem", caps: [], allow_ffi: true }
+        Dep { name: "jit", caps: [] }
+    ]
+}

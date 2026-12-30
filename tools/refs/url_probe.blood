@@ -1,0 +1,201 @@
+/// Replay the std.url experiment on the original WPT JSON. No browser or DNS is involved.
+namespace refs
+
+priv const WPT_REV: str = "268d47fe0e5c674060fc32e088cf956d754715b0"
+priv const URL_BLOB_BYTES_MAX: u64 = 1 << 20
+
+/// A baseline describes an observed library version. The test oracle is always the WPT row.
+priv struct Dataset {
+    name: str
+    cases: u64
+    origins: u64 = 0
+    queries: u64 = 0
+    hosts: bool = false
+    accepted: Vec<u64> = []
+}
+
+/// Original zero-based indices, counting comment rows. A different failure cannot replace a fix.
+priv fn url_datasets() -> Vec<Dataset> {
+    let idna: Vec<u64> = [
+        16, 17, 18, 29, 30, 31, 162, 163, 164, 165, 166, 167, 168, 177, 179, 180, 181, 182,
+        186, 304, 308, 312, 314, 334, 391, 392, 393, 394, 427, 428, 429, 430, 553, 554, 588,
+        589, 590, 591, 592, 593, 596, 597, 792, 793, 794, 795, 837, 844, 845, 935, 936, 1015,
+        1016, 1017, 1018, 1136, 1137, 1138, 1139, 1160, 1163, 1164, 1165, 1166, 1167, 1168,
+        1175, 1176, 1189, 1190, 1191, 1192, 1196, 1197, 1230, 1231, 1246, 1247, 1389, 1390,
+        1391, 1392, 1393, 1394, 1401, 1402, 1403, 1404, 1420, 1421, 1427, 1428, 1429, 1430,
+        1475, 1476, 1480, 1481, 1513, 1555, 1556, 1557, 1558, 1559, 1569, 1570, 1571, 1576,
+        1577, 1578, 1607, 1619, 1624, 1625, 1626, 1627, 1628, 1632, 1633, 1634, 1643, 1644,
+        1668, 1669, 1708, 1709, 1710, 1711, 1712, 1713, 1720, 1721, 1866, 1867, 1868, 1869,
+        1870, 1912, 1913, 1914, 1915, 1921, 1922, 1923, 1924, 1933, 1934, 1935, 1938, 1979,
+        1980, 2030, 2031, 2040, 2041, 2048, 2049, 2074, 2075, 2123, 2124, 2125, 2126, 2219,
+        2220, 2241, 2242, 2243, 2244, 2275, 2276, 2292, 2293, 2297, 2298, 2299, 2300, 2301,
+        2308, 2309, 2310, 2346, 2347, 2351, 2379, 2380, 2408, 2409, 2410, 2411, 2412, 2416,
+        2417, 2418, 2424, 2616, 2664,
+    ]
+    [
+        Dataset { name: "urltestdata.json", cases: 987, origins: 468, queries: 9 },
+        Dataset { name: "urltestdata-javascript-only.json", cases: 3, origins: 3 },
+        Dataset { name: "IdnaTestV2.json", cases: 2675, hosts: true, accepted: idna },
+        Dataset {
+            name: "IdnaTestV2-removed.json", cases: 20, hosts: true,
+            accepted: [7, 8, 9, 10, 11, 12, 18],
+        },
+        Dataset { name: "toascii.json", cases: 87, hosts: true, accepted: [25, 27, 76] },
+    ]
+}
+
+/// Bare query and fragment delimiters appear in href but give empty getter values.
+priv fn suffix(prefix: str, text: Option<str>) -> str {
+    if text is .Some(s) && !s.is_empty() { return "$prefix$s" }
+    ""
+}
+
+/// Compare the selected form serialization cases using the standard library's query iterator.
+priv fn parameters(url: std.url.Url) -> Option<str> {
+    let query = url.query ?? return .Some("")
+    let at: u64 = 0
+    let out = ""
+    // Ends: next_param advances to the following field, reports exhaustion or fails.
+    while at < query.len() {
+        let start = at
+        let pair = try { std.url.next_param(query, mut at)? } catch {
+            std.NotFound { .. } => break
+            std.Malformed { .. } => return .None
+        }
+        if at <= start { return .None }
+        if !out.is_empty() { out.push("&") }
+        std.url.encode_form(mut out, pair.key)
+        out.push("=")
+        std.url.encode_form(mut out, pair.value)
+    }
+    .Some(out)
+}
+
+/// Name the first mismatch, without printing the input URL or any of its fields.
+priv fn compare_fields(row: std.json.Value, url: std.url.Url) -> Option<str> {
+    let port = if url.port is .Some(p) { "$p" } else { "" }
+    let host = if port.is_empty() { url.host.clone() } else { "${url.host}:$port" }
+    for (key, value) in [
+        ("href", url.href()), ("protocol", "${url.scheme}:"),
+        ("username", url.username().to_owned()), ("password", url.password().to_owned()),
+        ("host", host), ("hostname", url.host.clone()), ("port", port),
+        ("pathname", url.path.clone()), ("search", suffix("?", url.query)),
+        ("hash", suffix("#", url.fragment)),
+    ] {
+        let expected = row.get_view(key) ?? return .Some(key.clone())
+        if expected.as_str() != .Some(value.clone()) { return .Some(key.clone()) }
+    }
+    if row.get_view("origin") is .Some(origin) && origin.as_str() != .Some(url.origin()) {
+        return .Some("origin")
+    }
+    if row.get_view("searchParams") is .Some(params) {
+        if !params.is_str() || params.as_str() != parameters(url) { return .Some("searchParams") }
+    }
+    .None
+}
+
+/// Only an unexpected successful parse can match a recorded hostname failure.
+priv enum Observation { Matched, Accepted, Wrong(str) }
+
+/// Follow the constructor harness, including nullable base URLs and expected failures.
+priv fn constructor(row: std.json.Value, input: str) -> Observation {
+    let base = row.get_view("base") ?? return .Wrong("base")
+    let actual = if base.is_null() {
+        try std.url.parse(input)
+    } else {
+        let text = base.as_str() ?? return .Wrong("base")
+        try std.url.resolve(text, input)
+    }
+    if row.get_view("failure") is .Some(failure) {
+        if failure.as_bool() != .Some(true) { return .Wrong("failure") }
+        return if actual is .Err(_) { .Matched } else { .Accepted }
+    }
+    let .Ok(url) = actual else { return .Wrong("rejected") }
+    if compare_fields(row, url) is .Some(key) { return .Wrong(key) }
+    .Matched
+}
+
+/// Match the four IDNA and ToASCII constructor assertions against the supplied ASCII output.
+priv fn hostname(row: std.json.Value, input: str) -> Observation {
+    let expected = row.get_view("output") ?? return .Wrong("output")
+    let actual = try std.url.parse("https://$input/x")
+    if expected.is_null() {
+        return if actual is .Err(_) { .Matched } else { .Accepted }
+    }
+    let host = expected.as_str() ?? return .Wrong("output")
+    let .Ok(url) = actual else { return .Wrong("rejected") }
+    if url.host != host || url.port.is_some() { return .Wrong("host") }
+    if url.path != "/x" { return .Wrong("pathname") }
+    if url.href() != "https://$host/x" { return .Wrong("href") }
+    .Matched
+}
+
+/// Return differences from the measured baseline, including fixes and missing rows.
+/// The JSON reader replaces lone surrogates just as the constructor's USVString conversion does.
+priv fn differences(data: Dataset, text: str) -> str fails { std.json.Bad } {
+    let rows = std.json.decode<Vec<std.json.Value>>(text)?
+    let cases: u64 = 0
+    let origins: u64 = 0
+    let queries: u64 = 0
+    let accepted: Vec<u64> = []
+    let log = ""
+    for i in 0..rows.len() {
+        let row = rows[i]
+        if row.is_str() { continue }
+        let input = row.get_view("input") ?? return "${data.name}[$i]: missing input\n"
+        let s = input.as_str() ?? return "${data.name}[$i]: invalid input\n"
+        if s.is_empty() && data.name == "IdnaTestV2.json" { continue }
+        cases += 1
+        if row.get_view("origin").is_some() { origins += 1 }
+        if row.get_view("searchParams").is_some() { queries += 1 }
+        let result = if data.hosts { hostname(row, s) } else { constructor(row, s) }
+        match result {
+            .Matched => {}
+            .Accepted => {
+                accepted.push(i)
+                if !data.accepted.contains(i) { log.push("${data.name}[$i]: new acceptance\n") }
+            }
+            .Wrong(key) => log.push("${data.name}[$i]: $key\n")
+        }
+    }
+    for i in data.accepted {
+        if !accepted.contains(i) { log.push("${data.name}[$i]: no longer accepted\n") }
+    }
+    if cases != data.cases || origins != data.origins || queries != data.queries {
+        let totals = "$cases cases, $origins origins, $queries queries"
+        log.push("${data.name}: coverage changed ($totals)\n")
+    }
+    log
+}
+
+/// Use Git's pinned blobs, never scripts, a working copy override, or a newly fetched resource.
+priv fn probe_urls(pins: Vec<Pin>) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails {
+    std.sys.IoError, std.sys.Nonzero, std.json.Bad
+} {
+    let path = "$ROOT/wpt"
+    if !std.sys.Fs.exists(path)? { fail std.sys.io(.NotFound, "$path; run --fetch --only wpt") }
+    directory(ROOT)?
+    for pin in pins {
+        if pin.name != "wpt" { continue }
+        if pin.commit != WPT_REV { fail std.sys.io(.Invalid, "review the WPT probe baseline") }
+        verify_pin(pin, path)?
+        let changed = false
+        for data in url_datasets() {
+            let blob = "$WPT_REV:url/resources/${data.name}"
+            let text = read_blob(path, blob, URL_BLOB_BYTES_MAX)?
+            let log = differences(data, text)?
+            if !log.is_empty() {
+                changed = true
+                std.sys.Stdio.write_out(log)?
+                continue
+            }
+            let count = data.accepted.len()
+            let report = "${data.cases} cases, $count unexpected acceptances"
+            std.sys.Stdio.write_out("${data.name}: $report\n")?
+        }
+        if changed { fail std.sys.io(.Invalid, "changed URL results; review case IDs") }
+        std.sys.Stdio.write_out("Baseline reproduced. Live navigation remains blocked.\n")?
+        return
+    }
+    fail std.sys.io(.Invalid, "missing WPT pin")
+}

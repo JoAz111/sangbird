@@ -1,0 +1,106 @@
+/// CSS Text 3 Overview.bs #white-space-phase-1 (a4b5689780f8), normal and pre-line subset.
+namespace web_text
+
+/// A measured line owns a complete UTF-8 slice without collapsible edge spaces.
+@derive(Eq)
+pub struct Line {
+    pub face_id: u64 = 0
+    pub fraction: u64 = 0
+    pub baseline: i64 = 0
+    pub synthetic_bold: bool = false
+    pub synthetic_angle: i64 = 0
+    pub text: str
+    pub width: u64
+    pub height: u64
+    pub left: i64 = 0
+    pub top: Option<i64> = .None
+}
+
+/// Delay each space until another visible scalar arrives on the same line.
+pub fn collapse_whitespace(text: str, preserve_newlines: bool) -> str {
+    let out = ""
+    let space = false
+    let at: u64 = 0
+    // Ends: copy one complete scalar or consume a CRLF pair.
+    while at < text.len() {
+        let d = std.text.decode_char(text, at)
+        let start = at
+        at += d.len
+        let c = text.byte(start)
+        if c == '\r' && at < text.len() && text.byte(at) == '\n' { at += 1 }
+        if c == '\r' || c == '\n' || c == 12 {
+            if preserve_newlines {
+                out.push("\n")
+                space = false
+            } else { space = true }
+        } else if c == ' ' || c == '\t' { space = true }
+        else {
+            if space && !out.is_empty() && !out.ends_with("\n") { out.push(" ") }
+            space = false
+            std.text.push_scalar(mut out, d.c)
+        }
+    }
+    assert at == text.len()
+    assert out.len() <= text.len()
+    out
+}
+
+/// Six columns per eight rows, including the right bearing, also for missing glyphs.
+pub fn advance_px(_scalar: u32, font_size: u64) -> u64 {
+    let size = std.num.min(font_size, 2048)
+    let width = (size * 6 + 7) / 8
+    assert width <= 1536
+    assert width <= size
+    width
+}
+
+/// Reserve two extra rows of leading per eight raster rows.
+pub fn line_height_px(font_size: u64) -> u64 {
+    let size = std.num.min(font_size, 2048)
+    let height = size + (size + 3) / 4
+    assert height >= size
+    assert height <= 2560
+    height
+}
+
+/// Greedy normal flow. Save the last legal break; an oversized first scalar still advances.
+pub fn wrap_lines(text: str, font_size: u64, width_max: u64) -> Vec<Line> {
+    let source = collapse_whitespace(text, false)
+    let step = advance_px(32, font_size)
+    let capacity = std.num.max(1, width_max / std.num.max(1, step))
+    let height = line_height_px(font_size)
+    let lines: Vec<Line> = []
+    let at: u64 = 0
+    // Ends: commit at least one non-space scalar per line.
+    while at < source.len() {
+        let start = at
+        let count: u64 = 0
+        let boundary = start
+        let fit: u64 = 0
+        // Ends: consume one scalar per column up to capacity or EOF.
+        while at < source.len() && count < capacity {
+            if source.byte(at) == ' ' {
+                boundary = at
+                fit = count
+            }
+            let hyphen = source.byte(at) == '-'
+            at += std.text.decode_char(source, at).len
+            count += 1
+            if hyphen {
+                boundary = at
+                fit = count
+            }
+        }
+        if at < source.len() && source.byte(at) != ' ' && boundary > start {
+            at = boundary
+            count = fit
+        }
+        assert at > start
+        assert count <= capacity
+        assert source.is_char_boundary(at)
+        lines.push(Line { text: source[start..at].clone(), width: count * step, height })
+        if at < source.len() && source.byte(at) == ' ' { at += 1 }
+    }
+    assert lines.len() <= source.len()
+    lines
+}

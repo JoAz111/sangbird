@@ -1,0 +1,60 @@
+/// Only tools/transport may install this wrapping layer. Keep all anchor symbols here.
+namespace transport_macos
+
+pub extern service FixtureCalls {
+    priv fn data(allocator: u64, bytes: [u8]) -> u64 = "CFDataCreate"
+    priv fn drop_ref(ref: u64) = "CFRelease"
+    priv fn certificate(allocator: u64, data: u64) -> u64 = "SecCertificateCreateWithData"
+    priv fn list(a: u64, values: [u64], callbacks: u64) -> u64 = "CFArrayCreate"
+    priv fn anchor(trust: u64, anchors: u64) -> i32 = "SecTrustSetAnchorCertificates"
+}
+
+/// Restrict the one pending evaluation. There is no Keychain modification or trust override.
+priv fn fixture_anchor(id: u64, trust: u64, der: Vec<u8>) -> transport.Ready
+    needs { FixtureCalls, Native } fails { transport.Failure } {
+    if der.is_empty() || der.len() > 8192 { fail .Limit }
+    let data = FixtureCalls.data(0, der)
+    if data == 0 { fail .Certificate }
+    defer FixtureCalls.drop_ref(data)
+    let cert = FixtureCalls.certificate(0, data)
+    if cert == 0 { fail .Certificate }
+    defer FixtureCalls.drop_ref(cert)
+    let array = FixtureCalls.list(0, [cert], 0)
+    if array == 0 { fail .Certificate }
+    defer FixtureCalls.drop_ref(array)
+    if FixtureCalls.anchor(trust, array) != 0 { fail .Certificate }
+    current(id)?
+}
+
+/// Only the test root can supply FixtureCalls. Pass the same trust through normal evaluation.
+pub layer Fixture(move der: Vec<u8>): transport.Backend
+    needs { Native, FixtureCalls } {
+    fn wait(ns: u64) { await_event(ns) }
+    fn resolve(host: str) -> Vec<std.sys.IpAddr> fails { transport.Failure } {
+        if host == "127.0.0.1" { return local_map(host)? }
+        if !host.ends_with(".test") { fail .Denied }
+        [.V4(std.sys.Ipv4Addr.LOCALHOST)]
+    }
+    fn start(target: transport.Target) -> u64 fails { transport.Failure } {
+        begin(target)?
+    }
+    fn poll(id: u64) -> transport.Ready fails { transport.Failure } {
+        let trust = Native.pending(id)
+        if trust != 0 {
+            defer FixtureCalls.drop_ref(trust)
+            return fixture_anchor(id, trust, der)?
+        }
+        let info: Vec<u8> = Vec.filled(1281, 0)
+        let code = Native.status(id, 0, mut info, 0)
+        decode(code, info)?
+    }
+    fn receive(id: u64, maximum: u64) -> transport.Input fails { transport.Failure } {
+        incoming(id, maximum)?
+    }
+    fn send(id: u64, bytes: [u8]) fails { transport.Failure } {
+        outgoing(id, bytes, false)?
+    }
+    fn finish(id: u64) fails { transport.Failure } { outgoing(id, [], true)? }
+    fn abort(id: u64) { Native.cancel(id) }
+    fn release(id: u64) { Native.close(id) }
+}

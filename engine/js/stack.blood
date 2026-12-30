@@ -1,0 +1,121 @@
+/// Operand stack and parameter prefixes contain only copyable slots. Materialize owned
+/// operands for calls and operations that still use the public host representation.
+namespace js
+
+/// Ordinary data reads can reuse a descriptor. Virtual properties need the owned API.
+priv fn read_slot(mut vm: Realm, base: Value, key: str) -> Stored fails { Fault } {
+    if base is .Object { .. } || base is .Function { .. } {
+        let .Some((i, j)) = property(vm, base, key, false) else { return .Undefined }
+        assert i < vm.heap.len()
+        assert vm.heap.values_view()[i].names[j].name == key
+        let stored = vm.heap.values_view()[i].names[j].value
+        share(mut vm, stored)
+        return stored
+    }
+    let value = get(vm, base, key)
+    pack(mut vm, value)?
+}
+
+/// Keep method receivers and argument strings in slots through guest construction.
+priv fn guest_call(mut vm: Realm, fn_value: Value, args: Vec<Stored>, receiver: Stored,
+    construct: bool) fails { Fault } {
+    let .Function { body, .. } = fn_value else {
+        raise(mut vm, "TypeError")?
+        return
+    }
+    let target = receiver
+    assert args.len() <= ARGS_MAX
+    assert !vm.frames.is_empty()
+    if construct {
+        if body >= vm.code.len() || vm.code[body].arrow {
+            raise(mut vm, "TypeError")?
+            return
+        }
+        let proto = get(vm, fn_value, "prototype")
+        let prototype = if object_like(proto) { handle_of(vm, proto) }
+            else { intrinsic(vm, "Object") }
+        target = .Object { handle: allocate(mut vm, Cell { prototype })? }
+    }
+    invoke_slots(mut vm, fn_value, args, target, construct)?
+    assert vm.frames[vm.frames.len() - 1].base == vm.stack.len()
+}
+
+/// A reference leaving a binding may survive later assignments in a suspended expression.
+priv fn share(mut vm: Realm, slot_value: Stored) {
+    if slot_value is .Text { handle } {
+        let i = payload_slot(vm, handle) ?? return
+        assert i < vm.data.len()
+        let data = vm.data.values_mut()
+        assert data[i].label.is_empty()
+        data[i].shared = true
+    }
+}
+
+/// Convert parser literals once. Constant handles stay rooted as long as their code.
+priv fn lower_constants(mut vm: Realm, mut body: Body) fails { Fault } {
+    assert body.constants.is_empty()
+    for pc in 0..body.ops.len() {
+        let .Push { value } = body.ops[pc] else { continue }
+        let index = body.constants.len()
+        let stored = pack(mut vm, value)?
+        share(mut vm, stored)
+        body.constants.push(stored)
+        body.ops[pc] = .Constant { index }
+        assert index < body.constants.len()
+    }
+}
+
+/// Only owned boundary values require allocation at push time.
+priv fn push_value(mut vm: Realm, value: Value) fails { Fault } {
+    let stored = pack(mut vm, value)?
+    assert vm.stack.len() < FRAMES_MAX * (STACK_MAX + ARGS_MAX + 2)
+    assert vm.bytes <= HEAP_BYTES_MAX
+    vm.stack.push(stored)
+}
+
+/// Pop a complete operand before borrowing either generation table.
+priv fn pop_value(mut vm: Realm) -> Value fails { Fault } {
+    let stored = vm.stack.pop() ?? fail Fault { reason: "operand stack" }
+    assert !vm.frames.is_empty()
+    assert vm.frames[vm.frames.len() - 1].base <= vm.stack.len()
+    unpack(vm, stored)
+}
+
+/// Test the tag without expanding potentially large strings.
+priv fn reference(value: Stored) -> bool {
+    value is .Object { .. } || value is .Function { .. } || value is .Host { .. } ||
+        value is .Native { .. } || value is .Builtin { .. }
+}
+
+/// Branches inspect the payload length without copying a string across the owned API.
+priv fn slot_truth(vm: Realm, value: Stored) -> bool {
+    if value is .Text { handle } {
+        let i = payload_slot(vm, handle) ?? return false
+        assert vm.data.values_view()[i].label.is_empty()
+        return !vm.data.values_view()[i].units.is_empty()
+    }
+    if reference(value) { return true }
+    truthy(unpack(vm, value))
+}
+
+/// Numeric pairs can stay in slots. Preserve the generic conversion path for mixed tags.
+priv fn numeric_pair(mut vm: Realm, op: Binary) -> bool {
+    let n = vm.stack.len()
+    assert n >= 2
+    assert n - 2 >= vm.frames[vm.frames.len() - 1].base
+    let .Number { value: x } = vm.stack[n - 2] else { return false }
+    let .Number { value: y } = vm.stack[n - 1] else { return false }
+    let result: Stored = match op {
+        .In | .Instance => return false
+        .Lt => .Boolean { value: x < y }
+        .Le => .Boolean { value: x <= y }
+        .Gt => .Boolean { value: x > y }
+        .Ge => .Boolean { value: x >= y }
+        .Equal | .Strict => .Boolean { value: x == y }
+        .Unequal | .NotStrict => .Boolean { value: x != y }
+        _ => .Number { value: arithmetic(x, y, op) }
+    }
+    vm.stack.truncate(n - 1)
+    vm.stack[n - 2] = result
+    true
+}

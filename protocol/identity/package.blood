@@ -1,0 +1,6 @@
+/// Shared identifiers, handle ownership and wire framing.
+Package {
+    name: "identity"
+    version: "0.0.1"
+    caps: []
+}

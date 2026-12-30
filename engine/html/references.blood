@@ -1,0 +1,118 @@
+/// HTML dfb63a41 source §13.2.5.72–80. Resolve complete runs at ASCII token boundaries.
+namespace web_html
+
+priv const C1: [u32; 32] = [
+    8364, 129, 8218, 402, 8222, 8230, 8224, 8225, 710, 8240, 352, 8249, 338, 141, 381, 143,
+    144, 8216, 8217, 8220, 8221, 8226, 8211, 8212, 732, 8482, 353, 8250, 339, 157, 382, 376,
+]
+
+/// Search the two halves as a single sorted sequence, comparing only the name.
+priv fn lookup(key: str) -> str {
+    let lo: u64 = 0
+    let hi: u64 = 2231
+    // Ends: discard the midpoint and one half on every miss.
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        assert mid < hi
+        let row = if mid < 1120 { NAMES_0[mid] } else { NAMES_1[mid - 1120] }
+        let colon: u64 = 0
+        // Ends: every generated row has a colon after at most 32 ASCII bytes.
+        while row.byte(colon) != ':' { colon += 1 }
+        assert colon <= 32
+        let order = std.text.cmp(row[..colon], key)
+        if order is .Less { lo = mid + 1 }
+        else if order is .Greater { hi = mid }
+        else { return row[colon + 1..].clone() }
+    }
+    ""
+}
+
+/// Append one or two scalars from a trusted row. Only matched references advance at.
+priv fn named(s: str, mut at: u64, attr: bool, mut out: std.bytes.Bytes) fails { Invalid } {
+    let start = at
+    let end = start
+    // Ends: no named reference exceeds 31 letters/digits plus a semicolon.
+    while end < s.len() && end - start < 31 && std.text.is_ascii_alnum(s.byte(end)) {
+        end += 1
+    }
+    if end < s.len() && s.byte(end) == ';' { end += 1 }
+    assert end <= s.len()
+    // Ends: try the full spelling, then successively shorter legacy prefixes.
+    while end > start {
+        let semi = s.byte(end - 1) == ';'
+        if !semi && attr && end < s.len() {
+            if s.byte(end) == '=' || std.text.is_ascii_alnum(s.byte(end)) { return }
+        }
+        if semi || end - start <= 6 {
+            let value = lookup(s[start..end])
+            if !value.is_empty() {
+                let from: u64 = 0
+                for i in 0..value.len() + 1 {
+                    if i == value.len() || value.byte(i) == ',' {
+                        let cp = std.num.parse_u64_radix(value[from..i], 16)
+                            ?? fail Invalid { reason: "entity table" }
+                        assert cp <= 0x10ffff
+                        let _ = out.push_scalar(cp.to_u32())
+                        from = i + 1
+                    }
+                }
+                at = end
+                return
+            }
+        }
+        end -= 1
+    }
+}
+
+/// Saturate before overflow but consume the entire digit run, including leading zeros.
+priv fn numeric(s: str, mut at: u64, mut out: std.bytes.Bytes) {
+    assert s.byte(at) == '#'
+    let i = at + 1
+    let base: u32 = 10
+    if i < s.len() && std.text.ascii_lower(s.byte(i)) == 'x' {
+        base = 16
+        i += 1
+    }
+    let start = i
+    let cp: u32 = 0
+    // Ends: each iteration consumes a digit or meets the first non-digit.
+    while i < s.len() {
+        let b = std.text.ascii_lower(s.byte(i))
+        let digit: u32 = 16
+        if b >= '0' && b <= '9' { digit = (b - '0').to_u32() }
+        if b >= 'a' && b <= 'f' { digit = (b - 'a').to_u32() + 10 }
+        if digit >= base { break }
+        if cp <= 0x10ffff { cp = cp * base + digit }
+        i += 1
+    }
+    if i == start { return }
+    if i < s.len() && s.byte(i) == ';' { i += 1 }
+    if cp == 0 || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff) { cp = 0xfffd }
+    if cp >= 128 && cp < 160 { cp = C1[cp.to_u64() - 128] }
+    assert cp <= 0x10ffff
+    assert i > at
+    let _ = out.push_scalar(cp)
+    at = i
+}
+
+/// Output is never tokenized again: &lt; cannot start a tag and &amp; cannot recurse.
+priv fn references(s: str, attr: bool) -> str fails { Invalid } {
+    if !s.contains("&") { return s.clone() }
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    // Ends: always consume a literal byte, optionally followed by a matched reference.
+    while at < s.len() {
+        let b = s.byte(at)
+        at += 1
+        if b == '&' && at < s.len() {
+            let before = at
+            if s.byte(at) == '#' { numeric(s, mut at, mut out) }
+            else { named(s, mut at, attr, mut out)? }
+            assert at <= s.len()
+            if at != before { continue }
+        }
+        out.push_byte(b)
+    }
+    assert at == s.len()
+    out.to_str() ?? fail Invalid { reason: "entity encoding" }
+}

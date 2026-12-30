@@ -1,0 +1,113 @@
+/// One unlinked, fixed-length font arena per browser lifetime. The renderer inherits
+/// just a read-only duplicate and closes it before acknowledging confinement.
+namespace desktop
+
+priv service Typography {
+    fn enabled() -> bool
+    fn duplicate() -> Option<i32>
+    fn release(fd: i32)
+    fn submit(move job: Job) -> bool
+    fn take() -> Option<Completion>
+}
+
+/// Deterministic bitmap fixtures require no native catalog or host files.
+priv layer Bitmap: Typography {
+    fn enabled() -> bool { false }
+    fn duplicate() -> Option<i32> { .None }
+    fn release(_fd: i32) {}
+    fn submit(move _job: Job) -> bool { false }
+    fn take() -> Option<Completion> { .None }
+}
+
+priv linear struct Broker {
+    reader: std.os.Fd
+    jobs: std.sync.Channel<Job>
+    results: std.sync.Channel<Completion>
+    threads: Vec<std.sys.Thread<()>>
+}
+
+/// Results have the browser-issued generation, so late replies after close are harmless.
+priv fn complete_job(mut s: State, mut ids: navigation.Routes, mut pool: Vec<renderers.Live>,
+    move item: Completion) {
+    for i in 0..pool.len() {
+        if !renderers.current(pool[i], item.route) { continue }
+        let pane = locate(s, pool[i]) ?? return
+        let ok = match move item.result {
+            .Failed => false
+            .Read(f) => renderers.grant_font(mut pool[i], f.id, f.start, f.length, f.original)
+            .Draw { reply, cache, surface } => {
+                if !s.cards[pane].drawing { return }
+                s.cards[pane].drawing = false
+                s.cards[pane].masks = .Some(move cache)
+                let published = present_surface(mut s, pane, mut ids, move reply, move surface)
+                if renderers.settled(pool[i]) && !renderers.queued(s.cards[pane].queue) {
+                    s.cards[pane].moved = false
+                }
+                published
+            }
+        }
+        if !ok { failed(mut s.cards[pane]) }
+        return
+    }
+}
+
+/// The native window never waits on a font read, raster job or saturated queue.
+priv layer SystemFonts(b: Broker): Typography needs { sandbox_macos.Darwin } {
+    fn enabled() -> bool { true }
+    fn duplicate() -> Option<i32> { sandbox_macos.duplicate_font(b.reader) }
+    fn release(fd: i32) { sandbox_macos.drop_font(fd) }
+    fn submit(move job: Job) -> bool { b.jobs.try_send(move job) is .Ok(_) }
+    fn take() -> Option<Completion> {
+        let .Ok(item) = b.results.try_recv() else { return .None }
+        .Some(move item)
+    }
+}
+
+/// Closing both ends precedes joins so neither full nor empty mailboxes block shutdown.
+priv fn stop_broker(move broker: Broker) needs { std.sys.Fs } {
+    let Broker { reader, jobs, results, threads } = move broker
+    std.sync.Channel.close(jobs)
+    std.sync.Channel.close(results)
+    threads.drain_with { move t => std.sys.Thread.join(move t) }
+    std.sys.Fs.close_quiet(move reader)
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move results)
+}
+
+/// Map metadata once. Workers append to separate 120 MiB regions after the reserved header.
+priv fn make_broker(raw: font_store.Catalog) -> Broker needs {
+    std.sys.Fs, std.sys.Threads, std.sys.Env
+} fails { std.sys.IoError } {
+    let data = compact(raw) ?? fail std.sys.io(.Invalid, "font directory")
+    let dir = std.r#test.TempDir.new()?
+    defer dir.close_quiet()
+    let path = dir.join("faces")?
+    let file = std.sys.Fs.open(path, .ReadWriteCreateNew)?
+    defer std.sys.Fs.close_quiet(move file)
+    std.sys.Fs.truncate(file, channel.FONT_MAP_BYTES)?
+    std.sys.Fs.write_all(file, data)?
+    let reader = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    let b = Broker {
+        reader: move reader, jobs: std.sync.Channel.new<Job>(8),
+        results: std.sync.Channel.new<Completion>(8), threads: Vec.new_linear<std.sys.Thread<()>>()
+    }
+    errdefer stop_broker(move b)
+    for i in 0..2 {
+        let writer = std.sys.Fs.open(path, .ReadWriteNoFollow)?
+        let input = b.jobs.with_receiver { r => r.share() }
+        let start = 16777216 + 125829120 * i
+        let worker = Worker {
+            writer: move writer, input: move input, output: b.results.sink(),
+            generation: std.hash.fnv1a(data), start, end: start + 125829120
+        }
+        match std.sys.Thread.spawn(move worker, { move arg => font_thread(move arg) }) {
+            .Ok(t) => b.threads.push_linear(move t)
+            .Err(e) => {
+                release_worker(move e.arg)
+                fail std.sys.io(.Invalid, "font worker")
+            }
+        }
+    }
+    std.sys.Fs.remove(path)?
+    move b
+}

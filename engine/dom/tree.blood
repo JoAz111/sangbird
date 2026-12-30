@@ -1,0 +1,253 @@
+/// DOM b86566b9 dom.bs: pre-insert, replace and remove. Validate before unlinking.
+namespace dom
+
+/// Script creation cannot publish a second connected root.
+pub fn create_element(mut doc: Document, tag: str) -> u64 fails { Invalid } {
+    if !valid_name(tag) { fail Invalid { reason: "InvalidCharacterError" } }
+    let id = insert(mut doc, .None, tag, "")?
+    doc.nodes[id].connected = false
+    assert doc.nodes[id].parent.is_none()
+    assert doc.nodes[id].tag != "#text"
+    id
+}
+
+/// Text nodes also retain identity when removed from their parent.
+pub fn create_text(mut doc: Document, text: str) -> u64 fails { Invalid } {
+    let id = insert(mut doc, .None, "#text", text)?
+    doc.nodes[id].connected = false
+    assert doc.nodes[id].parent.is_none()
+    assert data(doc, id) == text
+    id
+}
+
+/// Push siblings in reverse so the first child is next off the stack.
+pub fn subtree(doc: Document, root: u64) -> Vec<u64> requires root < doc.nodes.len() {
+    let stack: Vec<u64> = [root]
+    let ids: Vec<u64> = []
+    for _ in 0..doc.nodes.len() {
+        let id = stack.pop() ?? break
+        ids.push(id)
+        let child = doc.nodes[id].last_child
+        // Ends: each previous sibling is a distinct child of id.
+        while child is .Some(c) {
+            assert doc.nodes[c].parent == .Some(id)
+            stack.push(c)
+            child = doc.nodes[c].prev_sibling
+        }
+    }
+    assert stack.is_empty()
+    ids
+}
+
+/// Only parser insertion creates roots, in allocation order.
+pub fn preorder(doc: Document) -> Vec<u64> {
+    let ids: Vec<u64> = []
+    for i in 0..doc.nodes.len() {
+        if doc.nodes[i].parent.is_none() && doc.nodes[i].connected {
+            ids.append_move(subtree(doc, i))
+            assert ids.len() <= doc.nodes.len()
+        }
+    }
+    assert ids.len() <= NODES_MAX
+    ids
+}
+
+/// Splice a parentless subtree into a validated gap.
+priv fn link(mut doc: Document, p: u64, id: u64, next: Option<u64>) {
+    assert doc.nodes[id].parent.is_none()
+    assert doc.nodes[p].tag != "#text"
+    let prev = doc.nodes[p].last_child
+    if next is .Some(n) {
+        assert doc.nodes[n].parent == .Some(p)
+        prev = doc.nodes[n].prev_sibling
+        doc.nodes[n].prev_sibling = .Some(id)
+    } else { doc.nodes[p].last_child = .Some(id) }
+    if prev is .Some(i) { doc.nodes[i].next_sibling = .Some(id) }
+    else { doc.nodes[p].first_child = .Some(id) }
+    doc.nodes[id].parent = .Some(p)
+    doc.nodes[id].prev_sibling = prev
+    doc.nodes[id].next_sibling = next
+    let connected = doc.nodes[p].connected
+    if connected != doc.nodes[id].connected {
+        for i in subtree(doc, id) {
+            doc.nodes[i].connected = connected
+            if connected { index_id(mut doc, i, true) }
+        }
+    }
+    assert doc.nodes[id].connected == connected
+}
+
+/// Close both sides of a gap. The caller owns connectivity until the move commits.
+priv fn unlink(mut doc: Document, id: u64) {
+    let .Some(p) = doc.nodes[id].parent else { return }
+    let prev = doc.nodes[id].prev_sibling
+    let next = doc.nodes[id].next_sibling
+    if prev is .Some(i) {
+        assert doc.nodes[i].next_sibling == .Some(id)
+        doc.nodes[i].next_sibling = next
+    } else { doc.nodes[p].first_child = next }
+    if next is .Some(i) {
+        assert doc.nodes[i].prev_sibling == .Some(id)
+        doc.nodes[i].prev_sibling = prev
+    } else { doc.nodes[p].last_child = prev }
+    doc.nodes[id].parent = .None
+    doc.nodes[id].prev_sibling = .None
+    doc.nodes[id].next_sibling = .None
+    assert doc.nodes[p].first_child.is_none() == doc.nodes[p].last_child.is_none()
+}
+
+/// Reject cycles and foreign references before modifying either list.
+pub fn insert_before(mut doc: Document, parent: u64, child: u64, before: Option<u64>)
+    -> u64 fails { Invalid } {
+    let n = doc.nodes.len()
+    let bad = Invalid { reason: "HierarchyRequestError" }
+    if !container(doc, parent) || !occupied(doc, child) ||
+        doc.nodes[child].tag == "#doctype" { fail bad }
+    for id in event_path(doc, parent) { if id == child { fail bad } }
+    if before is .Some(b) {
+        if b >= n || doc.nodes[b].parent != .Some(parent) {
+            fail Invalid { reason: "NotFoundError" }
+        }
+        if b == child { return child }
+    }
+    disconnect(mut doc, child)
+    if doc.nodes[child].tag == "#fragment" {
+        for _ in 0..n {
+            let item = doc.nodes[child].first_child ?? break
+            unlink(mut doc, item)
+            link(mut doc, parent, item, before)
+            changed(mut doc, item, .Moved)
+        }
+        assert doc.nodes[child].last_child.is_none()
+        return child
+    }
+    unlink(mut doc, child)
+    link(mut doc, parent, child, before)
+    changed(mut doc, child, .Moved)
+    assert doc.nodes[child].parent == .Some(parent)
+    assert doc.nodes[child].next_sibling == before
+    child
+}
+
+/// Appending moves an existing child to the tail.
+pub fn append_child(mut doc: Document, parent: u64, child: u64) -> u64 fails { Invalid } {
+    let id = insert_before(mut doc, parent, child, .None)?
+    assert doc.nodes[parent].last_child == .Some(child) || doc.nodes[child].tag == "#fragment"
+    assert doc.nodes[id].next_sibling.is_none()
+    id
+}
+
+/// Unlink without reclaiming script-visible IDs.
+pub fn remove_child(mut doc: Document, parent: u64, child: u64) -> u64 fails { Invalid } {
+    if child >= doc.nodes.len() || doc.nodes[child].parent != .Some(parent) {
+        fail Invalid { reason: "NotFoundError" }
+    }
+    disconnect(mut doc, child)
+    unlink(mut doc, child)
+    changed(mut doc, child, .Removed)
+    assert doc.nodes[child].parent.is_none()
+    assert !doc.nodes[child].connected
+    child
+}
+
+/// With no mutation observers, inserting before old then removing old preserves adjacency.
+pub fn replace_child(mut doc: Document, parent: u64, child: u64, old: u64)
+    -> u64 fails { Invalid } {
+    let _ = insert_before(mut doc, parent, child, .Some(old))?
+    if child != old { let _ = remove_child(mut doc, parent, old)? }
+    assert doc.nodes[child].parent == .Some(parent) || doc.nodes[child].tag == "#fragment"
+    assert child == old || !doc.nodes[old].connected
+    old
+}
+
+/// Read character data in tree order, preserving unpaired script code units.
+pub fn text_content(doc: Document, id: u64) -> Vec<u16> requires id < doc.nodes.len() {
+    let units: Vec<u16> = []
+    for i in subtree(doc, id) {
+        let tag = doc.nodes[i].tag
+        if tag != "#text" && !(i == id && (tag == "#comment" || tag == "#pi")) {
+            continue
+        }
+        assert doc.nodes[i].first_child.is_none()
+        let slot = doc.nodes[i].payload
+        assert slot < doc.characters.len()
+        units.append_move(doc.characters[slot].clone())
+    }
+    units
+}
+
+/// Allocate before detaching children so arena exhaustion leaves the tree intact.
+pub fn set_text_content(mut doc: Document, id: u64, units: Vec<u16>) fails { Invalid } {
+    if !occupied(doc, id) { fail Invalid { reason: "text target" } }
+    if doc.nodes[id].tag == "#doctype" { return }
+    if !container(doc, id) {
+        let slot = doc.nodes[id].payload
+        let old = doc.characters[slot].len()
+        charge_text(mut doc, old, units.len())?
+        doc.characters[slot] = units.clone()
+        changed(mut doc, id, .Data)
+        assert doc.nodes[id].first_child.is_none()
+        return
+    }
+    let next: Option<u64> = .None
+    if !units.is_empty() {
+        let child = create_text(mut doc, "")?
+        let slot = doc.nodes[child].payload
+        charge_text(mut doc, 0, units.len())?
+        doc.characters[slot] = units.clone()
+        next = .Some(child)
+    }
+    for _ in 0..doc.nodes.len() {
+        let child = doc.nodes[id].first_child ?? break
+        let _ = remove_child(mut doc, id, child)?
+    }
+    assert doc.nodes[id].last_child.is_none()
+    if next is .Some(child) { let _ = append_child(mut doc, id, child)? }
+    assert doc.nodes[id].first_child == next
+}
+
+/// Style and selector snapshots omit non-rendering leaves that cannot match selectors.
+pub fn snapshot_preorder(doc: Document) -> (Document, Vec<u64>) {
+    let result = snapshot_scope(doc, .None)
+    assert result.0.nodes.len() == result.1.len()
+    assert result.0.revision == doc.revision
+    result
+}
+
+/// Element queries also need ancestors of detached contexts for selector matching.
+pub fn snapshot_scope(doc: Document, root: Option<u64>) -> (Document, Vec<u64>) {
+    let ids: Vec<u64> = []
+    let view = Document { revision: doc.revision, quirks: doc.quirks }
+    let index = Vec.filled(doc.nodes.len(), NODES_MAX)
+    let order: Vec<u64> = []
+    if root is .Some(id) {
+        if id < doc.nodes.len() { order = subtree(doc, event_path(doc, id)[0]) }
+    } else { order = preorder(doc) }
+    for id in order {
+        let node = doc.nodes[id]
+        if !container(doc, id) && node.tag != "#text" { continue }
+        ids.push(id)
+        let i = view.nodes.len()
+        index[id] = i
+        assert node.connected || root.is_some()
+        let payload: u64 = 0
+        if node.tag.starts_with("#") {
+            payload = view.characters.len()
+            view.characters.push(doc.characters[node.payload].clone())
+        } else if node.payload != 0 {
+            payload = view.attributes.len()
+            view.attributes.push(doc.attributes[node.payload].clone())
+            for attr in doc.attributes[node.payload] { view.units += attr.value.len() }
+        }
+        view.nodes.push(Node {
+            tag: node.tag.clone(), ns: node.ns, payload, parent: .None, connected: true,
+        })
+        if node.parent is .Some(p) {
+            assert index[p] < i
+            link(mut view, index[p], i, .None)
+        }
+    }
+    assert view.nodes.len() == ids.len()
+    assert view.units <= doc.units
+    (view, ids)
+}

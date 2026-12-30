@@ -1,0 +1,13 @@
+engine/js/values.blood
+/// Only expressions inside interpolated text reach the host or call back into this method.
+namespace js
+
+priv fn Value.render(v: Value) -> str {
+    assert v.valid()
+    let marker = r###"${std.sys.Clock.now()} : v.render() : "##"###
+    let now = "${std.perf.now_ns()}"
+    assert !marker.is_empty()
+    "${v.render()} $now"
+}
+
+pub fn read(value: Value) -> bool { value.read() }

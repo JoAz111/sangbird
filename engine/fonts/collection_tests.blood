@@ -1,0 +1,59 @@
+/// A collection with two directory references sharing the same table data.
+namespace fonts
+
+priv fn collection() -> Vec<u8> {
+    let original = fixture()
+    let data = Vec.filled<u8>(1024,0)
+    for i in 0..original.len() { data[i+32] = original[i] }
+    std.bytes.store_u32_be_slice(mut data,0,0x74746366)
+    std.bytes.store_u32_be_slice(mut data,4,65536)
+    std.bytes.store_u32_be_slice(mut data,8,2)
+    std.bytes.store_u32_be_slice(mut data,12,32)
+    std.bytes.store_u32_be_slice(mut data,16,32)
+    std.bytes.store_u16_be_slice(mut data,36,9)
+    for i in 0..8 {
+        std.bytes.store_u32_be_slice(mut data,52+16*i,(176+100*i).to_u32())
+    }
+    std.bytes.store_u32_be_slice(mut data,172,0x6e616d65)
+    std.bytes.store_u32_be_slice(mut data,180,976)
+    std.bytes.store_u32_be_slice(mut data,184,48)
+    let names: Vec<u8> = [
+        0,0,0,2,0,30, 0,3,0,1,4,9,0,1,0,4,0,0, 0,3,0,1,4,9,0,2,0,8,0,4,
+        0,65,0,66,0,66,0,111,0,108,0,100,
+    ]
+    for i in 0..names.len() { data[976+i] = names[i] }
+    std.bytes.store_u16_be_slice(mut data,880,700)
+    std.bytes.store_u16_be_slice(mut data,882,3)
+    std.bytes.store_u16_be_slice(mut data,938,1)
+    data
+}
+
+test "face offsets in collections remain relative to the file" {
+    let data = collection()
+    let d = describe(data,1,42)?
+    assert d.family == "AB"
+    assert d.subfamily == "Bold"
+    assert d.weight == 700
+    assert d.width == 3
+    assert d.style == .Italic
+    assert glyph(parse_at(data,1)?,0x1f600) == 1
+    assert (try parse_at(data,2)) is .Err(Invalid {})
+}
+
+test "damaged TTC offsets and name records" (seed: u64, mut t: std.Tape) {
+    let data = collection()
+    let at = if t.pick(2) == 0 { t.pick(188) } else { 976+t.pick(48) }
+    data[at] = data[at] ^ t.uint_span(1,255).to_u8()
+    let index = t.pick(3)
+    let cut = t.pick(1025)
+    assert (try describe(data[..t.pick(12)],index,1)) is .Err(Invalid {})
+    for size in [cut,1024u64] {
+        if (try describe(data[..size],index,1)) is .Ok(d) {
+            assert d.family.len() <= 768
+            assert d.index == index
+        }
+        if (try parse_at(data[..size],index)) is .Ok(face) {
+            assert metrics(face).units <= 16384
+        }
+    }
+}

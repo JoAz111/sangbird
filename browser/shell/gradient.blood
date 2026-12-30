@@ -1,0 +1,217 @@
+/// Space themes adapted from Cra d0fc6914 SpaceGradient.swift (MIT, see NOTICE.md).
+namespace shell
+
+pub const GRADIENT_ANGLE: f64 = 45.0
+pub const GRADIENT_REACH: f64 = 0.76
+pub const OVERLAY_PEAK: f64 = 0.92
+pub const OVERLAY_CURVE: f64 = 0.7
+
+@derive(Copy)
+pub struct GradientPoint { pub x: f64, pub y: f64 }
+@derive(Copy)
+pub struct GradientAxis { pub start: GradientPoint, pub end: GradientPoint }
+
+/// Project the far corner onto a fixed 45 degree axis in window points.
+pub fn axis(width: f64, height: f64) -> GradientAxis {
+    let w = width.max(0.0)
+    let h = height.max(0.0)
+    let d = GRADIENT_REACH * (w + h) / 2.0
+    assert d >= 0.0
+    assert d <= w + h
+    GradientAxis {
+        start: GradientPoint { x: 0.0, y: 0.0 }
+        end: GradientPoint { x: d, y: d }
+    }
+}
+
+/// Compensate for a layer projecting in normalized coordinates on a nonsquare frame.
+pub fn unit_end(width: f64, height: f64) -> GradientPoint {
+    let w = width.max(0.0)
+    let h = height.max(0.0)
+    let n = w * w + h * h
+    if n == 0.0 { return GradientPoint { x: 1.0, y: 1.0 } }
+    let d = axis(w, h).end.x
+    let point = GradientPoint { x: 2.0 * d * w / n, y: 2.0 * d * h / n }
+    assert point.x >= 0.0
+    assert point.y >= 0.0
+    point
+}
+
+/// The colors beyond the last stop stay flat through the bottom right corner.
+pub fn position(x: f64, y: f64, width: f64, height: f64) -> f64 {
+    let end = axis(width, height).end
+    let n = end.x * end.x + end.y * end.y
+    if n == 0.0 { return 0.0 }
+    let t = ((x * end.x + y * end.y) / n).clamp(0.0, 1.0)
+    assert t >= 0.0
+    assert t <= 1.0
+    t
+}
+
+/// Extended sRGB with straight opacity; P3 themes can cross either gamut boundary.
+@derive(Copy)
+pub struct Rgba { pub r: f64, pub g: f64, pub b: f64, pub a: f64 = 1.0 }
+
+@derive(Copy)
+priv struct Oklab { light: f64, a: f64, b: f64 }
+
+/// Divide by a shared scale before exponentiation only for extreme finite inputs.
+/// The linear branch uses the corresponding scale raised to 2.4.
+priv fn linear_channel(v: f64, scale: f64) -> f64 {
+    let a = v.abs()
+    if a <= 0.04045 {
+        if scale == 1.0 { return v / 12.92 }
+        return v / 12.92 * (1.0 / scale).pow(2.4)
+    }
+    let y = ((a + 0.055) / 1.055 / scale).pow(2.4)
+    assert y.is_finite()
+    assert y >= 0.0
+    y.copysign(v)
+}
+
+/// Signed LMS roots preserve negative excursions through Cra's forward transform.
+priv fn oklab(c: Rgba, scale: f64) -> Oklab {
+    let r = linear_channel(c.r, scale)
+    let g = linear_channel(c.g, scale)
+    let b = linear_channel(c.b, scale)
+    let l = (0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b).cbrt()
+    let m = (0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b).cbrt()
+    let s = (0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b).cbrt()
+    let lab = Oklab {
+        light: 0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s
+        a: 1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s
+        b: 0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s
+    }
+    assert lab.light.is_finite()
+    assert lab.a.is_finite()
+    assert lab.b.is_finite()
+    lab
+}
+
+/// Undo the common scale after the inverse power, saturating only at f64 overflow.
+priv fn encode_channel(v: f64, scale: f64) -> f64 {
+    let a = v.abs()
+    if a == 0.0 { return v }
+    if scale == 1.0 && a <= 0.0031308 { return v * 12.92 }
+    let root = a.pow(1.0 / 2.4) * scale
+    if scale > 1.0 && root <= std.f64.pow(0.0031308, 1.0 / 2.4) {
+        return (root.pow(2.4) * 12.92).copysign(v)
+    }
+    let y = (1.055 * root - 0.055).min(std.f64.MAX)
+    assert y >= 0.0
+    assert y.is_finite()
+    y.copysign(v)
+}
+
+/// Interpolate in Oklab, bypassing the round trip at both ends for exact stop identity.
+pub fn mix(x: Rgba, y: Rgba, t: f64) -> Rgba {
+    if t <= 0.0 { return x }
+    if t >= 1.0 { return y }
+    let peak = x.r.abs().max(x.g.abs()).max(x.b.abs())
+        .max(y.r.abs()).max(y.g.abs()).max(y.b.abs())
+    // 120 * 2.4 = 288 leaves twenty decimal orders for both matrices and cubing.
+    let scale = if peak > 1e120 { peak } else { 1.0 }
+    let p = oklab(x, scale)
+    let q = oklab(y, scale)
+    let light = p.light + (q.light - p.light) * t
+    let a = p.a + (q.a - p.a) * t
+    let b = p.b + (q.b - p.b) * t
+    let l = (light + 0.3963377774 * a + 0.2158037573 * b).pow(3.0)
+    let m = (light - 0.1055613458 * a - 0.0638541728 * b).pow(3.0)
+    let s = (light - 0.0894841775 * a - 1.2914855480 * b).pow(3.0)
+    // Opposite signs at the f64 limits can overflow the alpha difference.
+    let alpha = x.a + (y.a - x.a) * t
+    if !alpha.is_finite() { alpha = x.a * (1.0 - t) + y.a * t }
+    assert alpha.is_finite()
+    assert l.is_finite()
+    assert m.is_finite()
+    assert s.is_finite()
+    Rgba {
+        r: encode_channel(4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s, scale)
+        g: encode_channel(-1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s, scale)
+        b: encode_channel(-0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s, scale)
+        a: alpha
+    }
+}
+
+/// Evenly spaced stops; an empty gradient is transparent.
+pub fn color(stops: Vec<Rgba>, t: f64) -> Rgba {
+    if stops.is_empty() { return Rgba { r: 0.0, g: 0.0, b: 0.0, a: 0.0 } }
+    if stops.len() == 1 || t <= 0.0 { return stops[0] }
+    let last = stops.len() - 1
+    if t >= 1.0 { return stops[last] }
+    let p = t * last.to_f64()
+    let i = if p.to_u64() >= last { last - 1 } else { p.to_u64() }
+    assert i + 1 < stops.len()
+    assert p >= i.to_f64()
+    assert p <= (i + 1).to_f64()
+    mix(stops[i], stops[i + 1], p - i.to_f64())
+}
+
+/// A layer owns at most 65535 samples; even a zero request keeps both endpoints.
+pub fn samples(stops: Vec<Rgba>, count: u16) -> Vec<Rgba> {
+    let n = if count < 2 { 2u64 } else { count.to_u64() }
+    let out: Vec<Rgba> = []
+    for i in 0..n {
+        out.push(color(stops, i.to_f64() / (n - 1).to_f64()))
+    }
+    assert out.len() >= 2
+    assert out.len() == n
+    out
+}
+
+/// The third color fades in vertically, independently of the base axis.
+pub fn overlay_opacity(t: f64) -> f64 {
+    let value = OVERLAY_PEAK * t.clamp(0.0, 1.0).pow(OVERLAY_CURVE)
+    assert value >= 0.0
+    assert value <= OVERLAY_PEAK
+    value
+}
+
+/// Use the same bounded sample count and spacing as the base layer.
+pub fn overlay_opacities(count: u16) -> Vec<f64> {
+    let n = if count < 2 { 2u64 } else { count.to_u64() }
+    let out: Vec<f64> = []
+    for i in 0..n {
+        out.push(overlay_opacity(i.to_f64() / (n - 1).to_f64()))
+    }
+    assert out[0] == 0.0
+    assert out[n - 1] == OVERLAY_PEAK
+    out
+}
+
+/// Preserve the overlay's share of tint over translucent material.
+pub fn overlay_layer_opacity(t: f64, base_opacity: f64) -> f64 {
+    let r = overlay_opacity(t)
+    let a = base_opacity.clamp(0.0, 1.0)
+    let d = 1.0 - r + a * r
+    if d <= 0.0 { return 0.0 }
+    let value = a * r / d
+    assert value >= 0.0
+    assert value < 1.0
+    value
+}
+
+pub struct GradientLayers { pub base: Vec<str>, pub overlay: Option<str> }
+
+/// Theme strings stay in editor order; only the first three have a layer.
+pub fn layers(colors: Vec<str>) -> GradientLayers {
+    let base: Vec<str> = []
+    let n = if colors.len() > 2 { 2u64 } else { colors.len() }
+    for i in 0..n { base.push(colors[i].clone()) }
+    let overlay: Option<str> = if colors.len() > 2 { .Some(colors[2].clone()) } else { .None }
+    assert base.len() <= 2
+    assert !overlay.is_some() || base.len() == 2
+    GradientLayers { base, overlay }
+}
+
+/// Composite one vertical sample over the diagonal base, in straight channels.
+pub fn composite(base: Rgba, overlay: Rgba, t: f64) -> Rgba {
+    let a = overlay_opacity(t) * overlay.a
+    Rgba {
+        r: base.r + (overlay.r - base.r) * a
+        g: base.g + (overlay.g - base.g) * a
+        b: base.b + (overlay.b - base.b) * a
+        a: base.a + (1.0 - base.a) * a
+    }
+}

@@ -1,0 +1,30 @@
+/// Synthetic workloads. Input arrives in integer slot zero; other slots start at zero.
+namespace jitlab
+
+/// Sum 0 through n-1. Inputs in the benchmark fit exactly in a JavaScript Number.
+priv fn counted() -> Vec<jit.Op> {
+    [
+        jit.Op { kind: .Const, d: 3, imm: 1 },
+        jit.Op { kind: .Jump, imm: 4 },
+        jit.Op { kind: .Add, d: 2, a: 2, b: 1 },
+        jit.Op { kind: .Add, d: 1, a: 1, b: 3 },
+        jit.Op { kind: .Less, a: 1, b: 0, imm: 2 },
+        jit.Op { kind: .Return, a: 2 },
+    ]
+}
+
+/// Keep n across the first call and its result across the second.
+priv fn fib() -> Vec<jit.Op> {
+    [
+        jit.Op { kind: .Const, d: 1, imm: 2 },
+        jit.Op { kind: .Less, b: 1, imm: 9 },
+        jit.Op { kind: .Const, d: 2, imm: 1 },
+        jit.Op { kind: .Sub, d: 2, b: 2 },
+        jit.Op { kind: .SelfCall, d: 2, a: 2 },
+        jit.Op { kind: .Sub, d: 3, b: 1 },
+        jit.Op { kind: .SelfCall, d: 3, a: 3 },
+        jit.Op { kind: .Add, a: 2, b: 3 },
+        jit.Op { kind: .Return },
+        jit.Op { kind: .Return },
+    ]
+}

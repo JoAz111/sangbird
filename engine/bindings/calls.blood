@@ -1,0 +1,298 @@
+/// Document zero and stable node IDs occupy the first host range. Events follow it.
+namespace bindings
+
+/// Match a dispatch key against a fixed set of supported operations.
+priv fn listed(key: str, names: [str]) -> bool {
+    for name in names { if name == key { return true } }
+    false
+}
+
+pub struct Rejected { pub reason: str = "unsupported receiver, operation or argument" }
+pub enum Reply {
+    Result { value: js.Value = .Undefined }
+    Mutation { node: u64, name: str }
+    Enqueue { job: js.Value }
+    Timer { job: js.Value, delay: u64, repeat: bool, argument: Option<js.Value> }
+    Animation { job: js.Value }
+    Cancel { id: u64, animation: bool }
+    Query { selector: str, all: bool, root: Option<u64> = .None, mode: str = "" }
+    Markup { node: u64, outer: bool, input: Option<str>, position: str = "" }
+    Dispatch { target: u64, event: u64 }
+    Log { text: Vec<u16> }
+}
+
+/// Validate both the host range and the current arena before indexing.
+priv fn node_id(doc: dom.Document, value: js.Value) -> u64 fails { Rejected } {
+    let .Host { id } = value else { fail Rejected {} }
+    let slot = dom.resolve(doc, id) ?? fail Rejected {}
+    assert slot < dom.NODES_MAX
+    assert dom.occupied(doc, slot)
+    slot
+}
+
+/// Missing relatives are null; document and event handles cannot alias a node.
+pub fn wrapper(doc: dom.Document, id: Option<u64>) -> js.Value {
+    if id is .Some(i) {
+        assert i < dom.NODES_MAX
+        return .Host { id: dom.handle(doc, i) }
+    }
+    .Null
+}
+
+/// HTML dfb63a41 source:12780 restricts head/body to direct children of html.
+priv fn first(doc: dom.Document, tag: str) -> Option<u64> {
+    for id in dom.preorder(doc) {
+        let node = doc.nodes[id]
+        if node.ns != .Html { continue }
+        if node.tag != tag && !(tag == "body" && node.tag == "frameset") { continue }
+        if tag == "body" || tag == "head" {
+            let p = node.parent ?? continue
+            if doc.nodes[p].tag != "html" || doc.nodes[p].parent.is_some() { continue }
+        }
+        assert node.connected
+        assert id < dom.NODES_MAX
+        return .Some(id)
+    }
+    .None
+}
+
+/// HTML source:12684 uses direct child text and collapses ASCII whitespace.
+pub fn title(doc: dom.Document) -> Vec<u16> {
+    let id = first(doc, "title") ?? return []
+    let child = doc.nodes[id].first_child
+    let units: Vec<u16> = []
+    let space = false
+    // Ends: each iteration advances to a distinct sibling.
+    while child is .Some(c) {
+        assert doc.nodes[c].parent == .Some(id)
+        assert doc.nodes[c].connected
+        child = doc.nodes[c].next_sibling
+        if doc.nodes[c].tag != "#text" { continue }
+        for unit in dom.text_content(doc, c) {
+            if unit == 9 || unit == 10 || unit == 12 || unit == 13 || unit == 32 {
+                space = !units.is_empty()
+                continue
+            }
+            if space { units.push(32) }
+            units.push(unit)
+            space = false
+        }
+    }
+    units
+}
+
+/// Document methods accept detached creation and connected lookup in the same turn.
+priv fn document(mut doc: dom.Document, call: js.Call) -> Reply fails {
+    Rejected, js.Fault, dom.Invalid
+} {
+    let name = call.name
+    if call.kind is .Get {
+        if name == "body" { return .Result { value: wrapper(doc, first(doc, "body")) } }
+        if name == "documentElement" { return .Result { value: wrapper(doc, first(doc, "html")) } }
+        if name == "doctype" { return .Result { value: wrapper(doc, first(doc, "#doctype")) } }
+        if name == "title" { return .Result { value: .Text { units: title(doc) } } }
+        return .Result {}
+    }
+    if name == "createDocumentFragment" && call.kind is .Method {
+        let id = dom.fragment(mut doc)?
+        return .Result { value: wrapper(doc, .Some(id)) }
+    }
+    let arg = call.args.get(0) ?? fail Rejected {}
+    let units = js.stringify(arg)?
+    if call.kind is .Set { .. } {
+        if name != "title" { fail Rejected {} }
+        let title = first(doc, "title")
+        if title.is_none() {
+            let head = first(doc, "head") ?? return .Result {}
+            title = .Some(dom.insert(mut doc, .Some(head), "title", "")?)
+        }
+        let id = title ?? fail Rejected {}
+        dom.set_text_content(mut doc, id, units)?
+        assert doc.nodes[id].connected
+        assert doc.nodes[id].tag == "title"
+        return .Result {}
+    }
+    if name == "getElementById" { return .Result { value: wrapper(doc, dom.by_id(doc, units)) } }
+    let text = std.utf16.utf16_to_utf8_lossy(units)
+    if name == "querySelector" || name == "querySelectorAll" {
+        return .Query { selector: text, all: name == "querySelectorAll" }
+    }
+    let id = if name == "createElement" { dom.create_element(mut doc, text)? }
+        else if name == "createTextNode" { dom.create_text(mut doc, text)? }
+        else { fail Rejected {} }
+    if name == "createTextNode" { dom.set_text_content(mut doc, id, units)? }
+    assert !doc.nodes[id].connected
+    assert doc.nodes[id].parent.is_none()
+    .Result { value: wrapper(doc, .Some(id)) }
+}
+
+/// Reflect attributes and tree edges directly from the live arena.
+priv fn read(doc: dom.Document, id: u64, key: str) -> js.Value requires id < doc.nodes.len() {
+    let node = doc.nodes[id]
+    if node.tag == "#pi" && (key == "target" || key == "nodeName") {
+        return .Text { units: std.utf16.utf8_to_utf16(dom.target(doc, id)) }
+    }
+    if node.tag == "#doctype" {
+        if key == "textContent" { return .Null }
+        if key == "name" || key == "nodeName" {
+            return .Text { units: std.utf16.utf8_to_utf16(dom.data(doc, id)) }
+        }
+        if key == "publicId" { return .Text { units: std.utf16.utf8_to_utf16(doc.public_id) } }
+        if key == "systemId" { return .Text { units: std.utf16.utf8_to_utf16(doc.system_id) } }
+    }
+    if key == "textContent" { return .Text { units: dom.text_content(doc, id) } }
+    if key == "parentNode" {
+        if node.connected && node.parent.is_none() { return .Host { id: 0 } }
+        return wrapper(doc, node.parent)
+    }
+    if key == "firstChild" { return wrapper(doc, node.first_child) }
+    if key == "lastChild" { return wrapper(doc, node.last_child) }
+    if key == "nextSibling" { return wrapper(doc, node.next_sibling) }
+    if key == "previousSibling" { return wrapper(doc, node.prev_sibling) }
+    if key == "isConnected" { return .Boolean { value: node.connected } }
+    if key == "nodeType" {
+        if node.tag == "#fragment" { return .Number { value: 11.0 } }
+        let n: u64 = if node.tag == "#text" { 3 } else if node.tag == "#comment" { 8 }
+            else if node.tag == "#doctype" { 10 } else if node.tag == "#pi" { 7 } else { 1 }
+        return .Number { value: n.to_f64() }
+    }
+    if node.tag.starts_with("#") {
+        assert dom.attributes(doc, id).is_empty()
+        if key == "nodeName" { return .Text { units: std.utf16.utf8_to_utf16(node.tag) } }
+        return .Undefined
+    }
+    if key == "tagName" || key == "nodeName" {
+        if node.ns != .Html { return .Text { units: std.utf16.utf8_to_utf16(node.tag) } }
+        return .Text { units: std.utf16.utf8_to_utf16(std.text.ascii_upper_str(node.tag)) }
+    }
+    for i in 0..3 {
+        let names = ["classList", "style", "dataset"]
+        if key == names[i] {
+            return .Host { id: (i + 1) * dom.HANDLE_MAX + dom.handle(doc, id) }
+        }
+    }
+    if key == "id" || key == "className" {
+        let name = if key == "id" { "id" } else { "class" }
+        return .Text { units: dom.attribute(doc, id, name) ?? [] }
+    }
+    .Undefined
+}
+
+/// Validate both node arguments before moving an existing subtree.
+priv fn mutate(mut doc: dom.Document, id: u64, call: js.Call) -> Reply fails {
+    Rejected, dom.Invalid
+} {
+    let child = node_id(doc, call.args[0])?
+    let name = call.name
+    let result = child
+    if name == "appendChild" { let _ = dom.append_child(mut doc, id, child)? }
+    else if name == "removeChild" { let _ = dom.remove_child(mut doc, id, child)? }
+    else {
+        let other = call.args.get(1) ?? fail Rejected {}
+        if name == "replaceChild" {
+            let old = node_id(doc, other)?
+            result = dom.replace_child(mut doc, id, child, old)?
+            assert result == old
+        } else if name == "insertBefore" {
+            let before: Option<u64> = .None
+            if !(other is .Null) { before = .Some(node_id(doc, other)?) }
+            let _ = dom.insert_before(mut doc, id, child, before)?
+        } else { fail Rejected {} }
+    }
+    if name == "removeChild" || doc.nodes[child].tag == "#fragment" {
+        assert doc.nodes[child].parent.is_none()
+    }
+    else { assert doc.nodes[child].parent == .Some(id) }
+    assert !doc.nodes[result].connected || doc.nodes[result].parent == .Some(id)
+    .Result { value: wrapper(doc, .Some(result)) }
+}
+
+/// Keep argument conversion separate from fragment parsing and live tree replacement.
+priv fn markup_request(id: u64, call: js.Call) -> Reply fails { Rejected, js.Fault } {
+    assert id < dom.NODES_MAX
+    if call.name == "insertAdjacentHTML" {
+        if call.args.len() < 2 { fail Rejected {} }
+        let position = std.text.ascii_lower_str(string(call.args[0])?)
+        if !listed(position, ["beforebegin", "afterbegin", "beforeend", "afterend"]) {
+            return .Markup { node: id, outer: false, input: .Some(""), position: "invalid" }
+        }
+        return .Markup { node: id, outer: false, input: .Some(string(call.args[1])?), position }
+    }
+    assert call.name == "innerHTML" || call.name == "outerHTML"
+    let input: Option<str> = .None
+    if call.kind is .Set { .. } {
+        let value = call.args.get(0) ?? fail Rejected {}
+        input = .Some(if value is .Null { "" } else { string(value)? })
+    }
+    .Markup { node: id, outer: call.name == "outerHTML", input }
+}
+
+/// Dispatch synchronous node operations. Attribute writes retain their diagnostic label.
+pub fn dispatch(mut doc: dom.Document, call: js.Call) -> Reply fails {
+    Rejected, js.Fault, dom.Invalid
+} {
+    if call.receiver is .Host { id: 0 } { return document(mut doc, call)? }
+    let id = node_id(doc, call.receiver)?
+    let key = call.name
+    if !doc.nodes[id].tag.starts_with("#") &&
+        listed(key, ["innerHTML", "outerHTML", "insertAdjacentHTML"]) {
+        return markup_request(id, call)?
+    }
+    if call.kind is .Get { return .Result { value: read(doc, id, key) } }
+    if key == "cloneNode" && call.kind is .Method {
+        let deep = (call.args.get(0) ?? js.Value.Undefined) is .Boolean { value: true }
+        let copy = dom.clone_node(mut doc, id, deep)?
+        return .Result { value: wrapper(doc, .Some(copy)) }
+    }
+    if call.kind is .Method && listed(key, ["append", "prepend", "remove", "before", "after"]) {
+        return adjacent(mut doc, id, call)?
+    }
+    let arg = call.args.get(0) ?? fail Rejected {}
+    if call.kind is .Set { .. } {
+        let units = js.stringify(arg)?
+        if key == "textContent" {
+            if doc.nodes[id].tag == "#doctype" { return .Result {} }
+            if arg is .Null { units.clear() }
+            dom.set_text_content(mut doc, id, units)?
+            assert dom.text_content(doc, id) == units
+        } else {
+            let name = if key == "id" { "id" } else if key == "className" { "class" }
+                else { fail Rejected {} }
+            dom.set_attribute(mut doc, id, name, units)?
+            assert dom.has_attribute(doc, id, name)
+        }
+        return .Result {}
+    }
+    if key.ends_with("Child") || key == "insertBefore" { return mutate(mut doc, id, call)? }
+    if key == "contains" {
+        if arg is .Null { return .Result { value: .Boolean { value: false } } }
+        let other = node_id(doc, arg)?
+        return .Result { value: .Boolean { value: dom.event_path(doc, other).contains(id) } }
+    }
+    if !dom.container(doc, id) { fail Rejected {} }
+    let text = std.utf16.utf16_to_utf8_strict(js.stringify(arg)?) ?? fail Rejected {}
+    if listed(key, ["querySelector", "querySelectorAll", "matches", "closest"]) {
+        return .Query { selector: text, all: key == "querySelectorAll", root: .Some(id),
+            mode: key.clone() }
+    }
+    let name = std.text.ascii_lower_str(text)
+    if key == "getAttribute" {
+        if dom.attribute(doc, id, name) is .Some(units) {
+            return .Result { value: .Text { units: units.clone() } }
+        }
+        return .Result { value: .Null }
+    }
+    if key == "hasAttribute" {
+        return .Result { value: .Boolean { value: dom.has_attribute(doc, id, name) } }
+    }
+    if key == "removeAttribute" {
+        let _ = dom.remove_attribute(mut doc, id, name)
+        assert !dom.has_attribute(doc, id, name)
+        return .Result {}
+    }
+    if key != "setAttribute" || call.args.len() < 2 { fail Rejected {} }
+    let units = js.stringify(call.args[1])?
+    dom.set_attribute(mut doc, id, name, units)?
+    assert dom.attribute(doc, id, name) == .Some(units)
+    .Mutation { node: id, name }
+}

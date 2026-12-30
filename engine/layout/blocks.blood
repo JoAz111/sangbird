@@ -1,0 +1,387 @@
+/// Iterative block and single-line flex formatting. A synthetic final node owns the viewport.
+namespace layout
+
+priv const TEXT_BYTES_MAX: u64 = 6291456
+priv const LINES_MAX: u64 = 65536
+
+/// Validate parent order and record the nearest positioned ancestor in one preorder pass.
+priv fn tree(doc: dom.Document, styles: Vec<style.Computed>, view_size: View,
+    natural: Vec<Natural>, mut text: Vec<Vec<web_text.Line>>, mut truncated: bool,
+    mut book: fonts.Book)
+    -> Vec<Item> fails {
+    Invalid
+} {
+    let n = doc.nodes.len()
+    let bad = Invalid { reason: "layout inputs" }
+    if n > dom.NODES_MAX || n != styles.len() { fail bad }
+    let items: Vec<Item> = Vec.filled(n + 1, Item { parent: n })
+    let positioned: Vec<u64> = Vec.filled(n + 1, n)
+    let bytes: u64 = 0
+    let lines: u64 = 0
+    items[n].axes[0] = Axis { size: view_size.width, automatic: false }
+    items[n].axes[1] = Axis { size: view_size.height, automatic: false }
+    for i in 0..n {
+        let p = doc.nodes[i].parent ?? n
+        if p != n && p >= i { fail bad }
+        let s = styles[i]
+        let mode = style.get(s, "position").unit
+        positioned[i] = if mode == "static" { positioned[p] } else { i }
+        if doc.nodes[i].tag == "#text" && p != n && !items[p].skip {
+            let source = dom.data(doc, i)
+            if source.len() > TEXT_BYTES_MAX - bytes || lines >= LINES_MAX {
+                truncated = true
+                items[i].skip = true
+                continue
+            }
+            bytes += source.len()
+            items[i] = anonymous(doc.nodes[p].tag,source,p,items[p],styles[p],mut text[i],mut book)
+            items[i].owner = p
+            lines += text[i].len()
+            if lines > LINES_MAX {
+                truncated = true
+                text[i].truncate(text[i].len() - (lines - LINES_MAX))
+            }
+            continue
+        }
+        if items[p].skip || s.hidden || s.display == "none" {
+            items[i].skip = true
+            continue
+        }
+        let absolute = mode == "absolute"
+        let parent = if absolute { positioned[p] } else { p }
+        assert parent == n || parent < i
+        let item = Item { parent, absolute, owner: p, hard_break: doc.nodes[i].tag == "br" }
+        let container = if absolute { containing(items[parent]) } else { items[parent] }
+        prepare(s, container, mut item, view_size)
+        if absolute { item.inline_level = false }
+        item.flatten = s.display == "inline" && !absolute && !container.flex && !item.floating &&
+            doc.nodes[i].tag != "img" && !item.hard_break && item.axes[0].automatic &&
+            item.axes[1].automatic && item.axes[0].start == 0 && item.axes[0].end == 0
+        if doc.nodes[i].tag == "img" {
+            replaced(mut item, doc, i, natural, s, mut text[i])
+        } else if item.inline_level && item.axes[0].automatic {
+            item.axes[0].size = clamp(item.axes[0], inner(container.axes[0]))
+        }
+        for a in item.axes { assert a.size <= BOX_MAX }
+        items[i] = item
+    }
+    assert items.len() == n + 1
+    items
+}
+
+/// A line contains atomic inline fragments until the next margin box would overflow.
+priv struct Cursor {
+    pub floats: Floats = Floats {}
+    pub x: i64 = 0
+    pub y: i64 = 0
+    pub line: i64 = 0
+    pub previous: Strut = Strut {}
+    pub pending: bool = false
+    pub space: i64 = 0
+    pub widest: i64 = 0
+}
+
+/// Share the line break decision between automatic height measurement and final placement.
+priv fn advance(mut cursor: Cursor, item: Item, width: i64) -> (i64, i64) {
+    let x = item.axes[0]
+    let y = item.axes[1]
+    assert x.size >= 0
+    assert y.size >= 0
+    if item.floating { return floating(mut cursor, item, width) }
+    if item.shared {
+        if item.first {
+            cursor.y += cursor.line
+            cursor.line = item.group_height
+            cursor.pending = item.group_height > 0
+            if cursor.pending {
+                cursor.y += cursor.previous.positive + cursor.previous.negative
+                cursor.previous = Strut {}
+            }
+            cursor.widest = std.num.max(cursor.widest, item.group_width)
+        }
+        return (item.local_x, cursor.y + item.local_y)
+    }
+    let gap = std.num.max(cursor.space, item.leading_space)
+    let outer = x.before + x.size + x.after
+    if item.anonymous && y.size == 0 {
+        cursor.space = gap
+        return (cursor.x, cursor.y)
+    }
+    if cursor.pending && (!item.inline_level || cursor.x + gap + outer > width) {
+        cursor.y += cursor.line
+        cursor.line = 0
+        cursor.x = 0
+        cursor.pending = false
+    }
+    cursor.space = item.trailing_space
+    if item.inline_level {
+        if cursor.pending { cursor.x += gap }
+        cursor.y += cursor.previous.positive + cursor.previous.negative
+        cursor.previous = Strut {}
+        let start = cursor.x + x.before
+        cursor.x += outer
+        cursor.widest = std.num.max(cursor.widest, cursor.x)
+        cursor.pending = true
+        cursor.line = std.num.max(cursor.line, y.before + y.size + y.after)
+        return (start, cursor.y + y.before)
+    }
+    let gap_set = adjoining(cursor.previous, item.top_margin)
+    if item.through && !item.clear_left && !item.clear_right {
+        cursor.previous = adjoining(gap_set, item.bottom_margin)
+        spill(mut cursor, item, cursor.y + gap_set.positive + gap_set.negative, width)
+        return (x.before, cursor.y + gap_set.positive + gap_set.negative)
+    }
+    cursor.y += gap_set.positive + gap_set.negative
+    if item.clear_left { cursor.y = std.num.max(cursor.y, cursor.floats.left_end) }
+    if item.clear_right { cursor.y = std.num.max(cursor.y, cursor.floats.right_end) }
+    let left = x.before
+    cursor.floats.available = x.size
+    if item.independent && (!cursor.floats.left.is_empty() || !cursor.floats.right.is_empty()) {
+        let min = if x.automatic { x.lower } else { x.size }
+        let (a, b, top) = opportunity(mut cursor.floats, cursor.y, width, min)
+        cursor.y = top
+        left = std.num.max(a, x.before)
+        cursor.floats.available = b - left - x.after
+    }
+    cursor.widest = std.num.max(cursor.widest, outer)
+    let top = cursor.y
+    spill(mut cursor, item, top, width)
+    cursor.y += y.size
+    cursor.previous = item.bottom_margin
+    (left, top)
+}
+
+/// Establish intrinsic heights bottom-up before distributing free space.
+priv fn intrinsic(mut items: Vec<Item>, children: Vec<Vec<u64>>, doc: dom.Document,
+    styles: Vec<style.Computed>, mut text: Vec<Vec<web_text.Line>>, mut book: fonts.Book) -> bool {
+    let n = items.len() - 1
+    let remaining = LINES_MAX
+    assert children.len() == items.len()
+    for k in 0..n {
+        let i = n - k - 1
+        let p = items[i]
+        if p.skip || p.anonymous || p.replaced || p.flatten { continue }
+        if !p.flex {
+            compose(mut items, children[i], doc, styles, mut text, i, mut remaining,mut book)
+        }
+        margins(mut items, children[i], i)
+        let y: i64 = 0
+        let cursor = Cursor {}
+        for j in children[i] {
+            assert j > i
+            let a = items[j].axes[1]
+            if p.flex && p.main == 0 {
+                y = std.num.max(y, a.before + a.size + a.after)
+            } else if p.flex {
+                let size = basis(items[j], 1)
+                y += a.before + size + a.after + p.gap
+            } else {
+                let pos = advance(mut cursor, items[j], inner(p.axes[0]))
+                if items[j].clipped && !items[j].inline_level && !items[j].floating {
+                    items[i].baseline = .Some(pos.1 + a.size + a.after)
+                } else if !items[j].floating && (!items[j].shared || items[j].first) &&
+                    items[j].baseline is .Some(last) {
+                    let start = if items[j].shared { cursor.y } else { pos.1 + a.start }
+                    items[i].baseline = .Some(start + last)
+                }
+            }
+        }
+        if p.flex && p.main == 1 && !children[i].is_empty() { y -= p.gap }
+        let x = p.axes[0]
+        if (p.inline_level || p.floating) && x.automatic {
+            items[i].axes[0].size = clamp(x, cursor.widest + x.start + x.end)
+            if !children[i].is_empty() {
+                let last = children[i].len() - 1
+                items[i].leading_space = items[children[i][0]].leading_space
+                items[i].trailing_space = items[children[i][last]].trailing_space
+            }
+        }
+        export_bands(mut items[i], cursor.floats)
+        if !p.axes[1].automatic { continue }
+        let axis = p.axes[1]
+        if !p.flex {
+            y = cursor.y + cursor.line + cursor.previous.positive + cursor.previous.negative
+            if p.independent || p.parent == n {
+                y = std.num.max(y, std.num.max(cursor.floats.left_end, cursor.floats.right_end))
+            }
+        }
+        if styles[i].display == "list-item" && y == 0 &&
+            style.get(styles[i], "list-style-type").unit != "none" {
+            y = font_strut(mut book,styles[i],i).height
+        }
+        let size = clamp(axis, y + axis.start + axis.end)
+        if size > 0 { items[i].through = false }
+        assert size <= BOX_MAX
+        items[i].axes[1].size = size
+    }
+    remaining == 0
+}
+
+/// Place normal-flow blocks locally; relative offsets are applied after siblings are placed.
+priv fn blocks(mut items: Vec<Item>, ids: Vec<u64>, styles: Vec<style.Computed>,
+    parent: Item, view_size: View) {
+    let cursor = Cursor {}
+    for i in ids {
+        assert i < styles.len()
+        let s = styles[i]
+        let x = items[i].axes[0]
+        // Within this pass the viewport, style, and parent flex mode are immutable.
+        // Recompute an ordinary horizontal axis only if its percentage basis changed.
+        if items[i].measured_at != inner(parent.axes[0]) &&
+            !items[i].anonymous && !items[i].inline_level && !items[i].replaced &&
+            !items[i].floating {
+            x = measure(s, 0, parent, items[i].border_box, view_size)
+        }
+        let free = inner(parent.axes[0]) - x.size - x.before - x.after
+        if !items[i].inline_level && free > 0 && style.get(s, "margin-left").unit == "auto" {
+            let both = style.get(s, "margin-right").unit == "auto"
+            x.before = if both { free / 2 } else { free }
+        } else if parent.rtl && !items[i].inline_level && !items[i].floating &&
+            (free < 0 || style.get(s, "margin-right").unit != "auto") {
+            // CSS2 §10.3.3: resolve an overconstrained block from the inline start.
+            x.before += free
+        }
+        items[i].axes[0] = x.clone()
+        let location = advance(mut cursor, items[i], inner(parent.axes[0]))
+        if items[i].independent && !items[i].floating && !items[i].inline_level && x.automatic &&
+            !items[i].replaced {
+            items[i].axes[0].size = clamp(x, std.num.min(x.size, cursor.floats.available))
+        }
+        items[i].axes[0].origin = location.0
+        items[i].axes[1].origin = location.1
+        assert cursor.line >= 0
+    }
+}
+
+/// Resolve insets against the containing block, with leading edges winning over trailing.
+priv fn position(mut item: Item, parent: Item, s: style.Computed, view_size: View) {
+    let relative = style.get(s, "position").unit == "relative"
+    for d in 0..2 {
+        let p = parent.axes[d]
+        let a = item.axes[d]
+        let base = inner(p)
+        assert base >= 0
+        if item.absolute || relative {
+            let first = if d == 0 { "left" } else { "top" }
+            let last = if d == 0 { "right" } else { "bottom" }
+            let start = length(s, first, base, view_size)
+            let end = length(s, last, base, view_size)
+            if item.absolute {
+                if !item.replaced && a.automatic && start.is_some() && end.is_some() {
+                    a.size = clamp(a, base - (start ?? 0) - (end ?? 0) - a.before - a.after)
+                }
+                if start.is_none() && end.is_none() {
+                    a.origin += a.before
+                    item.axes[d] = a
+                    continue
+                }
+                a.origin = a.before + (start ?? 0)
+                if start.is_some() && end.is_some() &&
+                    style.get(s, "margin-$first").unit == "auto" {
+                    let free = base - (start ?? 0) - (end ?? 0) - a.size - a.after
+                    if style.get(s, "margin-$last").unit == "auto" {
+                        a.origin += if d == 0 { std.num.max(0, free / 2) } else { free / 2 }
+                    } else { a.origin += free }
+                }
+                if (start.is_none() || (d == 0 && parent.rtl &&
+                    style.get(s, "margin-left").unit != "auto")) && end.is_some() {
+                    a.origin = base - a.size - a.after - (end ?? 0)
+                }
+            } else { a.origin += start ?? (0 - (end ?? 0)) }
+        }
+        assert a.size >= 0
+        a.origin += p.origin + p.start
+        item.axes[d] = a
+    }
+}
+
+/// Existing width-only callers use a square initial containing block.
+pub fn flow(doc: dom.Document, styles: Vec<style.Computed>, width: u64) -> Scene fails { Invalid } {
+    let scene = flow_viewport(doc, styles, width, width)?
+    assert scene.revision == doc.revision
+    assert scene.boxes.len() <= doc.nodes.len()
+    scene
+}
+
+/// Traverse parents before children for final coordinates, then emit in DOM paint order.
+pub fn flow_viewport(doc: dom.Document, styles: Vec<style.Computed>, width: u64,
+    height: u64) -> Scene fails { Invalid } {
+    flow_resources(doc, styles, width, height, [])?
+}
+
+/// Only natural dimensions and opaque resource indices cross into layout.
+pub fn flow_resources(doc: dom.Document, styles: Vec<style.Computed>, width: u64,
+    height: u64, natural: Vec<Natural>) -> Scene fails { Invalid } {
+    let book = fonts.Book {}
+    flow_fonts(doc,styles,width,height,natural,mut book)?
+}
+
+/// Reuse the page's parsed faces and width caches across reflows.
+pub fn flow_fonts(doc: dom.Document, styles: Vec<style.Computed>, width: u64,
+    height: u64, natural: Vec<Natural>, mut book: fonts.Book) -> Scene fails { Invalid } {
+    if width == 0 || width > 8192 || height == 0 || height > 8192 {
+        fail Invalid { reason: "viewport" }
+    }
+    let view_size = View { width: width.to_i64(), height: height.to_i64() }
+    let n = styles.len()
+    if n > dom.NODES_MAX { fail Invalid { reason: "node count" } }
+    let text: Vec<Vec<web_text.Line>> = Vec.filled(n, [])
+    let truncated = false
+    let items = tree(doc, styles, view_size, natural, mut text, mut truncated,mut book)?
+    let children = grouping(mut items, n)
+    if intrinsic(mut items, children, doc, styles, mut text,mut book) { truncated = true }
+    let scene = Scene { revision: doc.revision, scroll_height: height, truncated }
+    let propagated = false
+    let clips: Vec<Clip> = Vec.filled(n + 1, Clip {})
+    let backgrounds: Vec<u32> = Vec.filled(n + 1, 0xffffff)
+    let counters = ordinals(doc, styles)
+    let ends: Vec<i64> = Vec.filled(n + 1, 0)
+    for k in 0..n + 1 {
+        let i = if k == 0 { n } else { k - 1 }
+        if items[i].skip { continue }
+        if i != n {
+            let index = items[i].parent
+            let p = items[index]
+            static_position(mut items, i, mut ends)
+            if items[i].anonymous {
+                let owner = items[i].owner
+                emit(mut scene, text[i], items[i], p, styles[owner], clips[owner],
+                    backgrounds[owner])
+                continue
+            }
+            let parent = if items[i].absolute { containing(p) } else { p }
+            position(mut items[i], parent, styles[i], view_size)
+            let clip = clips[index]
+            let base = backgrounds[index]
+            let box = fragment(items[i], styles[i], clip, base)
+            if styles[i].display == "list-item" {
+                marker(mut scene, items[i], styles[i], clip, counters[i], base,mut book)
+            }
+            include_box(mut scene, items[i], box, clip, p.flex && !items[i].absolute)
+            backgrounds[i] = if box.visible { box.color ?? base } else { base }
+            clips[i] = if items[i].clipped {
+                restrict(clip, items[i])
+            } else { clip }
+            let tag = doc.nodes[i].tag
+            if items[i].replaced && box.visible {
+                place(mut scene, items[i], i, natural, clip, styles[i], text[i], backgrounds[i])
+            }
+            if !propagated && (tag == "html" || tag == "body") && box.visible {
+                if box.color is .Some(color) {
+                    scene.background = color
+                    box.color = .None
+                    propagated = true
+                }
+            }
+            scene.boxes.push(box)
+        }
+        let container = items[i]
+        if container.flex {
+            assert i < n
+            flex(mut items, children[i], container, styles[i])
+        } else { blocks(mut items, children[i], styles, container, view_size) }
+    }
+    assert scene.boxes.len() <= n
+    assert scene.marker_ink.len() <= scene.boxes.len()
+    scene
+}

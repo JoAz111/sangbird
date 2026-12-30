@@ -1,0 +1,7 @@
+/// Run the actual hooks against a disposable Git repository.
+Package {
+    name: "scenarios"
+    version: "0.0.1"
+    entry: "scenarios.main"
+    caps: [.Env, .Fs, .Process, .Stdio]
+}

@@ -1,0 +1,7 @@
+#!/bin/sh
+# Check the message before Git records private words, secrets or a tool credit.
+set -eu
+PATH="$HOME/.blood/bin:$PATH"
+file="$(cd "$(dirname "$1")" && pwd)/$(basename "$1")"
+cd "$(git rev-parse --show-toplevel)"
+exec nice -n 12 blood --frozen run check.main -- --message "$file"

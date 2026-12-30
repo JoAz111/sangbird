@@ -1,0 +1,21 @@
+tools/check/control.blood
+/// The callback, while loop and stateful expression each need a check.
+namespace check
+
+priv fn apply(f: fn() -> u64) -> u64 { f() }
+priv fn indirect() -> u64 { apply(indirect) }
+
+priv fn climb(n: u64) -> u64 {
+    let count = loop (i: u64 = 0) {
+        if i >= n { break i }
+        continue(i + 1)
+    }
+    let loop_count = count
+    if n > 0 { while loop_count > 0 { loop_count -= 1 } }
+    // Ends: the counter advances to n.
+    let final_count = loop (i: u64 = 0) {
+        if i >= n { break i }
+        continue(i + 1)
+    }
+    final_count
+}

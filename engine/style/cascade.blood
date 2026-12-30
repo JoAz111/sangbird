@@ -1,0 +1,296 @@
+/// CSS Cascade 5. Winners retain relative units until their containing block is known.
+namespace style
+
+/// Larger computed sizes clamp, so glyph work stays bounded without rejecting the page.
+pub const FONT_PX_MAX: u64 = 2048
+
+@derive(Eq)
+pub struct Computed {
+    pub list_depth: u64 = 0
+    pub in_list: bool = false
+    pub width: Option<u64> = .None
+    pub height: Option<u64> = .None
+    pub background: Option<u32> = .None
+    pub hidden: bool = false
+    pub display: str = "block"
+    pub color: u32 = 0
+    pub font_size: u64 = 16
+    pub visible: bool = true
+    pub values: Vec<Entry> = []
+}
+
+/// Apply a single author sheet without exposing parser dependencies to layout consumers.
+pub fn from_sheet(doc: dom.Document, source: str) -> Vec<Computed> fails { css.Invalid } {
+    let result = rebuild(doc, css.parse(source)?)
+    assert result.len() == doc.nodes.len()
+    assert result.len() <= dom.NODES_MAX
+    result
+}
+@derive(Eq)
+pub struct Entry { pub key: str, pub value: css.Value, pub rank: u64 = 0 }
+
+/// Initial values are independent of UA tag defaults, including for explicit initial.
+priv fn initial(key: str) -> css.Value {
+    if key == "font-family" { return css.Value { unit: "serif" } }
+    if key == "font-weight" { return css.Value { unit: "", amount: 400000 } }
+    if key == "font-style" { return css.Value { unit: "normal" } }
+    if key == "list-style-type" { return css.Value { unit: "disc" } }
+    if key == "font-size" { return css.Value { amount: 16000 } }
+    if key == "color" { return css.Value { unit: "rgb" } }
+    if key == "background-color" { return css.Value { unit: "rgb", alpha: 0 } }
+    if key.ends_with("-color") { return css.Value { unit: "currentcolor" } }
+    if key.starts_with("border-") && key.ends_with("-width") { return css.Value { amount: 3000 } }
+    if key == "flex-shrink" { return css.Value { unit: "", amount: 1000 } }
+    if key == "flex-grow" { return css.Value { unit: "" } }
+    if key == "display" { return css.Value { unit: "inline" } }
+    if key == "line-height" || key == "white-space" { return css.Value { unit: "normal" } }
+    if key == "text-align" { return css.Value { unit: "start" } }
+    if key == "text-decoration-line" { return css.Value { unit: "none" } }
+    if key == "visibility" || key == "overflow" { return css.Value { unit: "visible" } }
+    if key == "position" { return css.Value { unit: "static" } }
+    if key == "float" || key == "clear" { return css.Value { unit: "none" } }
+    if key == "vertical-align" { return css.Value { unit: "baseline" } }
+    if key == "direction" { return css.Value { unit: "ltr" } }
+    if key == "box-sizing" { return css.Value { unit: "content-box" } }
+    if key == "justify-content" { return css.Value { unit: "flex-start" } }
+    if key == "align-items" { return css.Value { unit: "stretch" } }
+    if key == "flex-direction" { return css.Value { unit: "row" } }
+    if key.starts_with("max-") || key.ends_with("-style") { return css.Value { unit: "none" } }
+    if listed(key, ["width", "height", "flex-basis", "top", "right", "bottom", "left"]) {
+        return css.Value { unit: "auto" }
+    }
+    css.Value {}
+}
+
+/// Read a computed longhand; missing entries retain their CSS initial value.
+pub fn get(s: Computed, key: str) -> css.Value {
+    for e in s.values { if e.key == key { return e.value.clone() } }
+    initial(key)
+}
+
+/// Later equal ranks win. Author declarations start one step above UA defaults.
+priv fn put(mut s: Computed, key: str, value: css.Value, rank: u64) {
+    for i in 0..s.values.len() {
+        if s.values[i].key != key { continue }
+        if s.values[i].rank <= rank {
+            s.values[i].value = value.clone()
+            s.values[i].rank = rank
+        }
+        return
+    }
+    s.values.push(Entry { key: key.clone(), value: value.clone(), rank })
+    assert s.values.len() <= 64
+}
+
+/// Install inherited values and UA rules before author declarations.
+priv fn defaults(doc: dom.Document, id: u64, parent: Computed) -> Computed {
+    let tag = doc.nodes[id].tag
+    assert !tag.is_empty()
+    let result = Computed { list_depth: parent.list_depth, in_list: parent.in_list }
+    for key in ["font-size", "line-height", "visibility", "color", "white-space",
+        "text-align", "text-decoration-line", "list-style-type", "font-style",
+        "font-family", "font-weight"] {
+        put(mut result, key, get(parent, key), 0)
+    }
+    rendering(mut result, doc, id)
+    if get(parent, "direction").unit == "rtl" {
+        put(mut result, "direction", css.Value { unit: "rtl" }, 0)
+    }
+    let blocks: Vec<str> = [
+        "html", "body", "div", "p", "section", "article", "main", "header", "footer", "nav",
+        "ul", "ol", "h1", "h2", "h3", "h4", "h5", "h6", "aside", "hgroup", "address",
+        "blockquote", "center", "dialog", "figure", "figcaption", "form", "hr", "legend",
+        "listing", "plaintext", "pre", "search", "xmp", "dir", "dd", "dl", "dt", "menu",
+    ]
+    if blocks.contains(tag) { put(mut result, "display", css.Value { unit: "block" }, 0) }
+    let unrendered: Vec<str> = [
+        "#text", "area", "base", "basefont", "datalist", "head", "link", "meta", "noembed",
+        "noframes", "noscript", "param", "rp", "script", "style", "template", "title",
+    ]
+    if unrendered.contains(tag) || dom.has_attribute(doc, id, "hidden") ||
+        (tag == "dialog" && !dom.has_attribute(doc, id, "open")) {
+        put(mut result, "display", css.Value { unit: "none" }, 0)
+    }
+    if tag == "body" {
+        for side in ["top", "right", "bottom", "left"] {
+            put(mut result, "margin-$side", css.Value { amount: 8000 }, 0)
+        }
+    }
+    assert result.values.len() >= 4
+    result
+}
+
+/// Preserve bounded fixed-point precision when resolving font-relative values.
+priv fn relative(v: css.Value, font: u64, root: u64, percent: bool) -> css.Value {
+    assert font <= 1000000
+    assert root <= 1000000
+    let n = v.amount
+    if v.unit == "em" { n *= font.to_i64() }
+    else if v.unit == "rem" { n *= root.to_i64() }
+    else if percent && v.unit == "%" { n = n * font.to_i64() / 100 }
+    else { return v.clone() }
+    css.Value { amount: std.num.max(-1000000000, std.num.min(n, 1000000000)) }
+}
+
+/// Expose the integer pixel convenience fields used by direct layout callers.
+priv fn pixels(v: css.Value) -> Option<u64> {
+    if v.unit != "px" && v.unit != "" { return .None }
+    assert v.amount >= 0
+    assert v.amount <= 1000000000
+    .Some(v.amount.to_u64() / 1000)
+}
+
+/// HTML dfb63a41 #dimRendering: image dimensions supply low-priority presentational hints.
+priv fn dimension(units: Vec<u16>) -> Option<css.Value> {
+    let number: i64 = 0
+    let digits = false
+    for c in units {
+        if !digits && (c == 9 || c == 10 || c == 12 || c == 13 || c == 32) { continue }
+        if c == 37 && digits { return .Some(css.Value { unit: "%", amount: number * 1000 }) }
+        if c < 48 || c > 57 { break }
+        number = std.num.min(1000000, number * 10 + c.to_i64() - 48)
+        digits = true
+    }
+    assert number >= 0
+    assert number <= 1000000
+    if digits { .Some(css.Value { amount: number * 1000 }) } else { .None }
+}
+
+/// Resolve CSS-wide keywords at the declaration's actual cascade priority.
+priv fn apply(mut s: Computed, parent: Computed, d: css.Declaration, priority: u64) {
+    let rank = priority
+    if d.important { rank += 1 << 48 }
+    let v = d.value.clone()
+    if v.unit == "inherit" || (d.key == "color" && v.unit == "currentcolor") {
+        v = get(parent, d.key)
+    } else if v.unit == "initial" { v = initial(d.key) }
+    assert v.unit != "inherit"
+    assert v.unit != "initial"
+    put(mut s, d.key, v, rank)
+}
+
+/// CSS Fonts 4 a4b56897 §font-weight: resolve relative weights before inheritance.
+priv fn weight(v: css.Value, parent: Computed) -> css.Value {
+    if v.unit == "" { return v.clone() }
+    let n: i64 = 400000
+    if v.unit == "bold" { n = 700000 }
+    let w = get(parent, "font-weight").amount
+    if v.unit == "bolder" {
+        if w >= 550000 { n = std.num.max(w, 900000) }
+        else if w >= 350000 { n = 700000 }
+    }
+    if v.unit == "lighter" {
+        if w >= 750000 { n = 700000 }
+        else if w < 550000 { n = std.num.min(w, 100000) }
+    }
+    assert n >= 1000
+    assert n <= 1000000
+    css.Value { unit: "", amount: n }
+}
+
+/// Resolve one element after its parent, so inheritance sees computed values.
+priv fn resolve(doc: dom.Document, id: u64, rules: Vec<css.Rule>, parent: Computed,
+    root: u64, ids: Vec<u64>) -> Computed {
+    assert id < doc.nodes.len()
+    assert rules.len() <= css.RULES_MAX
+    assert ids.len() <= rules.len()
+    let tag = doc.nodes[id].tag
+    let s = defaults(doc, id, parent)
+    for attr in dom.attributes(doc, id) {
+        if tag == "img" && (attr.name == "width" || attr.name == "height") {
+            if dimension(attr.value) is .Some(value) { put(mut s, attr.name, value, 0) }
+        }
+        if attr.name == "style" {
+            let source = std.utf16.utf16_to_utf8_lossy(attr.value)
+            for d in css.inline_style(source) { apply(mut s, parent, d, 1 << 47) }
+        }
+    }
+    for number in ids {
+        assert number < rules.len()
+        let rule = rules[number]
+        if tag == "#text" || !applies(doc, id, rule.selector) { continue }
+        for d in rule.properties {
+            apply(mut s, parent, d, rule.selector.rank + 1)
+        }
+    }
+    let font = relative(get(s, "font-size"), parent.font_size, root, true)
+    s.font_size = std.num.min(pixels(font) ?? parent.font_size, FONT_PX_MAX)
+    let base = if doc.nodes[id].parent.is_none() { s.font_size } else { root }
+    for i in 0..s.values.len() {
+        let key = s.values[i].key
+        if key == "font-size" { s.values[i].value = font.clone() }
+        else if key == "font-weight" {
+            let value = weight(s.values[i].value, parent)
+            s.values[i].value = value
+        }
+        else {
+            let v = relative(s.values[i].value, s.font_size, base, key == "line-height")
+            s.values[i].value = v
+        }
+    }
+    s.display = get(s, "display").unit
+    s.hidden = s.display == "none"
+    s.visible = get(s, "visibility").unit == "visible"
+    s.color = get(s, "color").rgb
+    assert s.color <= 0xffffff
+    assert s.font_size <= 1000000
+    let bg = get(s, "background-color")
+    if bg.alpha > 0 {
+        s.background = .Some(if bg.unit == "currentcolor" { s.color } else { bg.rgb })
+    }
+    s.width = pixels(get(s, "width"))
+    s.height = pixels(get(s, "height"))
+    s
+}
+
+/// Walk the ancestor path iteratively for a single rematch.
+pub fn compute(doc: dom.Document, id: u64, rules: Vec<css.Rule>) -> Computed {
+    assert id < doc.nodes.len()
+    let path: Vec<u64> = [id]
+    let i = id
+    // Ends: each parent strictly precedes the child.
+    while doc.nodes[i].parent is .Some(p) {
+        assert p < i
+        path.push(p)
+        assert path.len() <= doc.nodes.len()
+        i = p
+    }
+    let parent = Computed {}
+    let root: u64 = 16
+    let all: Vec<u64> = []
+    for j in 0..rules.len() { all.push(j) }
+    for k in 0..path.len() {
+        parent = resolve(doc, path[path.len() - k - 1], rules, parent, root, all)
+        if k == 0 { root = parent.font_size }
+    }
+    parent
+}
+
+/// Share already computed ancestors when rebuilding the document.
+pub fn rebuild(doc: dom.Document, rules: Vec<css.Rule>) -> Vec<Computed> {
+    assert doc.nodes.len() <= dom.NODES_MAX
+    let result: Vec<Computed> = []
+    let roots: Vec<u64> = []
+    let index = index_rules(rules)
+    let seen: Vec<u64> = Vec.filled(index.rows.len(), 0)
+    for i in 0..doc.nodes.len() {
+        let ids = candidates(doc, i, index, mut seen)
+        if doc.nodes[i].parent is .Some(p) {
+            assert p < i
+            let s = resolve(doc, i, rules, result[p], roots[p], ids)
+            let base = roots[p]
+            result.push(s)
+            roots.push(base)
+        } else {
+            let s = resolve(doc, i, rules, Computed {}, 16, ids)
+            roots.push(s.font_size)
+            result.push(s)
+        }
+    }
+    assert result.len() == doc.nodes.len()
+    assert roots.len() == result.len()
+    result
+}
+
+/// Compare a keyword against the grammar alternatives.
+priv fn listed(name: str, choices: Vec<str>) -> bool { choices.contains(name) }

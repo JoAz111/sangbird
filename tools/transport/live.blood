@@ -1,0 +1,152 @@
+/// Exercise a real listener using the same portable API as the HTTP adapter.
+namespace transport_tests
+
+priv fn wait_ready(mut stream: transport.Stream) -> transport.Ready
+    needs { std.sys.Clock, transport.Backend } fails { transport.Failure } {
+    for _ in 0..6000 {
+        match try transport.poll(mut stream) {
+            .Ok(peer) => { return peer.clone() }
+            .Err(.Busy) => std.sys.Clock.sleep(std.time.millis(1))
+            .Err(reason) => { fail reason }
+        }
+    }
+    fail .Timeout
+}
+
+/// The native counter includes cancelled slots still retained by a queued completion.
+priv fn drain() needs { transport_macos.Native, std.sys.Clock } fails { transport.Failure } {
+    for _ in 0..2000 {
+        if transport_macos.outstanding() == 0 { return }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    fail .Timeout
+}
+
+/// Observe a real outstanding verify completion before testing a cancellation or timeout.
+priv fn pending() needs { transport_macos.Native, std.sys.Clock } fails { transport.Failure } {
+    for _ in 0..2000 {
+        if transport_macos.verifying() == 1 { return }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    fail .Timeout
+}
+
+/// A pending verification must be rejected and cancelled by the first late poll.
+priv fn late(port: u16)
+    needs { transport_macos.Native, std.sys.Clock, transport.Backend }
+    fails { transport.Failure } {
+    let s = transport.open("local.test", port, true, "http/1.1")?
+    defer transport.close(move s)
+    pending()?
+    std.sys.Clock.sleep(std.time.millis(5050))
+    if (try transport.poll(mut s)) != .Err(.Timeout) { fail .Io }
+    if transport_macos.verifying() != 0 { fail .Io }
+}
+
+/// Even iterations cancel inside verification. Odd iterations close with I/O queued.
+priv fn cycle(port: u16, i: u64)
+    needs { transport_macos.Native, std.sys.Clock, transport.Backend }
+    fails { transport.Failure } {
+    let s = transport.open("local.test", port, true, "http/1.1")?
+    defer transport.close(move s)
+    if i % 2 == 0 {
+        pending()?
+        transport.cancel(mut s)
+        if (try transport.poll(mut s)) != .Err(.Cancelled) { fail .Io }
+        return
+    }
+    let info = wait_ready(mut s)?
+    let .Secure(peer) = info else { fail .Handshake }
+    if peer.version != .Tls13 { fail .Handshake }
+    if (try transport.read(mut s, 64)) != .Err(.Busy) { fail .Io }
+    transport.write(mut s, b"GET / HTTP/1.0\r\n\r\n")?
+}
+
+/// Sample current RSS in KiB from a different process; peak RSS cannot show reclamation.
+priv fn resident() -> u64 needs { std.sys.Process } fails { std.sys.IoError, transport.Failure } {
+    let cmd = std.sys.command("/bin/ps")
+    cmd.args = ["-o", "rss=", "-p", "${std.sys.Process.pid()}"]
+    cmd.timeout_ns = 2_000_000_000
+    let output = std.sys.Process.run_status(cmd)?
+    if output.status != (.Code { code: 0 }) { fail .Io }
+    let measured: Option<u64> = try std.num.parse_u64(output.stdout.trim())
+    if measured is .Some(size) { return size }
+    fail .Io
+}
+
+/// Drain each generation before admitting the next. Bound working-set drift after warmup.
+priv fn cycles(root: str) needs {
+    std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Stdio,
+    transport.Backend, transport_macos.Native
+} fails { transport.Failure, std.sys.IoError } {
+    let port = free_port()?
+    let child = server(root, port, false)?
+    defer child.abort()
+    std.sys.Clock.sleep(std.time.millis(120))
+    std.sys.Stdio.eprintln("live after exchange=${transport_macos.outstanding()}")
+    drain()?
+    let url = address.parse("https://local.test:$port/index.html") ?? fail transport.Failure.Invalid
+    let response = network.fetch(url) ?? fail transport.Failure.Io
+    if response.status != 200 || response.body != std.bytes.of_str("<p>ok</p>") { fail .Io }
+    std.sys.Stdio.eprintln("HTTPS GET /index.html: ${response.status}, ${response.body.len()} B")
+    drain()?
+    if (try late(port)) is .Err(reason) {
+        std.sys.Stdio.eprintln("late poll: $reason verifying=${transport_macos.verifying()}")
+        fail reason
+    }
+    drain()?
+    std.sys.Stdio.eprintln("late poll: timeout, drained")
+    let starts = transport_macos.started()
+    let baseline: u64 = 0
+    for i in 0..200 {
+        cycle(port, i)?
+        drain()?
+        if (i + 1) % 25 != 0 { continue }
+        let rss = resident()?
+        let live = transport_macos.outstanding()
+        std.sys.Stdio.eprintln("cycles=${i + 1} live=$live rss_kib=$rss")
+        if i == 24 { baseline = rss }
+        if rss > baseline + 2048 { fail .Limit }
+    }
+    if transport_macos.started() - starts != 200 { fail .Io }
+    mixed(port, url)?
+    parallel_page(url)?
+    drain()?
+}
+
+/// A fresh handshake per HTTP transaction. Every fourth exchange cancels at verification.
+priv fn mixed(port: u16, url: address.Address) needs {
+    std.sys.Clock, std.sys.Stdio, transport.Backend, transport_macos.Native
+} fails { transport.Failure } {
+    let wrong = address.parse("https://other.test:$port/index.html") ?? fail .Invalid
+    let starts = transport_macos.started()
+    for i in 0..200 {
+        if i % 4 == 0 {
+            let x = network.begin(url) ?? fail .Io
+            let ready = try pending()
+            network.cancel(move x)
+            ready?
+        } else if i % 4 == 1 {
+            if !((try network.fetch(wrong)) is .Err(.Certificate)) { fail .Certificate }
+        } else {
+            let page = network.fetch(url) ?? fail .Io
+            if page.status != 200 || page.body != std.bytes.of_str("<p>ok</p>") { fail .Io }
+        }
+        drain()?
+    }
+    if transport_macos.started() - starts != 200 { fail .Io }
+    let live = transport_macos.outstanding()
+    std.sys.Stdio.eprintln("mixed=200 success=100 refusal=50 cancel=50 live=$live")
+}
+
+priv fn read_chunk(mut s: transport.Stream) -> transport.Input
+    needs { std.sys.Clock, transport.Backend } fails { transport.Failure } {
+    for _ in 0..2000 {
+        match try transport.read(mut s, 4096) {
+            .Ok(data) => { return data.clone() }
+            .Err(.Busy) => std.sys.Clock.sleep(std.time.millis(1))
+            .Err(reason) => { fail reason }
+        }
+    }
+    fail .Timeout
+}

@@ -1,0 +1,10 @@
+/// Turn layout boxes into ordered background commands.
+Package {
+    name: "paint"
+    version: "0.0.1"
+    caps: []
+    deps: [
+        Dep { name: "display", caps: [] }
+        Dep { name: "layout", caps: [] }
+    ]
+}

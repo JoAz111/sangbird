@@ -1,0 +1,88 @@
+/// RFC 9112 §§9.2–9.3.1. No pipelining or cross-origin coalescing.
+namespace network
+
+priv linear struct Idle {
+    stream: transport.Stream
+    host: str
+    authority: str
+    trust: transport.Ready
+    since: u64
+}
+
+/// Release the connection and all associated verification metadata.
+priv fn retire(move item: Idle) needs { transport.Backend } {
+    let Idle { stream, .. } = move item
+    transport.close(move stream)
+}
+
+/// Five seconds idle at most. Unsolicited bytes, EOF and errors invalidate a socket.
+priv fn expire(mut p: Pool) needs { transport.Backend, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let size = p.idle.len()
+    for n in 0..size {
+        let i = size - n - 1
+        if now.saturating_sub(p.idle[i].since) >= 5000000000 {
+            retire(p.idle.swap_remove(i) ?? break)
+        }
+    }
+}
+
+/// New connections are also the sole retry path: reused defaults to false.
+priv fn fresh(url: address.Address, times: Timeouts) -> Exchange
+    needs { transport.Backend, std.sys.Clock } fails { Failure } {
+    let text = encode_request(url, true)?
+    let x = begin_timed(url, times)?
+    x.text = text
+    move x
+}
+
+/// Select only a matching authority and security result in this service's trust scope.
+priv fn acquire(mut p: Pool, url: address.Address) -> Exchange
+    needs { transport.Backend, std.sys.Clock } fails { Failure } {
+    let secure = url.scheme() == "https"
+    let text = encode_request(url, true)?
+    let count: u64 = 0
+    for i in 0..p.active.len() {
+        if p.active[i].job.url.hostname() == url.hostname() { count += 1 }
+    }
+    let size = p.idle.len()
+    for n in 0..size {
+        let i = size - n - 1
+        let same = p.idle[i].host == url.hostname()
+        let trusted = p.idle[i].trust is .Secure(_)
+        if same && trusted == secure && p.idle[i].authority == url.host() {
+            let item = p.idle.swap_remove(i) ?? fail .Reset
+            let Idle { stream, .. } = move item
+            if (try transport.read(mut stream, 1)) == .Err(.Busy) {
+                return Exchange {
+                    stream: move stream, secure, start: std.sys.Clock.now(), text, reused: true,
+                    times: p.times
+                }
+            }
+            transport.close(move stream)
+        } else if same {
+            count += 1
+            if count >= 6 { retire(p.idle.swap_remove(i) ?? fail .Reset) }
+        }
+    }
+    if p.active.len() + p.idle.len() + p.shared.len() >= p.limits.connections {
+        retire(p.idle.pop() ?? fail .Reset)
+    }
+    fresh(url, p.times)?
+}
+
+/// Transfer ownership only after framing and content decoding have both succeeded.
+priv fn recycle(mut p: Pool, url: address.Address, move x: Exchange) -> Response
+    needs { transport.Backend, std.sys.Clock } fails { Failure } {
+    if !persistent(x.received) || p.idle.len() >= 12 || x.remaining > 0 {
+        return complete(move x)?
+    }
+    let Exchange { stream, received, output, .. } = move x
+    errdefer transport.close(move stream)
+    let trust = transport.poll(mut stream) ?? fail .Reset
+    p.idle.push(Idle {
+        stream: move stream, host: url.hostname(), authority: url.host(), trust,
+        since: std.sys.Clock.now()
+    })
+    response(received, move output)
+}

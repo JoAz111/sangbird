@@ -1,0 +1,122 @@
+/// Cra d0fc6914 SidebarTonesTests.swift, SidebarRowLookTests.swift, SidebarRowShadowTests.swift,
+/// NewTabRowLookTests.swift and SpaceHeaderLookTests.swift (MIT, see NOTICE.md).
+namespace shell
+
+test "row names start at the measured gap after the icon" {
+    assert TAB_TITLE_GAP == 10.0
+    assert NEW_TAB_TITLE_GAP == 10.0
+}
+
+/// Check the ink separately from its coverage over the space.
+priv fn check_tone(tone: Tone, white: bool, alpha: f64) {
+    assert tone.white == white
+    assert tone.alpha == alpha
+}
+
+test "light and dark sidebar inks at rest and under the pointer" {
+    let light = sidebar_tones(false)
+    let dark = sidebar_tones(true)
+    check_tone(light.section_title, false, 0.46)
+    check_tone(dark.section_title, true, 0.45)
+    check_tone(light.pill, false, 0.045)
+    check_tone(dark.pill, true, 0.095)
+    check_tone(light.pill_hover, false, 0.09)
+    check_tone(dark.pill_hover, true, 0.145)
+    check_tone(dark.today_clear, true, 0.30)
+    check_tone(light.today_clear, false, 0.38)
+    check_tone(dark.close, true, 0.60)
+    check_tone(dark.speaker, true, 0.55)
+    check_tone(light.close, false, 0.59)
+    check_tone(light.speaker, false, 0.59)
+    check_tone(light.address_placeholder, false, 0.38)
+    check_tone(dark.address_placeholder, true, 0.30)
+    assert !light.address.is_some()
+    assert dark.address.is_some()
+    check_tone(dark.address ?? dark.pill, true, 0.65)
+}
+
+test "blank favicon matches the measured grey and titles lift below Retina" {
+    assert BLANK_FAVICON_SIDE == 14.0
+    assert BLANK_FAVICON_CORNER == 3.0
+    assert (72.0 + 0.92 * favicon_ink_opacity(true) * 183.0 - 119.0).abs() < 1.5
+    assert favicon_ink_opacity(false) < favicon_ink_opacity(true)
+    assert title_top(11.5, 1.0) == 10.5
+    assert title_top(7.5, 1.0) == 6.5
+    assert title_top(11.5, 2.0) == 11.5
+    assert title_top(11.5, 3.0) == 11.5
+    assert title_top(11.5, 0.0) == 11.5
+}
+
+test "selected row darkness matches the three measured edges and mask cutoff" {
+    assert (darkness(0.25, .Below) - 0.128).abs() < 0.012
+    assert (darkness(0.75, .Below) - 0.092).abs() < 0.012
+    assert (darkness(1.25, .Below) - 0.052).abs() < 0.012
+    assert (darkness(1.75, .Below) - 0.036).abs() < 0.012
+    assert (darkness(2.25, .Below) - 0.012).abs() < 0.012
+    assert (darkness(0.25, .Beside) - 0.060).abs() < 0.012
+    assert (darkness(0.75, .Beside) - 0.028).abs() < 0.012
+    assert (darkness(1.25, .Beside) - 0.006).abs() < 0.012
+    assert (darkness(0.25, .Above) - 0.010).abs() < 0.012
+    assert (darkness(0.75, .Above) - 0.006).abs() < 0.012
+    let under = darkness(0.25, .Below)
+    assert under > 0.1
+    assert under > 10.0 * darkness(0.25, .Above)
+    assert layer_offset_height(true) == LAYER_DROP
+    assert layer_offset_height(false) == -LAYER_DROP
+    assert LAYER_DROP > 0.0
+    assert darkness(SHADOW_REACH, .Below) < 0.5 / 255.0
+    assert darkness(SHADOW_REACH - 1.5, .Below) > 0.5 / 255.0
+}
+
+test "new tab is lifted only with the bar open" {
+    let hover = new_tab_row_look(NewTabState { hovered: true, bar_open: false })
+    assert hover.fill == .Hover
+    assert hover.ink == .Secondary
+    assert !hover.lifted
+    let rest = new_tab_row_look(NewTabState { hovered: false, bar_open: false })
+    assert rest.fill == .None
+    assert rest.ink == .Secondary
+    assert !rest.lifted
+    for hovered in [false, true] {
+        let look = new_tab_row_look(NewTabState { hovered, bar_open: true })
+        assert look.fill == .Selected
+        assert look.ink == .Primary
+        assert look.lifted
+    }
+}
+
+/// Keep the fixtures in Cra's parameter order.
+priv fn header_case(icon: bool, pinned: bool, collapsed: bool, lit: bool) -> SpaceHeaderLook {
+    space_header_look(HeaderState { icon, pinned, collapsed, lit })
+}
+
+test "space header folding and rename depend on pins and click target" {
+    let first = HeaderRelease { count: 1, on_name: true, first_toggled: false }
+    for icon in [true, false] {
+        let empty = header_case(icon, false, false, true)
+        assert header_click(empty, first) == .Rename { undo_toggle: false }
+        assert !empty.shows_fill
+        assert !empty.shows_chevron
+        for folded in [true, false] {
+            let pinned = header_case(icon, true, folded, true)
+            assert header_click(pinned, first) == .Toggle
+            assert pinned.shows_fill
+            assert pinned.shows_chevron
+            assert pinned.shows_icon_box
+        }
+    }
+    let look = header_case(true, true, false, true)
+    let second = HeaderRelease { count: 2, on_name: true, first_toggled: true }
+    assert header_click(look, second) == .Rename { undo_toggle: true }
+    second.on_name = false
+    assert header_click(look, second) == .Toggle
+    assert !header_case(false, true, false, false).shows_icon_box
+    assert !header_case(false, false, false, true).shows_icon_box
+    assert header_case(false, true, false, true).shows_icon_box
+    assert header_case(true, false, false, false).shows_icon_box
+    let blank = header_case(false, true, true, false)
+    assert blank.shows_icon_box
+    assert blank.shows_chevron
+    assert !header_case(true, true, true, false).shows_chevron
+    assert header_case(true, true, true, true).shows_chevron
+}

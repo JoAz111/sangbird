@@ -1,0 +1,89 @@
+/// Resolve URL demands at the application boundary. Stable node IDs never leave the page.
+namespace page
+
+priv struct Media {
+    revision: Option<u64> = .None
+    nodes: Vec<u64> = []
+    sources: Vec<display.ImageBlit> = []
+    exhausted: bool = false
+}
+
+/// A listener or character-data edit cannot change the set of image URLs. A missing
+/// history or subtree move needs a complete walk, since a descendant can be an image.
+priv fn needs_images(state: Page, log: dom.Changes) -> bool {
+    let .Some(old) = state.media.revision else { return true }
+    if state.doc.revision == old { return false }
+    if log.all || log.records.is_empty() || log.records[0].revision > old + 1 { return true }
+    for change in log.records {
+        if change.revision <= old { continue }
+        match change.kind {
+            .Listener => {}
+            .Data => {}
+            .Attribute => { if state.doc.nodes[change.node].tag == "img" { return true } }
+            _ => return true
+        }
+    }
+    false
+}
+
+/// Request at most one display list's worth of decoded pixels. The callback receives
+/// the URL and remaining RGBA bytes. A missing or refused reply leaves the alt text.
+pub fn resolve_images(mut state: Page, fetch: fn(str, u64) -> Option<display.ImageBlit>) {
+    resolve_with(mut state, { url, remaining => fetch(url, remaining) })
+}
+
+/// Borrow the document's approved image cache only during this synchronous walk.
+pub fn resolve_with(mut state: Page, fetch: (str, u64) -> Option<display.ImageBlit>) {
+    if state.media.revision == .Some(state.doc.revision) { return }
+    let log = dom.take_changes(mut state.doc)
+    if !needs_images(state, log) {
+        state.media.revision = .Some(state.doc.revision)
+        return
+    }
+    state.media = Media { revision: .Some(state.doc.revision) }
+    state.viewport.key = LayoutKey {}
+    let remaining = display.IMAGE_BYTES_MAX
+    let requests: u64 = 0
+    for id in dom.preorder(state.doc) {
+        if state.doc.nodes[id].tag != "img" { continue }
+        let src = dom.attribute(state.doc, id, "src") ?? continue
+        if src.is_empty() { continue }
+        if remaining < 4 || requests >= display.IMAGES_MAX {
+            state.media.exhausted = true
+            break
+        }
+        requests += 1
+        let url = std.utf16.utf16_to_utf8_lossy(src)
+        let .Some(reply) = fetch(url, remaining) else { continue }
+        if (try display.validate_image(reply)) is .Err(_) { continue }
+        if reply.rgba.len() > remaining {
+            state.media.exhausted = true
+            continue
+        }
+        remaining -= reply.rgba.len()
+        state.media.nodes.push(id)
+        state.media.sources.push(reply)
+    }
+    assert state.media.nodes.len() == state.media.sources.len()
+    assert state.media.sources.len() <= display.IMAGES_MAX
+}
+
+/// Convert stable IDs to positions in this immutable preorder snapshot. Never show
+/// stale pixels if an embedder has yet to supply the new document's resources.
+priv fn intrinsic_sizes(state: Page, ids: Vec<u64>) -> Vec<layout.Natural> {
+    if state.media.revision != .Some(state.doc.revision) || state.media.nodes.is_empty() {
+        return []
+    }
+    let natural = Vec.filled(ids.len(), layout.Natural {})
+    let next: u64 = 0
+    for i in 0..ids.len() {
+        if next == state.media.nodes.len() { break }
+        if ids[i] != state.media.nodes[next] { continue }
+        let src = state.media.sources[next]
+        assert src.src_width > 0
+        assert src.src_height > 0
+        natural[i] = layout.Natural { slot: next, width: src.src_width, height: src.src_height }
+        next += 1
+    }
+    natural
+}

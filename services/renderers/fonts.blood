@@ -1,0 +1,57 @@
+/// A route owns a fixed budget even if its renderer ignores page-side accounting.
+namespace renderers
+
+/// Count all attempted IDs, including unknown IDs and denied collections.
+priv fn admit(mut attempts: Vec<u64>, id: u64) -> bool {
+    if id == 0 || attempts.len() >= 32 || attempts.contains(id) { return false }
+    attempts.push(id)
+    true
+}
+
+/// Refusals count too. Duplicates and a thirty-third demand retire the child.
+priv fn need_font(mut live: Live, id: u64) -> Progress fails { Failure } {
+    if !live.installed || !admit(mut live.attempts, id) {
+        fail Failure.Protocol
+    }
+    live.phase = .Font
+    live.read.clear()
+    .Font(id)
+}
+
+/// Expose only aggregate counters to the host's measurement harness.
+pub fn font_cost(live: Live) -> (u64, u64) { (live.attempts.len(), live.font_bytes) }
+
+/// Never charge the smaller projection against the page's full-collection byte quota.
+priv fn charge(mut bytes: u64, original: u64) -> bool {
+    if original == 0 || original > channel.FACE_BYTES_MAX { return false }
+    if original > channel.PAGE_FONTS_MAX - bytes { return false }
+    bytes += original
+    true
+}
+
+/// Account original collection bytes, including repeated use through different face IDs.
+pub fn grant_font(mut live: Live, id: u64, offset: u64, length: u64, original: u64) -> bool {
+    if !(live.phase is .Font) || live.attempts.is_empty() { return false }
+    if live.attempts[live.attempts.len() - 1] != id { return false }
+    let allowed = length > 0 && charge(mut live.font_bytes, original)
+    let response = if allowed {
+        live.approved.push(id)
+        channel.Message.FaceRange { id, offset, length }
+    } else { channel.Message.FaceRange { id, offset: 0, length: 0 } }
+    live.bytes = channel.encode(live.out, response) ?? return false
+    live.sent = 0
+    live.phase = .Writing
+    true
+}
+
+test "every installed ID is bounded to 32 attempts and 96 MiB per route" {
+    let attempts: Vec<u64> = []
+    for i in 0..646 { assert admit(mut attempts, i + 1) == (i < 32) }
+    assert attempts.len() == 32
+    let cost: u64 = 0
+    assert !charge(mut cost, 83886081)
+    assert charge(mut cost, 83886080)
+    assert charge(mut cost, 16777216)
+    assert !charge(mut cost, 1)
+    assert cost == 100663296
+}

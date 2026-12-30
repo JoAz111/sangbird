@@ -1,0 +1,168 @@
+/// Scoped loopback connections, shared by the live and simulated TCP hosts.
+namespace network
+
+priv linear struct Socket {
+    fd: std.os.Fd
+    id: u64
+    connecting: bool = false
+    bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    offset: u64 = 0
+}
+
+priv fn classify(error: std.sys.IoError) -> transport.Failure {
+    match error.kind {
+        .WouldBlock => .Busy
+        .TimedOut => .Timeout
+        .UnexpectedEof => .Truncated
+        .Other { code } => if code == std.os.ECONNREFUSED { .Refused } else { .Reset }
+        _ => .Reset
+    }
+}
+
+/// Release the descriptor exactly once even if cancellation precedes close.
+priv fn discard_socket(mut sockets: Vec<Socket>, id: u64) needs { std.sys.Net } {
+    let index = locate(sockets, id) ?? return
+    match try sockets.swap_remove(index) {
+        .Ok(socket) => {
+            let Socket { fd, .. } = move socket
+            std.sys.Net.close_quiet(move fd)
+        }
+        .Err(_) => {}
+    }
+}
+
+/// Only linear handles can release a slot. Moving another slot must preserve its token.
+priv fn locate(slots: Vec<Socket>, id: u64) -> u64 fails { transport.Failure } {
+    for i in 0..slots.len() { if slots[i].id == id { return i } }
+    fail .Closed
+}
+
+/// Watch writable connects and pending suffixes, otherwise wait only for input.
+priv fn ready(slots: Vec<Socket>, ns: u64, only: u64) -> bool
+    needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    defer std.sys.Poll.close(mut poller)?
+    for i in 0..slots.len() {
+        if only != 0 && slots[i].id != only { continue }
+        if std.sys.Net.native_fd(slots[i].fd).is_none() { return true }
+        let token = std.sys.Token { raw: slots[i].id }
+        let writing = slots[i].connecting || slots[i].bytes.len() != 0
+        let interest = if writing { std.sys.Interest.of(.Writable) }
+            else { std.sys.Interest.of(.Readable) }
+        std.sys.Poll.register_fd(mut poller, slots[i].fd.borrow(), token, interest)?
+    }
+    let events: Vec<std.sys.PollEvent> = []
+    std.sys.Poll.wait(mut poller, mut events, .Some(ns))? > 0
+}
+
+priv fn dispose(move state: Mutex<Vec<Socket>>) needs { std.sys.Net } {
+    let sockets = state.into_inner()
+    sockets.drain_with { move socket =>
+        let Socket { fd, .. } = move socket
+        std.sys.Net.close_quiet(move fd)
+    }
+}
+
+/// Resume a partial send before accepting another chunk or consuming input.
+priv fn flush_socket(mut s: Socket) needs { std.sys.Net } fails { transport.Failure } {
+    if s.bytes.len() == 0 { return }
+    let n = try { std.sys.Net.send_from(s.fd, s.bytes, s.offset)? }
+        catch { e => fail classify(e) }
+    if n == 0 { fail .Reset }
+    s.offset += n
+    if s.offset != s.bytes.len() { fail .Busy }
+    s.bytes = std.bytes.Bytes.new()
+    s.offset = 0
+}
+
+priv fn connect_loopback(mut sockets: Vec<Socket>, target: transport.Target) -> u64
+    needs { std.sys.Net } fails { transport.Failure } {
+    if target.secure() { fail .Unsupported }
+    if target.address() != .V4(std.sys.Ipv4Addr.LOCALHOST) || target.port() < 1024 { fail .Denied }
+    if sockets.len() >= 32 { fail .Limit }
+    let id: u64 = 1
+    for candidate in 1..33 {
+        if (try locate(sockets, candidate)) is .Err(_) {
+            id = candidate
+            break
+        }
+    }
+    try {
+        match std.sys.Net.connect_start(std.sys.SocketAddr.localhost(target.port()))? {
+            .Connected { fd } => sockets.push(Socket { id, fd: move fd })
+            .InProgress { fd } => sockets.push(Socket { id, fd: move fd, connecting: true })
+        }
+        id
+    } catch { e => fail classify(e) }
+}
+
+/// The service scope owns up to 32 independent sockets, with no TLS fallback.
+pub layer Plain: transport.Backend needs { std.sys.Net, std.sys.Poll } {
+    let state: Mutex<Vec<Socket>> = Mutex.new<Vec<Socket>>([])
+    defer dispose(move state)
+    fn wait(ns: u64) {
+        // A failed wait wakes the owner immediately; the next per-stream poll reports I/O.
+        state.with { mut slots => let _ = ready(slots, ns, 0) ?? false }
+    }
+    fn resolve(host: str) -> Vec<std.sys.IpAddr> fails { transport.Failure } {
+        if host != "127.0.0.1" { fail .Denied }
+        [.V4(std.sys.Ipv4Addr.LOCALHOST)]
+    }
+    fn start(target: transport.Target) -> u64 fails { transport.Failure } {
+        state.with { mut slots => connect_loopback(mut slots, target)? }
+    }
+    fn poll(id: u64) -> transport.Ready fails { transport.Failure } {
+        state.with { mut slots =>
+            let i = locate(slots, id)?
+            if slots[i].connecting {
+                let writable = ready(slots, 0, id) ?? fail transport.Failure.Io
+                if !writable {
+                    fail transport.Failure.Busy
+                }
+                try { std.sys.Net.connect_finish(slots[i].fd)? } catch { e => fail classify(e) }
+                slots[i].connecting = false
+            }
+            transport.Ready.Plain
+        }
+    }
+    fn receive(id: u64, maximum: u64) -> transport.Input fails { transport.Failure } {
+        state.with { mut slots =>
+            let i = locate(slots, id)?
+            flush_socket(mut slots[i])?
+            let bytes = std.bytes.Bytes.new()
+            let limit = std.num.min(maximum, transport.CHUNK_BYTES_MAX)
+            let n = try { std.sys.Net.recv_upto(slots[i].fd, mut bytes, limit)? }
+                catch { e => fail classify(e) }
+            if n == 0 { transport.Input.End } else { transport.Input.Bytes(bytes.into_vec()) }
+        }
+    }
+    fn send(id: u64, data: [u8]) fails { transport.Failure } {
+        state.with { mut slots =>
+            let i = locate(slots, id)?
+            flush_socket(mut slots[i])?
+            if data.len > transport.CHUNK_BYTES_MAX { fail transport.Failure.Limit }
+            slots[i].bytes.push_bytes(data)
+            match try flush_socket(mut slots[i]) {
+                .Err(.Busy) | .Ok(_) => {}
+                .Err(reason) => fail reason
+            }
+        }
+    }
+    fn finish(id: u64) fails { transport.Failure } {
+        state.with { mut slots =>
+            let i = locate(slots, id)?
+            flush_socket(mut slots[i])?
+            try { std.sys.Net.shutdown_write(slots[i].fd)? } catch { e => fail classify(e) }
+        }
+    }
+    // Reserve the slot through release so a cancelled owner cannot close a newer stream.
+    fn abort(_id: u64) {}
+    fn release(id: u64) { state.with { mut slots => discard_socket(mut slots, id) } }
+}
+
+test "an unsupported provider rejects HTTPS before resolution" {
+    let url = address.parse("https://127.0.0.1:8443/")?
+    provide { std.sys.Clock.Fixed, transport.Unsupported } {
+        assert (try fetch(url)) is .Err(.Unsupported)
+    }
+}

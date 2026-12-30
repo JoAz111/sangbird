@@ -1,0 +1,187 @@
+/// ECMA-262 §16.2. Keep imported, local and exported names in source order.
+namespace syntax
+
+/// Consume a module name, rejecting string names containing unpaired surrogates.
+priv fn export_name(mut p: Parser) fails { Error } {
+    assert p.mode == .Module
+    if !(token(p, p.i).kind is .Word | .String) { fail error(p, "export name") }
+    if !token(p, p.i).valid_scalar { fail error(p, "unpaired export name") }
+    leaf(mut p, .Key)?
+}
+
+/// Reduce each named import or export in source order.
+priv fn specifiers(mut p: Parser, importing: bool) fails { Error } {
+    assert p.mode == .Module
+    assert p.block_depth == 0
+    need(mut p, .LBrace)?
+    // Ends: every item consumes a name and a comma or closes the list.
+    while !eat(mut p, .RBrace) {
+        let start = stamp(p)
+        let mark = p.values.len()
+        let begin = start.at.to_u64()
+        if importing && start.after != .KAs { name(mut p, true)? }
+        else {
+            export_name(mut p)?
+            if eat(mut p, .KAs) {
+                if importing { name(mut p, true)? }
+                else { export_name(mut p)? }
+            }
+        }
+        reduce(mut p, .Specifier, mark, start, begin, 0)
+        if eat(mut p, .RBrace) { return }
+        need(mut p, .Comma)?
+    }
+}
+
+/// Parse module source and reject duplicate cooked attribute keys.
+priv fn source_clause(mut p: Parser) fails { Error } {
+    assert p.mode == .Module
+    assert !p.ctx.function
+    if token(p, p.i).kind != .String { fail error(p, "module source") }
+    leaf(mut p, .Literal)?
+    if !eat(mut p, .KWith) { return }
+    need(mut p, .LBrace)?
+    let keys: std.BTreeMap<u64, bool> = std.BTreeMap.new()
+    // Ends: consume one attribute or the closing delimiter.
+    while !eat(mut p, .RBrace) {
+        let t = token(p, p.i)
+        let key = if t.kind == .String { t.cooked } else { t.id }
+        if keys.get_cloned(key).is_some() { fail error(p, "attribute") }
+        keys.insert(key, true)
+        export_name(mut p)?
+        need(mut p, .Colon)?
+        if token(p, p.i).kind != .String { fail error(p, "attribute value") }
+        leaf(mut p, .Literal)?
+        if eat(mut p, .RBrace) { return }
+        need(mut p, .Comma)?
+    }
+}
+
+/// Schedule the import wrapper and retain local identifiers for resolution.
+priv fn imports(mut p: Parser) fails { Error } {
+    assert p.mode == .Module
+    assert p.block_depth == 0
+    assert !p.ctx.function
+    wrap(mut p, .Import, false, 0)
+    need(mut p, .KImport)?
+    if token(p, p.i).kind != .String {
+        if here(p) == .KDefer && word(p, p.i + 1) == .Mul { advance(mut p) }
+        if here(p) == .KSource && token(p, p.i + 1).kind == .Word
+            && word(p, p.i + 1) != .KFrom { advance(mut p) }
+        let more = true
+        if token(p, p.i).kind == .Word {
+            name(mut p, true)?
+            more = eat(mut p, .Comma)
+        }
+        if more {
+            if eat(mut p, .Mul) {
+                need(mut p, .KAs)?
+                name(mut p, true)?
+            } else { specifiers(mut p, true)? }
+        }
+        need(mut p, .KFrom)?
+    }
+    source_clause(mut p)?
+    semi(mut p)?
+}
+
+/// Dispatch a top-level module declaration, including anonymous default declarations.
+priv fn module_item(mut p: Parser) fails { Error } {
+    assert p.mode == .Module
+    assert p.ctx.strict
+    assert p.block_depth == 0
+    if here(p) == .KImport { return imports(mut p)? }
+    wrap(mut p, .Export, false, 0)
+    need(mut p, .KExport)?
+    let defaulted = eat(mut p, .KDefault)
+    let async_fn = here(p) == .KAsync && word(p, p.i + 1) == .KFunction
+        && !token(p, p.i + 1).newline
+    if async_fn || here(p) == .KFunction {
+        return function(mut p, true, false, async_fn, defaulted)?
+    }
+    if here(p) == .KClass { return class_start(mut p, true, defaulted)? }
+    if defaulted {
+        p.jobs.push(.Asi)
+        p.jobs.push(.Expr { rank: 2, no_in: false })
+        return
+    }
+    if declaration(p, p.i) && here(p) != .KUsing && here(p) != .KAwait {
+        return declare(mut p, false)?
+    }
+    if eat(mut p, .Mul) {
+        if eat(mut p, .KAs) { export_name(mut p)? }
+        need(mut p, .KFrom)?
+        source_clause(mut p)?
+    } else {
+        specifiers(mut p, false)?
+        if eat(mut p, .KFrom) { source_clause(mut p)? }
+    }
+    semi(mut p)?
+}
+
+/// Use StringValue for quoted properties and IdentifierName otherwise.
+priv fn public_name(t: Tree, n: Node) -> str {
+    assert n.token <= n.past
+    assert n.name.to_u64() < t.names.len()
+    spelling(t, n).clone()
+}
+
+/// Insert one exported spelling or diagnose its second occurrence.
+priv fn publish(mut names: std.BTreeMap<str, bool>, name: str, n: Node) fails { Error } {
+    assert n.kind is .Export | .Identifier | .Key
+    if names.get_cloned(name).is_some() { fail issue(n, "duplicate export") }
+    names.insert(name.clone(), true)
+}
+
+/// §16.2.1.1. A local export may precede the declaration; an indirect export binds no local.
+priv fn check_exports(mut t: Tree, tables: Tables) fails { Error } {
+    assert t.scopes[0].kind == .Module
+    assert t.scopes[0].node == t.root
+    let names: std.BTreeMap<str, bool> = std.BTreeMap.new()
+    let root = t.nodes[t.root]
+    for i in 0..root.count.to_u64() {
+        let n = part(t, root, i)
+        if n.kind != .Export { continue }
+        let next = n.after
+        if next == .KDefault {
+            publish(mut names, "default", n)?
+        } else if next == .Mul {
+            if n.count > 0 && part(t, n, 0).kind == .Key {
+                publish(mut names, public_name(t, part(t, n, 0)), n)?
+            }
+        } else if next == .LBrace {
+            let indirect = n.count > 0 && part(t, n, n.count.to_u64() - 1).kind == .Literal
+            for j in 0..n.count.to_u64() {
+                let item = part(t, n, j)
+                if item.kind != .Specifier { continue }
+                let exported = part(t, item, item.count.to_u64() - 1)
+                publish(mut names, public_name(t, exported), exported)?
+                if indirect { continue }
+                let tok = item
+                if tok.token_kind != .Word { fail issue(item, "export local") }
+                let binding = tables.by_key.get_cloned(key_id(0, tok.name.to_u64()))
+                    ?? fail issue(item, "missing export")
+                let id = child(t, item, 0)
+                t.nodes[id].binding = binding.to_u32()
+            }
+        } else {
+            let decl = part(t, n, 0)
+            if decl.kind is .Class | .Function {
+                let key = part(t, decl, 0)
+                publish(mut names, public_name(t, key), n)?
+            }
+            else {
+                let todo: Vec<u64> = [child(t, n, 0)]
+                // Ends: visit only binding subtrees of this export once.
+                while !todo.is_empty() {
+                    let id = todo.pop() ?? break
+                    let a = t.nodes[id]
+                    if a.kind == .Identifier { publish(mut names, public_name(t, a), a)? }
+                    else if a.kind == .Assign { todo.push(child(t, a, 0)) }
+                    else if a.kind == .Property { todo.push(child(t, a, a.count.to_u64() - 1)) }
+                    else { for k in 0..a.count.to_u64() { todo.push(child(t, a, k)) } }
+                }
+            }
+        }
+    }
+}

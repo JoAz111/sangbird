@@ -1,0 +1,118 @@
+/// Intersect overflow clips and flatten foreground alpha onto known ancestor backgrounds.
+namespace layout
+
+priv const UNCLIPPED: i64 = 1 << 40
+@derive(Copy)
+priv struct Clip {
+    pub left: i64 = 0
+    pub top: i64 = 0
+    pub right: i64 = UNCLIPPED
+    pub bottom: i64 = UNCLIPPED
+}
+
+/// CSS Overflow 3 §3.3 (csswg-drafts a4b56897): union reachable nonempty border
+/// boxes and flex margins through the containing-block clip chain, even if hidden.
+priv fn include_box(mut scene: Scene, item: Item, box: Box, clip: Clip, flex_item: bool) {
+    if box.width > 0 && box.height > 0 {
+        scene.scroll_height = std.num.max(scene.scroll_height, box.y.saturating_add(box.height))
+    }
+    if !flex_item { return }
+    let x = item.axes[0]
+    let y = item.axes[1]
+    let right = std.num.min(clip.right, x.origin + x.size + x.after)
+    let bottom = std.num.min(clip.bottom, y.origin + y.size + y.after)
+    if right > std.num.max(clip.left, x.origin - x.before)
+        && bottom > std.num.max(clip.top, y.origin - y.before) {
+        assert bottom > 0
+        assert bottom <= UNCLIPPED
+        scene.scroll_height = std.num.max(scene.scroll_height, bottom.to_u64())
+    }
+}
+
+/// The child clip stops at the padding edge; the parent's border remains outside it.
+priv fn restrict(clip: Clip, item: Item) -> Clip {
+    let x = item.axes[0]
+    let y = item.axes[1]
+    let result = Clip {
+        left: std.num.max(clip.left, x.origin + x.leading.width.to_i64()),
+        top: std.num.max(clip.top, y.origin + y.leading.width.to_i64()),
+        right: std.num.min(clip.right, x.origin + x.size - x.trailing.width.to_i64()),
+        bottom: std.num.min(clip.bottom, y.origin + y.size - y.trailing.width.to_i64()),
+    }
+    assert result.left >= clip.left
+    assert result.right <= clip.right
+    assert result.top >= clip.top
+    assert result.bottom <= clip.bottom
+    result
+}
+
+/// Trim a border strip by the same amount as the clipped border-box side.
+priv fn trim(edge: Edge, cut: i64, extent: u64) -> Edge {
+    assert cut >= 0
+    let result = edge
+    result.width = std.num.min(extent, edge.width.saturating_sub(cut.to_u64()))
+    assert result.width <= edge.width
+    result
+}
+
+/// Composite in encoded sRGB, rounding the resulting opaque channel to a byte.
+priv fn blend(rgb: u32, alpha: u64, base: u32) -> u32 {
+    assert alpha <= 255
+    let result: u64 = 0
+    for factor in [1u64, 256u64, 65536u64] {
+        let source = rgb.to_u64() / factor % 256
+        let behind = base.to_u64() / factor % 256
+        result += ((source * alpha + behind * (255 - alpha) + 127) / 255) * factor
+    }
+    assert result <= 0xffffff
+    result.to_u32()
+}
+
+/// Resolve currentcolor alpha at the same point as explicit border colors.
+priv fn opaque(edge: Edge, s: style.Computed, side: str, base: u32) -> Edge {
+    let result = edge
+    if edge.color is .Some(rgb) {
+        let color = style.get(s, "border-$side-color")
+        let alpha = if color.unit == "currentcolor" { style.get(s, "color").alpha }
+            else { color.alpha }
+        assert rgb <= 0xffffff
+        if alpha == 0 { result.color = .None }
+        else { result.color = .Some(blend(rgb, alpha, base)) }
+    }
+    assert result.width == edge.width
+    result
+}
+
+/// Preserve hidden layout geometry while clipping visible pixels to ancestor overflow.
+priv fn fragment(item: Item, s: style.Computed, clip: Clip, base: u32) -> Box {
+    let x = item.axes[0]
+    let y = item.axes[1]
+    let left = std.num.max(clip.left, x.origin)
+    let top = std.num.max(clip.top, y.origin)
+    let right = std.num.min(clip.right, x.origin + x.size)
+    let bottom = std.num.min(clip.bottom, y.origin + y.size)
+    assert left >= 0
+    assert top >= 0
+    let w = std.num.max(0, right - left).to_u64()
+    let h = std.num.max(0, bottom - top).to_u64()
+    let box = Box {
+        x: left.to_u64(), y: top.to_u64(), width: w, height: h,
+        color: s.background, visible: s.visible,
+    }
+    if s.background is .Some(rgb) {
+        let bg = style.get(s, "background-color")
+        if bg.unit == "currentcolor" {
+            let alpha = style.get(s, "color").alpha
+            if alpha == 0 { box.color = .None }
+            else { box.color = .Some(blend(rgb, alpha, base)) }
+        } else if bg.alpha > 0 { box.color = .Some(blend(rgb, bg.alpha, base)) }
+    }
+    let backdrop = box.color ?? base
+    box.left = opaque(trim(x.leading, left - x.origin, w), s, "left", backdrop)
+    box.top = opaque(trim(y.leading, top - y.origin, h), s, "top", backdrop)
+    box.right = opaque(trim(x.trailing, x.origin + x.size - right, w), s, "right", backdrop)
+    box.bottom = opaque(trim(y.trailing, y.origin + y.size - bottom, h), s, "bottom", backdrop)
+    assert box.width <= x.size.to_u64()
+    assert box.height <= y.size.to_u64()
+    box
+}

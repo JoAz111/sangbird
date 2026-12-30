@@ -1,0 +1,295 @@
+/// Shell-local interaction state. The platform supplies monotonic samples and content bounds.
+namespace shell
+
+@derive(Copy, Eq)
+pub enum HitTarget {
+    Empty
+    SidebarDivider
+    SidebarToggle
+    NavBack
+    NavForward
+    NavReload
+    UrlPill
+    FavoriteTile { item: session.ItemId }
+    TabRow { item: session.ItemId }
+    TabClose { item: session.ItemId }
+    Clear
+    NewTabRow
+    DockPlus
+    SpaceDot { space: session.SpaceId }
+    PageCard { pane: session.PaneId }
+    SplitDivider { index: u64 }
+    PeekCard
+    PeekVeil
+    CommandBar
+    CommandRow { index: u64 }
+}
+@derive(Copy, Eq)
+pub enum Key {
+    CmdS, CmdT, CmdL, CmdW, CmdShiftK, CmdShiftT, CmdZ, CtrlSpace { number: u64 },
+    Escape, Return, Up, Down, NextTab, PreviousTab, NextSpace, PreviousSpace,
+    Recent, PriorRecent, Back, Forward, Reload, Split, Toolbar
+}
+@derive(Copy, Eq)
+pub enum Phase { Move, Down, Up, DoubleClick }
+pub enum Input {
+    Pointer { phase: Phase, x: f64, y: f64 }
+    KeyPress { key: Key }
+    Text { query: str, composing: bool }
+    LinkClick { link: Link }
+    Deactivate
+}
+pub struct Event { pub now_ms: u64, pub input: Input }
+pub struct State {
+    pub bounds: Rect
+    pub toolbar: bool = false
+    pub scale: f64 = 1.0
+    pub side: Sidebar = Sidebar {}
+    pub bar: Option<Bar> = .None
+    pub peek: Option<str> = .None
+    pub drag: Option<Drag> = .None
+    pub adjustment: Option<Adjustment> = .None
+    pub hover_target: HitTarget = .Empty
+    pub pressed: HitTarget = .Empty
+    pub capture_revision: u64 = 0
+    priv prior: Option<Adjustment> = .None
+}
+
+/// Initialize shell interaction state for a window's content bounds.
+pub fn start(bounds: Rect) -> State {
+    assert bounds.width >= 0.0
+    assert bounds.height >= 0.0
+    State { bounds }
+}
+
+/// Route shortcuts before page dispatch; Escape dismisses only the frontmost interaction.
+priv fn keyboard(mut view: State, snap: session.Snapshot, key: Key) -> Option<session.Action> {
+    if key == .Return { return submit(mut view, snap) }
+    shortcut(mut view, snap, key)
+}
+
+/// Command results may dispatch a shortcut, but never recursively submit another row.
+priv fn shortcut(mut view: State, snap: session.Snapshot, key: Key) -> Option<session.Action> {
+    let selected = snap.space.selected
+    match key {
+        .CmdS => toggle(mut view.side, selected != .None)
+        .CmdT => {
+            if view.bar is .Some(b) && b.owner == .NewTab { view.bar = .None }
+            else { open_bar(mut view, snap, false) }
+        }
+        .CmdL => open_bar(mut view, snap, true)
+        .Back => return .Some(.Back)
+        .Forward => return .Some(.Forward)
+        .Reload => return .Some(.Reload)
+        .Toolbar => view.toolbar = !view.toolbar
+        .Split => return split_action(snap.space)
+        .NextTab | .PreviousTab | .Recent | .PriorRecent => {
+            view.bar = .None
+            return cycle_tab(snap.space, key)
+        }
+        .NextSpace | .PreviousSpace => {
+            let n = snap.destinations.len()
+            for i in 0..n {
+                if snap.destinations[i].id == snap.space.id {
+                    let j = (i + (if key == .NextSpace { 1 } else { n-1 })) % n
+                    return .Some(.Switch { space: snap.destinations[j].id })
+                }
+            }
+        }
+        .CmdShiftK => return .Some(.ClearToday)
+        .CmdShiftT => return .Some(.Restore)
+        .CmdZ => return .Some(.Undo)
+        .CmdW => {
+            if view.peek != .None {
+                view.peek = .None
+            } else if selected is .Some(item) {
+                return .Some(.Close { item, menu: false, prefer: .Above })
+            }
+        }
+        .CtrlSpace { number } => {
+            if number > 0 && number <= 9 && number <= snap.destinations.len() {
+                return .Some(.Switch { space: snap.destinations[number - 1].id })
+            }
+        }
+        .Escape => {
+            if view.bar != .None {
+                view.bar = .None
+            } else if view.pressed != .Empty || view.drag != .None {
+                view.drag = .None
+                view.pressed = .Empty
+                view.adjustment = view.prior
+            } else {
+                view.peek = .None
+            }
+        }
+        .Return => return .None
+        _ => {
+            if view.bar is .Some(active) {
+                let bar = active.clone()
+                let count = choices(bar, snap).len()
+                step(mut bar, count, key == .Down)
+                assert count <= 15
+                assert bar.first <= bar.selected
+                view.bar = .Some(bar)
+            }
+        }
+    }
+    .None
+}
+
+/// Click dispatch uses the same command paths as shortcuts.
+priv fn click(
+    mut view: State, snap: session.Snapshot, target: HitTarget
+) -> Option<session.Action> {
+    assert snap.destinations.len() <= 32
+    assert snap.space.panes.len() <= snap.pane_limit
+    match target {
+        .SidebarToggle => keyboard(mut view, snap, .CmdS)
+        .NavBack => .Some(.Back)
+        .NavForward => .Some(.Forward)
+        .NavReload => .Some(.Reload)
+        .UrlPill => keyboard(mut view, snap, .CmdL)
+        .NewTabRow | .DockPlus => keyboard(mut view, snap, .CmdT)
+        .Clear => .Some(.ClearToday)
+        .FavoriteTile { item } => .Some(.Select { item })
+        .TabRow { item } => .Some(.Select { item })
+        .TabClose { item } => .Some(.RowClose { item })
+        .SpaceDot { space } => .Some(.Switch { space })
+        .PageCard { pane } => {
+            for entry in snap.space.panes {
+                if entry.id == pane { return .Some(.Select { item: entry.item }) }
+            }
+            .None
+        }
+        .PeekVeil => {
+            view.peek = .None
+            .None
+        }
+        .CommandRow { index } => {
+            let .Some(active) = view.bar else { return .None }
+            let bar = active.clone()
+            bar.selected = index
+            view.bar = .Some(bar)
+            submit(mut view, snap)
+        }
+        _ => .None
+    }
+}
+
+/// Pointer capture keeps resizing active outside the narrow hit strip.
+priv fn motion(mut view: State, snap: session.Snapshot, x: f64, y: f64, now: u64) {
+    let pressed = view.pressed
+    let bounds = view.bounds
+    let selected = snap.space.selected != .None
+    hover(mut view.side, bounds, selected, x, y, now, pressed != .Empty)
+    if pressed == .SidebarDivider {
+        view.side.width = sidebar_edge(x, false)
+        assert view.side.width >= 164.0
+        assert view.side.width <= 500.0
+    } else if pressed is .SplitDivider { index } {
+        let area = card(bounds, view.side, presentation(view.side, selected).mode)
+        let position = if snap.space.axis == .Vertical { y - area.y } else { x - area.x }
+        view.adjustment = .Some(Adjustment {
+            index, position: position - inset(view.side).max(6.0) / 2.0,
+            space: snap.space.id, count: snap.space.panes.len()
+        })
+    } else {
+        preview(mut view, snap, x, y)
+    }
+}
+
+/// Recheck the capture revision before release, even if the pointer has not moved.
+priv fn pointer(
+    mut view: State, snap: session.Snapshot, phase: Phase, x: f64, y: f64, now: u64
+) -> Option<session.Action> {
+    if !x.is_finite() || !y.is_finite() { return .None }
+    if view.capture_revision != snap.revision {
+        view.pressed = .Empty
+        view.drag = .None
+    }
+    let target = hit_test(view, snap, x, y)
+    view.hover_target = target
+    match phase {
+        .Move => motion(mut view, snap, x, y, now)
+        .DoubleClick => {
+            if target == .SidebarDivider { view.side.width = 236.0 }
+            if target is .SplitDivider { index } {
+                assert index < snap.space.panes.len()
+                view.adjustment = .None
+            }
+        }
+        .Down => {
+            view.capture_revision = snap.revision
+            view.pressed = target
+            view.prior = view.adjustment
+            if target is .TabRow { item } {
+                view.drag = .Some(Drag { item, revision: snap.revision })
+            }
+            if target is .PageCard { pane } {
+                for entry in snap.space.panes {
+                    if entry.id == pane {
+                        view.drag = .Some(Drag { item: entry.item, revision: snap.revision })
+                    }
+                }
+            }
+        }
+        .Up => {
+            let pressed = view.pressed
+            view.pressed = .Empty
+            let drag = view.drag
+            view.drag = .None
+            if pressed == .Empty { return .None }
+            assert view.capture_revision == snap.revision
+            if pressed == target { return click(mut view, snap, target) }
+            if drag is .Some(source) {
+                if target is .TabRow { item } {
+                    return row_move(source, snap, item)
+                }
+                view.drag = .Some(source)
+                preview(mut view, snap, x, y)
+                let proposal = view.drag
+                view.drag = .None
+                if proposal is .Some(d) { return drop_action(d, snap) }
+            }
+        }
+    }
+    .None
+}
+
+/// A sample emits at most one request bound to the snapshot that drew its controls.
+pub fn handle(mut view: State, snap: session.Snapshot, event: Event) -> Vec<session.Intent> {
+    if snap.space.selected != .None { view.side.hidden_by_toggle = false }
+    let now = event.now_ms
+    let action: Option<session.Action> = match event.input {
+        .KeyPress { key } => keyboard(mut view, snap, key)
+        .Pointer { phase, x, y } => pointer(mut view, snap, phase, x, y, now)
+        .LinkClick { link } => follow(mut view, snap, link)
+        .Text { query, composing } => {
+            if view.bar is .Some(active) {
+                if query.len() <= 4096 {
+                    view.bar = .Some(Bar {
+                        owner: active.owner, query: query.clone(), composing,
+                        revision: snap.revision
+                    })
+                }
+            }
+            .None
+        }
+        .Deactivate => {
+            view.side.floating = false
+            view.side.since_ms = .None
+            view.drag = .None
+            view.pressed = .Empty
+            .None
+        }
+    }
+    let requests: Vec<session.Intent> = []
+    if action is .Some(command) {
+        requests.push(session.Intent {
+            window: snap.window, revision: snap.revision, now_ms: now, action: command.clone()
+        })
+        assert requests[0].revision == snap.revision
+        assert requests[0].window == snap.window
+    }
+    requests
+}

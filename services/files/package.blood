@@ -1,0 +1,7 @@
+/// The host supplies filesystem access at the executable root.
+Package {
+    name: "files"
+    version: "0.0.1"
+    caps: []
+    deps: [Dep { name: "address", caps: [] }]
+}

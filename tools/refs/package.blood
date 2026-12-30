@@ -1,0 +1,7 @@
+/// Optional research checkouts. The normal build and checker never fetch references.
+Package {
+    name: "refs"
+    version: "0.0.1"
+    entry: "refs.main"
+    caps: [.Env, .Fs, .Process, .Stdio]
+}

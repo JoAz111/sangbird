@@ -1,0 +1,134 @@
+/// Test262 3bdf15a6, INTERPRETING.md §Metadata. Read only the suite's execution fields.
+namespace test262
+
+priv struct Metadata {
+    flags: Vec<str> = []
+    includes: Vec<str> = []
+    features: Vec<str> = []
+    phase: str = ""
+    expected: str = ""
+}
+
+/// Accept plain suite identifiers and simple quoted scalars. Reject paths in harness names.
+priv fn scalar(raw: str) -> str fails { std.Malformed } {
+    let text = raw.trim()
+    for quote in ["'", "\""] {
+        if text.starts_with(quote) && text.ends_with(quote) {
+            let parts = text.split(quote)
+            if parts.len() != 3 { fail std.Malformed { at: 0 } }
+            text = parts[1].clone()
+        }
+    }
+    if text.is_empty() || text.contains("..") { fail std.Malformed { at: 0 } }
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') { continue }
+        if (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-' { continue }
+        fail std.Malformed { at: i }
+    }
+    text
+}
+
+/// Preserve include order and reject duplicate execution keys.
+priv fn field(mut meta: Metadata, key: str, raw: str) fails { std.Malformed } {
+    let value = scalar(raw)?
+    match key {
+        "flags" => meta.flags.push(value)
+        "includes" => meta.includes.push(value)
+        "features" => meta.features.push(value)
+        "phase" => {
+            if !meta.phase.is_empty() { fail std.Malformed { at: 0 } }
+            meta.phase = value
+        }
+        "type" => {
+            if !meta.expected.is_empty() { fail std.Malformed { at: 0 } }
+            meta.expected = value
+        }
+        _ => fail std.Malformed { at: 0 }
+    }
+}
+
+/// Read inline sequences or a negative mapping; unknown shapes cannot silently drop a flag.
+priv fn flow(mut meta: Metadata, key: str, raw: str) fails { std.Malformed } {
+    let mapping = key == "negative"
+    let left = if mapping { "{" } else { "[" }
+    let right = if mapping { "}" } else { "]" }
+    if !raw.starts_with(left) || !raw.ends_with(right) { fail std.Malformed { at: 0 } }
+    let body = raw.replace(left, "").replace(right, "")
+    for item in body.split(",") {
+        if item.trim().is_empty() { continue }
+        if mapping {
+            let pair = item.splitn(":", 2)
+            if pair.len() != 2 { fail std.Malformed { at: 0 } }
+            let name = pair[0].trim()
+            if name != "type" && name != "phase" { fail std.Malformed { at: 0 } }
+            field(mut meta, name, pair[1])?
+        } else { field(mut meta, key, item)? }
+    }
+}
+
+/// Ignore prose and indented examples under unrelated keys. Bound metadata independently of JS.
+priv fn metadata(source: str) -> Metadata fails { std.Malformed } {
+    let bad = std.Malformed { at: 0 }
+    let parts = source.splitn("/*---", 2)
+    if parts.len() != 2 { fail bad }
+    let header = parts[1].splitn("---*/", 2)
+    if header.len() != 2 || header[0].len() > 65536 { fail bad }
+    let meta = Metadata {}
+    let active = ""
+    let seen: Vec<str> = []
+    for line in header[0].lines() {
+        let text = line.splitn("#", 2)[0].trim()
+        if text.is_empty() { continue }
+        if line.starts_with(" ") || text.starts_with("- ") {
+            if active.is_empty() { continue }
+            if active == "negative" { flow(mut meta, active, "{$text}")? }
+            else {
+                if !text.starts_with("- ") { fail bad }
+                field(mut meta, active, text.splitn("- ", 2)[1])?
+            }
+            continue
+        }
+        active = ""
+        let pair = text.splitn(":", 2)
+        let key = pair[0].trim()
+        if key != "flags" && key != "includes" && key != "features" && key != "negative" {
+            continue
+        }
+        if pair.len() != 2 || seen.contains(key) { fail bad }
+        seen.push(key.clone())
+        let raw = pair[1].trim()
+        if raw.is_empty() { active = key.clone() }
+        else { flow(mut meta, key, raw)? }
+    }
+    if seen.contains("negative") {
+        if meta.expected.is_empty() { fail bad }
+        if meta.phase != "parse" && meta.phase != "runtime" && meta.phase != "resolution" {
+            fail bad
+        }
+    }
+    if meta.includes.len() > 32 { fail bad }
+    meta
+}
+
+/// Module and raw variants are single executions with no strict directive injection.
+priv fn variants(flags: Vec<str>) -> Vec<str> {
+    if flags.contains("module") { return ["module"] }
+    if flags.contains("raw") { return ["raw"] }
+    if flags.contains("onlyStrict") { return ["strict"] }
+    if flags.contains("noStrict") { return ["sloppy"] }
+    ["sloppy", "strict"]
+}
+
+test "metadata preserves order and ignores examples in prose" {
+    let sample = "/*---\ndescription: |\n  flags: [raw]\nfeatures: ['Symbol', BigInt]\n"
+    sample.push("flags: [onlyStrict]\nincludes:\n  - a.js\n  - b.js\n")
+    sample.push("negative:\n  phase: runtime\n  type: TypeError\n---*/")
+    let meta = metadata(sample)?
+    assert variants(meta.flags) == ["strict"]
+    assert meta.includes == ["a.js", "b.js"]
+    assert meta.features == ["Symbol", "BigInt"]
+    assert meta.phase == "runtime"
+    assert meta.expected == "TypeError"
+    assert (try metadata("/*---\nincludes: [../test.js]\n---*/")) is .Err(_)
+}

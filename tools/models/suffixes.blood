@@ -1,0 +1,79 @@
+/// Offline generation from publicsuffix/list fb7b2f6c. Preserve wildcard and exception rules.
+namespace models
+
+@derive(cli.Command)
+@cli.Command(name: "models")
+priv struct Options {
+    @cli.Command(help: "Generate policy tables from the pinned public_suffix_list.dat")
+    suffixes: Option<str>,
+}
+
+/// Keep the MPL notice with every independently emitted data file.
+priv fn notice() -> str {
+    let text = "/// Public Suffix List fb7b2f6c, converted to ASCII by tools/models/suffixes.\n"
+    text.push("/// This Source Code Form is subject to the terms of the Mozilla Public\n")
+    text.push("/// License, v. 2.0. If a copy of the MPL was not distributed with this\n")
+    text.push("/// file, You can obtain one at https://mozilla.org/MPL/2.0/.\n")
+    text.push("namespace policy\n\n")
+    text
+}
+
+/// Validate the source as data before inserting any byte into a string literal.
+priv fn ascii_rule(rule: str) -> Option<str> {
+    let prefix = if rule.starts_with("!") { "!" } else if rule.starts_with("*.") { "*." }
+        else { "" }
+    let domain = rule[prefix.len()..]
+    let url = address.parse("https://$domain/") ?? return .None
+    let name = url.hostname()
+    for b in std.bytes.of_str(name) {
+        if !std.text.is_ascii_alnum(b) && b != '-' && b != '.' && b != '_' { return .None }
+    }
+    .Some("$prefix$name")
+}
+
+/// Partition sorted rules into bounded strings for a binary search with exact lookup.
+priv fn suffixes(path: str) -> bool needs { std.sys.Fs, std.sys.Stdio } fails {
+    std.sys.IoError
+} {
+    let text = std.sys.Fs.read_text(path) ?? return false
+    let rules: Vec<str> = []
+    for line in text.split("\n") {
+        let rule = line.trim()
+        if rule.is_empty() || rule.starts_with("//") { continue }
+        let ascii = ascii_rule(rule) ?? return false
+        rules.push(move ascii)
+    }
+    if rules.len() != 10637 { return false }
+    rules.sort()
+    let rows: Vec<str> = []
+    let row = ""
+    for rule in rules {
+        if row.len() + rule.len() > 88 {
+            rows.push(row.clone())
+            row = ""
+        }
+        row.push(" $rule")
+    }
+    rows.push(move row)
+    let groups = (rows.len() + 255) / 256
+    let index = notice()
+    index.push("priv const ROWS: u64 = ${rows.len()}\n\n")
+    index.push("/// Look up a sorted group without allocating the entire list.\n")
+    index.push("priv fn rule_row(i: u64) -> str\n    requires i < ROWS\n{\n")
+    index.push("    assert i / 256 < $groups\n    match i / 256 {\n")
+    for group in 0..groups {
+        let lo = group * 256
+        let hi = std.num.min(rows.len(), lo + 256)
+        let source = notice()
+        source.push("priv const RULES_$group: [str; ${hi-lo}] = [\n")
+        for i in lo..hi { source.push("    \"${rows[i]} \",\n") }
+        source.push("]\n")
+        std.sys.write_text("browser/policy/suffix_$group.blood", source)?
+        let pattern = if group + 1 == groups { "_" } else { "$group" }
+        index.push("        $pattern => RULES_$group[i % 256].clone()\n")
+    }
+    index.push("    }\n}\n")
+    std.sys.write_text("browser/policy/suffix_index.blood", index)?
+    std.sys.Stdio.write_out("${rules.len()} rules, ${rows.len()} rows\n")?
+    true
+}

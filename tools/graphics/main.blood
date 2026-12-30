@@ -1,0 +1,94 @@
+/// A deterministic text specimen. Like headless, write filter-zero PNG using Blood zlib.
+namespace gfxlab
+
+priv const SAMPLE: str = "Hamburgefonstiv 0123456789 .,;:!?"
+
+priv fn chunk(mut file: std.bytes.Bytes, kind: str, data: [u8]) {
+    file.push_u32_be(data.len.to_u32())
+    file.push_str(kind)
+    file.push_bytes(data)
+    file.push_u32_be(std.hash.crc32_from(std.hash.crc32(kind),data))
+}
+
+priv fn png(s: graphics.Surface) -> Vec<u8> {
+    let file = std.bytes.Bytes.new()
+    file.push_bytes([137u8,80u8,78u8,71u8,13u8,10u8,26u8,10u8])
+    let header = std.bytes.Bytes.new()
+    header.push_u32_be(s.width.to_u32())
+    header.push_u32_be(s.height.to_u32())
+    header.push_bytes([8u8,6u8,0u8,0u8,0u8])
+    chunk(mut file,"IHDR",header)
+    let raw = std.bytes.Bytes.new()
+    for y in 0..s.height {
+        raw.push_byte(0)
+        for x in 0..s.width { raw.push_bytes(s.pixels[y*s.width+x]) }
+    }
+    chunk(mut file,"IDAT",std.compress.deflate.deflate_zlib(raw))
+    chunk(mut file,"IEND",[])
+    std.bytes.Bytes.into_vec(move file)
+}
+
+priv fn sheet(mut face: fonts.Face) -> graphics.Surface fails { fonts.Invalid } {
+    let lines = [
+        SAMPLE,
+        "Just before sunrise, the old ferry left town.",
+        "Three gulls followed us across the quiet bay.",
+        "A child beside me pointed toward the lighthouse",
+        "and asked how far its light could travel.",
+        "The captain smiled and handed her his binoculars.",
+    ]
+    let dst = graphics.surface(840,554,[255,255,255,255])
+    let top = 12u64
+    for size in [12u64,16u64,32u64] {
+        let y = top+size
+        for i in 0..lines.len() {
+            let ink: [u8; 4] = [20,24,30,255]
+            let stats = fonts.draw(mut face,mut dst,lines[i],size.to_f64(),20.25,y.to_i64(),ink)?
+            if stats.skipped != 0 { fail fonts.Invalid {} }
+            y += size*5/4
+            if i == 0 { y += size/2 }
+        }
+        top = y+8-size
+    }
+    dst
+}
+
+priv fn run(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio }
+    fails { std.sys.IoError, fonts.Invalid } {
+    if args.len() != 1 { fail fonts.Invalid {} }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(args[0],16777216)?
+    let face = fonts.parse(bytes)?
+    for c in 65..70 {
+        let id = fonts.glyph(face,c.to_u32())
+        let n = fonts.point_count(fonts.outline(face,id)?)
+        let width = fonts.advance(face,id)
+        std.sys.Stdio.eprintln("scalar=$c glyph=$id advance=$width points=$n")
+    }
+    let specimen = sheet(mut face)?
+    exercise(bytes)?
+    for n in [16u64,32u64,64u64] {
+        speed(mut face,n,false)?
+        speed(mut face,n,true)?
+    }
+    std.sys.Stdio.write_out(png(specimen))?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, fonts_macos.System } {
+        try {
+            let args = std.os.args()
+            if args.len() == 1 && args[0] == "--installed" { installed()? }
+            else { run(args)? }
+            0
+        } catch {
+            fonts.Invalid {} => {
+                std.sys.Stdio.eprintln("gfxlab: expected one usable TrueType font")
+                1
+            }
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("gfxlab: input or output failed")
+                2
+            }
+        }
+    }
+}

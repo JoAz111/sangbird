@@ -1,0 +1,55 @@
+/// Launcher and child must agree on policy before the first document byte is released.
+namespace renderers
+
+@derive(Copy, Eq, Show)
+pub enum Failure {
+    Launch, Transport, Timeout, Protocol, Truncated, Crash, Flood, Unsupported, Policy, Memory
+}
+
+/// Retain the exact received packet for byte comparisons against the independent page run.
+pub struct Reply {
+    pub frame: display.Frame
+    pub wire: Vec<u8>
+    pub title: str
+    pub link: Option<str>
+    pub deadline: u64
+}
+
+/// Only affirmative startup releases the first HTML byte. An old helper fails closed.
+priv fn started(data: [u8]) fails { Failure } {
+    if data.len != 1 { fail Failure.Policy }
+    if data[0] == 2 { fail Failure.Unsupported }
+    if data[0] != 1 { fail Failure.Policy }
+}
+
+/// Apply launcher restrictions before spawning. No inherited environment or loader settings.
+pub fn prepare(mut cmd: std.sys.Command) needs { sandbox.Guard } fails { Failure } {
+    match sandbox.Guard.prepare(.PipesOnly) {
+        .Ready => {}
+        .Unsupported => fail Failure.Unsupported
+        .Refused => fail Failure.Policy
+    }
+    cmd.env = .Some([])
+    cmd.timeout_ns = 30000000000
+}
+
+test "unsupported ports never attempt to launch" {
+    provide { std.sys.Host, sandbox.Missing } {
+        let route = channel.Route { renderer: 1, document: 2 }
+        match try launch("missing", route, [], 1, 1) {
+            .Err(reason) => assert reason == Failure.Unsupported
+            .Ok(child) => {
+                let _ = dispose(move child)
+                assert false
+            }
+        }
+    }
+}
+
+test "refusal unsupported EOF and extra startup bytes stop before load" {
+    assert (try started([3u8])) is .Err(Failure.Policy)
+    assert (try started([2u8])) is .Err(Failure.Unsupported)
+    assert (try started([])) is .Err(Failure.Policy)
+    assert (try started([1u8, 1u8])) is .Err(Failure.Policy)
+    assert (try started([1u8])) is .Ok(_)
+}

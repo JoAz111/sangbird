@@ -1,0 +1,82 @@
+/// Check clipping and compositing without a parser or paint stage.
+namespace compositor
+
+test "all printable ASCII glyphs have unique masks at the requested origin" {
+    let seen: Vec<Vec<u32>> = []
+    for c in 33..127 {
+        let frame = display.Frame { width: 8, height: 9 }
+        frame.text_runs.push(display.TextRun {
+            x: 2, y: 1, color: 0, font_size: 8, text: std.text.from_scalar(c.to_u32()),
+        })
+        let surface = raster(frame)?
+        assert surface.pixels.contains(255)
+        assert !seen.contains(surface.pixels)
+        for x in 0..8 { assert surface.pixels[x] == 0xffffffff }
+        for y in 0..9 {
+            assert surface.pixels[y * 8 + 1] == 0xffffffff
+            assert surface.pixels[y * 8 + 7] == 0xffffffff
+        }
+        seen.push(surface.pixels)
+    }
+}
+
+test "glyphs clip to both viewport axes and preserve source offsets" {
+    let frame = display.Frame { width: 4, height: 2 }
+    frame.text_runs.push(display.TextRun { x: 1, y: 1, color: 0xff0000, font_size: 8, text: "H" })
+    assert rows(raster(frame)?) == "....\n.R..\n"
+    frame.text_runs[0].offset_y = 3
+    frame.text_runs[0].offset_x = 1
+    frame.text_runs[0].width = 2
+    assert rows(raster(frame)?) == "....\n.RR.\n"
+    frame.text_runs[0].text = "文"
+    assert rows(raster(frame)?) == "....\n....\n"
+}
+
+test "scaled images retain straight alpha over fills and upload in RGBA order" {
+    let frame = display.Frame { width: 5, height: 1 }
+    frame.fills.push(display.Fill { x: 0, y: 0, width: 5, height: 1, color: 0x0000ff })
+    frame.images.push(display.ImageBlit {
+        x: 0, y: 0, width: 6, height: 2, src_width: 3, src_height: 1,
+        rgba: [255, 0, 0, 255, 255, 0, 0, 128, 255, 0, 0, 0],
+    })
+    let surface = raster(frame)?
+    assert surface.pixels == [
+        0xff0000ffu32, 0xff0000ffu32, 0x80007fffu32, 0x80007fffu32, 0x0000ffffu32,
+    ]
+    let expected: Vec<u8> = [
+        255, 0, 0, 255, 255, 0, 0, 255, 128, 0, 127, 255, 128, 0, 127, 255, 0, 0, 255, 255,
+    ]
+    assert rgba_bytes(surface) == expected
+}
+
+test "text covers the image plane at each advertised scale" {
+    for size in [8u64, 12u64, 16u64, 24u64, 32u64] {
+        let step = size * 6 / 8
+        let frame = display.Frame { width: step * 3, height: size }
+        frame.images.push(display.ImageBlit {
+            x: 0, y: 0, width: frame.width, height: size, src_width: 1, src_height: 1,
+            rgba: [0, 0, 255, 255],
+        })
+        frame.text_runs.push(display.TextRun {
+            x: 0, y: 0, font_size: size, color: 0xff0000, text: "H H",
+        })
+        let surface = raster(frame)?
+        assert surface.pixels[0] == 0xff0000ff
+        assert surface.pixels[step] == 0x0000ffff
+        assert surface.pixels[step * 2] == 0xff0000ff
+        assert surface.pixels[frame.width * (size - 1)] == 0x0000ffff
+    }
+}
+
+test "later commands cover earlier pixels and the viewport clips both axes" {
+    let frame = display.Frame { width: 3, height: 2, background: 0xffffff }
+    frame.fills.push(display.Fill { x: 1, y: 0, width: 4, height: 4, color: 0xff0000 })
+    frame.fills.push(display.Fill { x: 2, y: 1, width: 1, height: 1, color: 0x00ff00 })
+    let surface = raster(frame)?
+    assert surface.pixels == [
+        0xffffffffu32, 0xff0000ffu32, 0xff0000ffu32,
+        0xffffffffu32, 0xff0000ffu32, 0x00ff00ffu32,
+    ]
+    frame.fills[0].width = std.u64.MAX
+    assert (try raster(frame)) is .Err(display.Invalid { .. })
+}

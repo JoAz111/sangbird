@@ -1,0 +1,173 @@
+/// Conservative first-character projections, SIMD rejection and compact greedy retries.
+namespace regexp
+
+@derive(Copy)
+priv struct Interval { a: u32, b: u32 }
+
+/// A singleton or one positive range has a direct UTF-16 projection outside surrogate space.
+priv fn interval(p: Program, id: u32) -> Option<Interval> {
+    let n = p.nodes[id]
+    if n.modes & I != 0 { return .None }
+    if n.kind == .Invert && !n.negative && n.left != END { n = p.nodes[n.left] }
+    if !(n.kind is .Char | .Range) { return .None }
+    let b = if n.kind == .Char { n.value } else { n.high }
+    if b > 65535 || (n.value <= 57343 && b >= 55296) { return .None }
+    .Some(Interval { a: n.value, b })
+}
+
+/// Visit each initial branch; unsupported or nullable paths disable rejection altogether.
+priv fn prefix(p: Program) -> Vec<Interval> {
+    let out: Vec<Interval> = []
+    let pending: Vec<u32> = [p.entry]
+    // Bound compile effort even for deeply nested nullable alternatives.
+    for _ in 0..128 {
+        let pc = pending.pop() ?? return out
+        let ins = p.code[pc]
+        let n = p.nodes[ins.id]
+        assert pc.to_u64() < p.code.len()
+        assert ins.id.to_u64() < p.nodes.len()
+        match ins.op {
+            .Save => pending.push(ins.next)
+            .Split => {
+                pending.push(ins.next)
+                pending.push(ins.other)
+            }
+            .Test | .Init => {
+                let id = ins.id
+                if ins.op == .Init {
+                    if n.value == 0 { return [] }
+                    id = n.left
+                }
+                let span = interval(p, id) ?? return []
+                out.push(span)
+            }
+            _ => return []
+        }
+    }
+    []
+}
+
+/// Skip blocks proven to contain no candidate. A scalar tail resolves the first matching lane.
+priv fn skip(s: [u16], start: u64, end: u64, spans: [Interval]) -> u64 {
+    let i = start
+    assert start <= end
+    assert end <= s.len()
+    if !spans.is_empty() {
+        let lo = spans[0].a
+        let hi = spans[0].b
+        for span in spans {
+            lo = std.num.min(lo, span.a)
+            hi = std.num.max(hi, span.b)
+        }
+        let a = std.simd.u16x16.splat(lo.to_u16())
+        let b = std.simd.u16x16.splat(hi.to_u16())
+        // Ends: scan only full blocks inside the prepaid input prefix.
+        while i + 16 <= end {
+            let units = std.simd.u16x16.load_slice(s, i)
+            if ((units >= a) & (units <= b)).any() { break }
+            i += 16
+        }
+    }
+    for j in i..end {
+        let c = s[j].to_u32()
+        for span in spans { if c >= span.a && c <= span.b { return j } }
+    }
+    end
+}
+
+/// Skip only before a fresh unanchored attempt. Never begin a Unicode attempt mid-pair.
+priv fn seek(p: Program, s: [u16], mut m: Machine, mut steps: u64) {
+    assert m.pos == m.start
+    assert m.start <= s.len()
+    if p.prefix.is_empty() || p.flags.sticky {
+        m.search = false
+        return
+    }
+    let end = m.pos + std.num.min(steps, s.len() - m.pos)
+    let next = skip(s, m.pos, end, p.prefix)
+    steps -= next - m.pos
+    m.pos = next
+    m.start = next
+    if next == s.len() { m.failed = true }
+    m.search = next == end && next != s.len()
+}
+
+/// A disjoint required next character makes backtracking over this range futile.
+priv fn atomic_run(p: Program, id: u32, after: u32) -> bool {
+    let ins = p.code[after]
+    if ins.op == .Accept { return true }
+    if ins.op != .Test { return false }
+    let a = interval(p, id) ?? return false
+    let b = interval(p, ins.id) ?? return false
+    a.a > b.b || b.a > a.b
+}
+
+/// Greedy one-character runs retain just the next shorter endpoint. A yield while scanning
+/// preserves the count; a retry enters at the saved endpoint without rescanning the prefix.
+priv fn fast_run(p: Program, s: [u16], mut m: Machine, mut steps: u64) -> bool {
+    let ins = p.code[m.pc]
+    let n = p.nodes[ins.id]
+    let atom = p.nodes[n.left]
+    if n.negative || atom.strings || !(atom.kind is .Char | .Dot | .Builtin | .Invert) {
+        return false
+    }
+    // Large class programs need the ordinary per-operand precharge on each iteration.
+    if atom.kind == .Invert && n.left - atom.start > 16 { return false }
+    if m.linear && m.limit == END && m.run == 0 { return false }
+    let after = p.code[ins.next].next
+    if m.limit != END {
+        m.run = m.limit
+        m.limit = END
+    } else {
+        let span = interval(p, n.left)
+        if !ins.back && span is .Some(r) {
+            blocks(s, r, n.high, mut m, mut steps)
+        }
+        let first = true
+        // Ends: every consumed character pays a step, including during long failed runs.
+        while m.run < n.high {
+            if !first && steps == 0 { return true }
+            let pos = m.pos
+            let c = read(s, mut pos, ins.back, p.flags.unicode)
+            if c == END { break }
+            if span is .Some(r) {
+                if c < r.a || c > r.b { break }
+            } else if atom.kind == .Invert {
+                if !member(p, n.left, [c], mut m.bits) { break }
+            } else if !matches_point(p, atom, c) { break }
+            m.pos = pos
+            m.run += 1
+            if !first { steps -= 1 }
+            first = false
+        }
+    }
+    let count = m.run
+    m.run = 0
+    m.failed = count < n.value
+    if count > n.value && !atomic_run(p, n.left, after) {
+        let pos = m.pos
+        let _ = read(s, mut m.pos, !ins.back, p.flags.unicode)
+        fork(mut m, m.pc, count - 1, false)
+        m.pos = pos
+    }
+    m.pc = after
+    true
+}
+
+/// Consume only full in-range vectors. The scalar tail retains the exact retry endpoint.
+priv fn blocks(s: [u16], r: Interval, high: u32, mut m: Machine, mut steps: u64) {
+    assert m.run <= high
+    assert m.pos <= s.len()
+    let limit = std.num.min(steps, std.num.min(s.len() - m.pos, (high - m.run).to_u64()))
+    let a = std.simd.u16x16.splat(r.a.to_u16())
+    let b = std.simd.u16x16.splat(r.b.to_u16())
+    let pos = m.pos
+    for _ in 0..(limit / 16) {
+        let units = std.simd.u16x16.load_slice(s, pos)
+        if !((units >= a) & (units <= b)).all() { break }
+        pos += 16
+    }
+    steps -= pos - m.pos
+    m.run += (pos - m.pos).to_u32()
+    m.pos = pos
+}

@@ -1,0 +1,6 @@
+/// Pure A64 compiler and reference semantics.
+Package {
+    name: "jit"
+    version: "0.0.1"
+    caps: []
+}

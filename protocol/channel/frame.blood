@@ -1,0 +1,224 @@
+/// Display list encoding and allocation-free preflight of nested variable-length fields.
+namespace channel
+
+/// Only called for display.validate-approved frames, including aggregate byte budgets.
+priv fn write_frame(mut out: Vec<u8>, frame: display.Frame) {
+    let start = out.len()
+    let display.Frame {
+        truncated, width, height, background, revision, fills, text_runs, images
+    } = frame
+    out.push(if truncated { 1 } else { 0 })
+    out.push_u64_be(width)
+    out.push_u64_be(height)
+    out.push_u32_be(background)
+    out.push_u64_be(revision)
+    out.push_u64_be(fills.len())
+    out.push_u64_be(text_runs.len())
+    out.push_u64_be(images.len())
+    assert out.len() - start == 53
+    for f in fills {
+        let display.Fill { x, y, width: w, height: h, color, marker, diameter, dx, dy } = f
+        out.push_u64_be(x)
+        out.push_u64_be(y)
+        out.push_u64_be(w)
+        out.push_u64_be(h)
+        // The high byte is free because display colors are validated as RGB24.
+        out.push_u32_be(color | (marker << 24))
+        if marker != 0 {
+            out.push_u32_be(diameter.to_u32())
+            out.push_u32_be(dx.to_u32())
+            out.push_u32_be(dy.to_u32())
+        }
+    }
+    assert out.len() - start <= 53 + fills.len() * 48
+    for t in text_runs {
+        let display.TextRun {
+            x, y, font_size, color, offset_x, offset_y, width: w, height: h, text,
+            font_family, font_style, font_weight, underline,
+            face_id, fraction, origin, baseline, synthetic_bold, synthetic_angle
+        } = t
+        for n in [x, y, font_size] { out.push_u64_be(n) }
+        // Keep default bitmap runs byte-compatible. RGB24 leaves a tag byte.
+        let extra = face_id != 0 || fraction != 0 || origin != 0 || baseline != 0 ||
+            synthetic_bold || synthetic_angle != 0
+        out.push_u32_be(if extra { color | 0x01000000 } else { color })
+        if extra {
+            out.push_u64_be(face_id)
+            out.push_u64_be(fraction)
+            out.push_u64_be(origin.to_u64())
+            out.push_u64_be(baseline.to_u64())
+            out.push_u64_be(synthetic_angle.to_u64())
+            out.push(if synthetic_bold { 1 } else { 0 })
+        }
+        for n in [offset_x, offset_y, w, h, text.len()] { out.push_u64_be(n) }
+        out.push_u16_be(font_weight.to_u16())
+        out.push(if underline { 1 } else { 0 })
+        out.push(font_family.len().to_u8())
+        out.push_bytes(font_family)
+        out.push(font_style.len().to_u8())
+        out.push_bytes(font_style)
+        out.push_bytes(text)
+    }
+    for b in images {
+        let display.ImageBlit {
+            x, y, width: w, height: h, src_width, src_height, rgba,
+            offset_x, offset_y, full_width, full_height
+        } = b
+        for n in [x, y, w, h, src_width, src_height, rgba.len()] { out.push_u64_be(n) }
+        for n in [offset_x, offset_y, full_width, full_height] { out.push_u64_be(n) }
+        out.push_bytes(rgba)
+    }
+}
+
+/// Borrow the two small font fields during preflight and materialize only on pass two.
+priv fn font(mut r: std.bytes.Reader, cap: u64, own: bool) -> Option<str> {
+    let n = (r.u8() ?? return .None).to_u64()
+    if n > cap { return .None }
+    let bytes = r.take(n) ?? return .None
+    assert bytes.len == n
+    if !own {
+        if (try std.bytes.validate_utf8(bytes)) is .Err(_) { return .None }
+        return .Some("")
+    }
+    let .Ok(value) = try std.text.from_utf8_slice(bytes) else { return .None }
+    assert value.len() <= cap
+    .Some(value)
+}
+
+/// Both passes consume identical records; the second owns strings only after all fit.
+priv fn runs(mut r: std.bytes.Reader, count: u64, mut frame: display.Frame, own: bool)
+    -> bool {
+    if count > display.TEXT_RUNS_MAX { return false }
+    let budget = display.TEXT_BYTES_MAX
+    for i in 0..count {
+        let x = r.u64_be() ?? return false
+        let y = r.u64_be() ?? return false
+        let font_size = r.u64_be() ?? return false
+        let color = r.u32_be() ?? return false
+        let face_id = 0u64
+        let fraction = 0u64
+        let origin = 0i64
+        let baseline = 0i64
+        let synthetic_angle = 0i64
+        let synthetic_bold = false
+        if color >> 24 > 1 { return false }
+        if color >> 24 == 1 {
+            color &= 0xffffff
+            face_id = r.u64_be() ?? return false
+            fraction = r.u64_be() ?? return false
+            origin = r.i64_be() ?? return false
+            baseline = r.i64_be() ?? return false
+            synthetic_angle = r.i64_be() ?? return false
+            let bold = r.u8() ?? return false
+            if bold > 1 { return false }
+            synthetic_bold = bold == 1
+        }
+        let offset_x = r.u64_be() ?? return false
+        let offset_y = r.u64_be() ?? return false
+        let width = r.u64_be() ?? return false
+        let height = r.u64_be() ?? return false
+        let n = r.u64_be() ?? return false
+        if n > budget { return false }
+        budget -= n
+        let font_weight = (r.u16_be() ?? return false).to_u64()
+        let flag = r.u8() ?? return false
+        if flag > 1 || font_weight == 0 || font_weight > 1000 { return false }
+        let font_family = font(mut r, 64, own) ?? return false
+        let font_style = font(mut r, 16, own) ?? return false
+        let bytes = r.take(n) ?? return false
+        if !own {
+            if (try std.bytes.validate_utf8(bytes)) is .Err(_) { return false }
+            continue
+        }
+        let .Ok(text) = try std.text.from_utf8_slice(bytes) else { return false }
+        assert text.len() == n
+        frame.text_runs.push(display.TextRun {
+            x, y, font_size, color, offset_x, offset_y, width, height, text,
+            font_family, font_style, font_weight, underline: flag == 1,
+            face_id, fraction, origin, baseline, synthetic_bold, synthetic_angle
+        })
+        assert frame.text_runs.len() == i + 1
+    }
+    true
+}
+
+/// Validate the source product and accumulated image storage before copying any pixels.
+priv fn images(mut r: std.bytes.Reader, count: u64, mut frame: display.Frame, own: bool)
+    -> bool {
+    if count > display.IMAGES_MAX { return false }
+    let budget = display.IMAGE_BYTES_MAX
+    for i in 0..count {
+        let x = r.u64_be() ?? return false
+        let y = r.u64_be() ?? return false
+        let width = r.u64_be() ?? return false
+        let height = r.u64_be() ?? return false
+        let src_width = r.u64_be() ?? return false
+        let src_height = r.u64_be() ?? return false
+        let n = r.u64_be() ?? return false
+        if !viewport(src_width, src_height) || n > budget { return false }
+        if n != src_width * src_height * 4 { return false }
+        let offset_x = r.u64_be() ?? return false
+        let offset_y = r.u64_be() ?? return false
+        let full_width = r.u64_be() ?? return false
+        let full_height = r.u64_be() ?? return false
+        budget -= n
+        let bytes = r.take(n) ?? return false
+        if own {
+            let rgba = std.slice.to_vec(bytes)
+            assert rgba.len() == n
+            frame.images.push(display.ImageBlit {
+                x, y, width, height, src_width, src_height, rgba,
+                offset_x, offset_y, full_width, full_height
+            })
+            assert frame.images.len() == i + 1
+        }
+    }
+    true
+}
+
+/// Reject invalid counts, flags, viewport and leftovers even during preflight.
+priv fn read_frame(data: [u8], own: bool) -> Option<display.Frame> {
+    let r = std.bytes.Reader.new(data)
+    let flag = r.u8() ?? return .None
+    let width = r.u64_be() ?? return .None
+    let height = r.u64_be() ?? return .None
+    let background = r.u32_be() ?? return .None
+    let revision = r.u64_be() ?? return .None
+    let fills = r.u64_be() ?? return .None
+    let texts = r.u64_be() ?? return .None
+    let media = r.u64_be() ?? return .None
+    if flag > 1 || !viewport(width, height) || fills > display.FILLS_MAX { return .None }
+    assert r.pos() == 53
+    let frame = display.Frame {
+        width, height, background, revision, truncated: flag == 1,
+        fills: [], text_runs: [], images: []
+    }
+    for i in 0..fills {
+        let x = r.u64_be() ?? return .None
+        let y = r.u64_be() ?? return .None
+        let w = r.u64_be() ?? return .None
+        let h = r.u64_be() ?? return .None
+        let rgb = r.u32_be() ?? return .None
+        let marker = rgb >> 24
+        let diameter = 0u64
+        let dx = 0u64
+        let dy = 0u64
+        if marker > 3 { return .None }
+        if marker != 0 {
+            diameter = (r.u32_be() ?? return .None).to_u64()
+            dx = (r.u32_be() ?? return .None).to_u64()
+            dy = (r.u32_be() ?? return .None).to_u64()
+        }
+        if own {
+            frame.fills.push(display.Fill {
+                x, y, width: w, height: h, color: rgb & 0xffffff, marker, diameter, dx, dy
+            })
+            assert frame.fills.len() == i + 1
+        }
+    }
+    assert r.pos() <= 53 + 48 * fills
+    if !runs(mut r, texts, mut frame, own) { return .None }
+    if !images(mut r, media, mut frame, own) || r.remaining() != 0 { return .None }
+    assert r.pos() == data.len
+    .Some(move frame)
+}

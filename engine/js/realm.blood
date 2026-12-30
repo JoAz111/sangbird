@@ -1,0 +1,357 @@
+/// One document owns all code and generation-checked heap handles used across its turns.
+namespace js
+
+priv const FRAMES_MAX: u64 = 64
+priv const STEPS_MAX: u64 = 1000000
+priv const COPIED_UNITS_MAX: u64 = 4194304
+priv const CELLS_MAX: u64 = 65536
+priv const PROPERTIES_MAX: u64 = ITEMS_MAX + 1
+priv const HEAP_BYTES_MAX: u64 = 67108864
+
+priv struct Binding {
+    name: str
+    value: Stored
+    writable: bool = true
+    enumerable: bool = true
+    configurable: bool = true
+    initialized: bool = true
+}
+
+/// Environment parent and prototype are distinct edges, even for the global object.
+priv struct Cell {
+    shape: u64 = 0
+    function_body: u64 = 0
+    parent: Option<u64> = .None
+    prototype: Option<u64> = .None
+    names: Vec<Binding> = []
+    buckets: Vec<u32> = []
+    array: bool = false
+    boxed: Value = .Undefined
+    bytes: u64 = 160
+}
+
+priv struct Frame {
+    prefix: u64 = 0
+    body: u64
+    scope: u64
+    base: u64
+    pc: u64 = 0
+    levels: u64 = 0
+    receiver: Stored = .Undefined
+    construct: bool = false
+    pending: Vec<Pending> = []
+    converting: Option<Conversion> = .None
+    iteration: Option<Iteration> = .None
+    joins: Vec<Join> = []
+    replay: bool = false
+    listener: bool = false
+}
+
+pub struct Realm {
+    priv data: std.SlotMap<Payload> = std.SlotMap.new<Payload>()
+    priv code: Vec<Body> = []
+    priv heap: std.SlotMap<Cell> = std.SlotMap.new<Cell>()
+    priv root: u64 = 0
+    priv prototypes: Vec<(str, u64)> = []
+    priv frames: Vec<Frame> = []
+    priv stack: Vec<Stored> = []
+    priv exception: Value = .Undefined
+    priv waiting: bool = false
+    priv host_pins: Vec<Value> = []
+    priv host_objects: Map<u64, u64> = Map.new()
+    priv steps: u64 = 0
+    priv task_limit: u64 = STEPS_MAX
+    priv copied: u64 = 0
+    priv bytes: u64 = 0
+    priv live_cells: u64 = 0
+    priv live_bytes: u64 = 0
+    priv reports: Vec<str> = []
+}
+
+/// Install immutable roots before exposing the realm. Every intrinsic has realm-local identity.
+pub fn realm() -> Realm {
+    realm_with_limit(STEPS_MAX)
+}
+
+/// The host chooses a per-task runaway policy independent of the scheduling quantum.
+pub fn realm_with_limit(task_limit: u64) -> Realm {
+    let vm = Realm { task_limit }
+    vm.root = vm.heap.insert(Cell {}).raw()
+    install(mut vm)
+    assert vm.heap.len() > 1
+    assert vm.code.is_empty()
+    vm
+}
+
+/// Bound repeated string copies within a task. A sweep measures the strings that survive.
+priv fn charge(mut vm: Realm, value: Value) fails { Fault } {
+    assert vm.copied <= COPIED_UNITS_MAX
+    if value is .Text { units } {
+        if units.len() > STRING_UNITS_MAX || units.len() > COPIED_UNITS_MAX - vm.copied {
+            fail Fault { reason: "string units" }
+        }
+        vm.copied += units.len()
+    }
+    assert vm.copied <= COPIED_UNITS_MAX
+}
+
+/// Bulk intrinsics spend credit for the elements they visit, not only for their call.
+priv fn spend(mut vm: Realm, items: u64) {
+    assert vm.steps <= vm.task_limit
+    vm.steps += std.num.min(vm.task_limit - vm.steps, items)
+    assert vm.steps <= vm.task_limit
+}
+
+/// Convert a public raw handle to a dense index only for the current heap layout.
+priv fn locate(vm: Realm, raw: u64) -> Option<u64> {
+    let key = std.SlotMap.Key.from_raw<Cell>(raw) ?? return .None
+    let i = vm.heap.index_of(key) ?? return .None
+    assert i < vm.heap.len()
+    assert vm.heap.keys_view()[i].raw() == raw
+    .Some(i)
+}
+
+/// Stale or forged host handles never reach an unchecked indexing operation.
+priv fn slot(vm: Realm, raw: u64) -> u64 fails { Fault } {
+    let i = locate(vm, raw) ?? fail Fault { reason: "expired handle" }
+    assert raw != 0
+    assert i < CELLS_MAX
+    i
+}
+
+/// Allocation is permitted only at an instruction boundary with enough storage credit.
+priv fn allocate(mut vm: Realm, cell: Cell) -> u64 fails { Fault } {
+    if vm.heap.len() >= CELLS_MAX || vm.bytes + cell.bytes > HEAP_BYTES_MAX {
+        fail Fault { reason: "heap capacity" }
+    }
+    vm.bytes += cell.bytes
+    let handle = vm.heap.insert(cell.clone()).raw()
+    assert vm.bytes <= HEAP_BYTES_MAX
+    assert vm.heap.len() <= CELLS_MAX
+    handle
+}
+
+/// Resolve in the captured chain, independent of the caller's stack.
+priv fn resolve(vm: Realm, start: u64, name: str) -> Option<(u64, u64)> {
+    let scope = start
+    for _ in 0..vm.heap.len() {
+        let i = locate(vm, scope) ?? return .None
+        let cell = vm.heap.values_view()[i]
+        assert i < vm.heap.len()
+        if indexed(cell, name) is .Some(j) { return .Some((i, j)) }
+        let parent = cell.parent ?? return .None
+        assert parent != scope
+        scope = parent
+    }
+    .None
+}
+
+/// Host reads are side effect free and do not distinguish absent and uninitialized bindings.
+pub fn global(vm: Realm, name: str) -> Value {
+    let .Some((i, j)) = resolve(vm, vm.root, name) else { return .Undefined }
+    assert vm.heap.keys_view()[i].raw() == vm.root
+    assert vm.heap.values_view()[i].names[j].name == name
+    unpack(vm, vm.heap.values_view()[i].names[j].value)
+}
+
+/// Reserve descriptor and key storage. String payloads also spend cumulative copy credits.
+priv fn append_binding(mut vm: Realm, i: u64, entry: Binding) fails { Fault } {
+    let cost = 128 + entry.name.len()
+    if vm.heap.values_view()[i].names.len() >= PROPERTIES_MAX || vm.bytes + cost > HEAP_BYTES_MAX {
+        fail Fault { reason: "property capacity" }
+    }
+    vm.bytes += cost
+    let cells = vm.heap.values_mut()
+    cells[i].bytes += cost
+    cells[i].names.push(entry.clone())
+    added(mut cells[i])
+    assert vm.bytes <= HEAP_BYTES_MAX
+    assert vm.heap.values_view()[i].bytes <= vm.bytes
+}
+
+/// Convert an owned binding once at entry.
+priv fn bind(mut vm: Realm, scope: u64, name: str, value: Value, replace: bool) fails { Fault } {
+    let stored = pack(mut vm, value)?
+    bind_slot(mut vm, scope, name, stored, replace)?
+}
+
+/// A bare var declaration keeps an existing parameter or function of the same name.
+priv fn bind_slot(mut vm: Realm, scope: u64, name: str, stored: Stored, replace: bool)
+    fails { Fault } {
+    let i = slot(vm, scope)?
+    share(mut vm, stored)
+    assert !name.is_empty()
+    assert i < vm.heap.len()
+    if indexed(vm.heap.values_view()[i], name) is .Some(j) {
+        if replace {
+            let cells = vm.heap.values_mut()
+            cells[i].names[j].value = stored
+        }
+        return
+    }
+    if vm.heap.values_view()[i].names.len() >= NAMES_MAX { fail Fault { reason: "binding count" } }
+    append_binding(mut vm, i, Binding { name: name.clone(), value: stored })?
+}
+
+/// Install host objects before guest execution starts.
+pub fn expose(mut vm: Realm, name: str, value: Value) fails { Fault } {
+    if !vm.code.is_empty() || name.is_empty() { fail Fault { reason: "global installation" } }
+    assert vm.root != 0
+    assert vm.frames.is_empty()
+    let root = vm.root
+    bind(mut vm, root, name, value, true)?
+}
+
+/// Function identity is the slot generation. Its captured environment is a traced edge.
+priv fn closure(mut vm: Realm, body: u64, scope: u64) -> Value fails { Fault } {
+    assert body < vm.code.len()
+    assert locate(vm, scope).is_some()
+    let prototype = intrinsic(vm, "Function")
+    let serial = allocate(mut vm, Cell { parent: .Some(scope), prototype, function_body: body })?
+    let fn_value = Value.Function { body, scope, serial }
+    if !vm.code[body].arrow {
+        let proto = create(mut vm, false)?
+        put(mut vm, fn_value, "prototype", proto)?
+        put(mut vm, proto, "constructor", fn_value)?
+    }
+    fn_value
+}
+
+/// Materialize uninitialized bindings before any statement in the block can run.
+priv fn lexical(mut vm: Realm, scope: u64, body: u64, block: u64) fails { Fault } {
+    let i = slot(vm, scope)?
+    assert body < vm.code.len()
+    assert block < vm.code[body].blocks.len()
+    for j in 0..vm.code[body].blocks[block].len() {
+        let (name, constant) = vm.code[body].blocks[block][j].clone()
+        append_binding(mut vm, i, Binding {
+            name, value: .Undefined, writable: !constant, initialized: false, configurable: false,
+        })?
+    }
+}
+
+/// Instantiate parameters, lexical declarations and hoisted functions before dispatch.
+priv fn enter(mut vm: Realm, frame: Frame, args: Vec<Stored>) fails { Fault } {
+    let body = frame.body
+    let scope = frame.scope
+    assert frame.base == vm.stack.len()
+    assert body < vm.code.len()
+    if vm.frames.len() >= FRAMES_MAX { fail Fault { reason: "call frames" } }
+    for i in 0..vm.code[body].params.len() {
+        let name = vm.code[body].params[i].clone()
+        let value = args.get(i) ?? Stored.Undefined
+        bind_slot(mut vm, scope, name, value, true)?
+    }
+    for i in 0..vm.code[body].vars.len() {
+        let name = vm.code[body].vars[i].clone()
+        bind(mut vm, scope, name, .Undefined, false)?
+    }
+    lexical(mut vm, scope, body, 0)?
+    for i in 0..vm.code[body].declarations.len() {
+        let (name, index) = vm.code[body].declarations[i].clone()
+        let value = closure(mut vm, index, scope)?
+        bind(mut vm, scope, name, value, true)?
+    }
+    vm.frames.push(frame.clone())
+}
+
+/// Compile and validate in temporary storage before changing the shared global environment.
+pub fn start(mut vm: Realm, source: str) fails { Fault } {
+    if !vm.frames.is_empty() { fail Fault { reason: "active script" } }
+    assert vm.stack.is_empty()
+    renew(mut vm)
+    let body = vm.code.len()
+    let bodies = compile(source, body)?
+    for i in 0..bodies.len() { lower_constants(mut vm, mut bodies[i])? }
+    assert !bodies.is_empty()
+    assert body + bodies.len() <= BODIES_MAX
+    for (name, _) in bodies[0].blocks[0] {
+        if resolve(vm, vm.root, name).is_some() { fail Fault { reason: "redeclaration" } }
+    }
+    vm.code.append_move(bodies)
+    let frame = Frame { body, scope: vm.root, base: 0 }
+    enter(mut vm, frame, [])?
+}
+
+/// Import owned arguments from host and intrinsic callbacks.
+priv fn invoke(mut vm: Realm, callable: Value, args: Vec<Value>, receiver: Value,
+    construct: bool) fails { Fault } {
+    let slots: Vec<Stored> = []
+    assert args.len() <= ARGS_MAX
+    for arg in args { slots.push(pack(mut vm, arg)?) }
+    assert slots.len() == args.len()
+    let target = pack(mut vm, receiver)?
+    invoke_slots(mut vm, callable, slots, target, construct)?
+}
+
+/// Ordinary activations bind this and arguments; arrows inherit both lexical references.
+priv fn invoke_slots(mut vm: Realm, callable: Value, args: Vec<Stored>, receiver: Stored,
+    construct: bool) fails { Fault } {
+    let .Function { body, scope, serial } = callable else { fail Fault { reason: "not callable" } }
+    let i = slot(vm, serial)?
+    if body >= vm.code.len() || vm.heap.values_view()[i].parent != .Some(scope) {
+        fail Fault { reason: "expired closure" }
+    }
+    assert args.len() <= ARGS_MAX
+    assert locate(vm, scope).is_some()
+    let next = allocate(mut vm, Cell { parent: .Some(scope) })?
+    let name = vm.code[body].name.clone()
+    if !name.is_empty() { bind(mut vm, next, name, callable, true)? }
+    if !vm.code[body].arrow {
+        let this_value = if receiver is .Undefined || receiver is .Null {
+            Stored.Object { handle: vm.root }
+        } else { receiver }
+        bind_slot(mut vm, next, "this", this_value, true)?
+        let arguments = create(mut vm, false)?
+        let .Object { handle } = arguments else { fail Fault { reason: "arguments" } }
+        let owner = slot(vm, handle)?
+        assert vm.heap.values_view()[owner].names.is_empty()
+        for j in 0..args.len() {
+            append_binding(mut vm, owner, Binding { name: "$j", value: args[j] })?
+        }
+        put(mut vm, arguments, "length", .Number { value: args.len().to_f64() })?
+        assert vm.heap.values_view()[owner].names.len() >= args.len()
+        bind(mut vm, next, "arguments", arguments, true)?
+    }
+    let frame = Frame {
+        body, scope: next, base: vm.stack.len(), receiver, construct,
+    }
+    enter(mut vm, frame, args)?
+}
+
+/// Start a retained callback only between turns.
+pub fn callback(mut vm: Realm, job: Value) fails { Fault } {
+    if !vm.frames.is_empty() { fail Fault { reason: "nested checkpoint" } }
+    assert vm.stack.is_empty()
+    renew(mut vm)
+    invoke(mut vm, job, [], .Undefined, false)?
+}
+
+/// A listener may interrupt a suspended host call, but never a running instruction.
+pub fn listen(mut vm: Realm, job: Value, receiver: Value, event: Value) fails { Fault } {
+    if !vm.waiting && !vm.frames.is_empty() { fail Fault { reason: "active script" } }
+    let depth = vm.frames.len()
+    assert vm.waiting == (depth > 0)
+    if depth == 0 { renew(mut vm) }
+    invoke(mut vm, job, [event.clone()], receiver, false)?
+    assert vm.frames.len() == depth + 1
+    vm.frames[depth].listener = true
+    vm.waiting = false
+}
+
+/// The host must finish dispatch before resuming the interrupted expression.
+pub fn suspended(vm: Realm) -> bool { vm.waiting }
+
+/// Read a data option without invoking guest code during a host call.
+pub fn flag(vm: Realm, value: Value, name: str) -> bool {
+    value is .Object { .. } && truthy(get(vm, value, name))
+}
+
+/// Materialize a host result as a normal traced JS array.
+pub fn array_result(mut vm: Realm, values: Vec<Value>) -> Value fails { Fault } {
+    let result = create(mut vm, true)?
+    assert is_array(vm, result)
+    for i in 0..values.len() { put(mut vm, result, "$i", values[i])? }
+    assert number(get(vm, result, "length")) == values.len().to_f64()
+    result
+}

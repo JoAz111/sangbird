@@ -1,0 +1,92 @@
+/// CSS Color 4 scalar conversions. Alpha remains separate from the opaque RGB payload.
+namespace css
+
+/// Expand nibble forms before separating the optional trailing alpha byte.
+priv fn hex_color(s: str) -> Option<Value> {
+    let n = s.len()
+    if n != 3 && n != 4 && n != 6 && n != 8 { return .None }
+    let digits = ""
+    for b in std.bytes.of_str(s) {
+        if !std.text.is_ascii_hexdigit(b) { return .None }
+        digits.push_byte(b)
+        if n <= 4 { digits.push_byte(b) }
+    }
+    assert digits.len() >= 6
+    assert digits.len() <= 8
+    let rgb = std.num.parse_u64_radix(digits[..6], 16) ?? return .None
+    let alpha: u64 = 255
+    if digits.len() == 8 { alpha = std.num.parse_u64_radix(digits[6..], 16) ?? return .None }
+    .Some(Value { unit: "rgb", rgb: rgb.to_u32(), alpha })
+}
+
+/// Scale a channel into a byte, rounding halfway values up.
+priv fn channel(n: i64, scale: i64) -> u64 {
+    assert scale > 0
+    assert scale <= 255000
+    if n <= 0 { return 0 }
+    if n >= scale { return 255 }
+    ((n * 255 + scale / 2) / scale).to_u64()
+}
+
+/// The HSL triangular wave uses a 12-step cycle, offset per channel.
+priv fn hue(h: i64, s: i64, l: i64, phase: i64) -> u64 {
+    let k = std.i64.rem_floor(h + phase, 360000)
+    assert k >= 0
+    assert k < 360000
+    let amplitude = s * std.num.min(l, 100000 - l) / 100000
+    let wave = std.num.min(k - 90000, 270000 - k)
+    let bounded = std.num.max(-30000, std.num.min(wave, 30000))
+    channel(l - amplitude * bounded / 30000, 100000)
+}
+
+/// Accept legacy comma channels or modern space channels with slash alpha.
+priv fn functional(name: str, t: Vec<Token>, mut i: u64, end: u64) -> Option<Value> {
+    assert i < end
+    assert t[i].kind == "("
+    if !listed(name, ["rgb", "rgba", "hsl", "hsla"]) { return .None }
+    let hsl = name.starts_with("hsl")
+    i += 1
+    skip(t, mut i, end)
+    let channels: Vec<i64> = []
+    let comma = false
+    for j in 0..4 {
+        if i == end { return .None }
+        let n = number(t[i]) ?? return .None
+        let u = t[i].unit
+        if j == 0 && hsl {
+            if u != "" && u != "deg" { return .None }
+            channels.push(n)
+        } else if j < 3 && hsl {
+            if u != "%" { return .None }
+            channels.push(std.num.max(0, std.num.min(n, 100000)))
+        } else {
+            if u != "" && u != "%" { return .None }
+            let scale: i64 = if u == "%" { 100000 } else if j == 3 { 1000 } else { 255000 }
+            channels.push(channel(n, scale).to_i64())
+        }
+        i += 1
+        let after = i
+        skip(t, mut i, end)
+        if i == end { return .None }
+        if t[i].kind == ")" { break }
+        if j == 0 { comma = t[i].kind == "," }
+        if comma || j == 2 {
+            let delimiter = if comma { "," } else { "/" }
+            if t[i].kind != delimiter { return .None }
+            i += 1
+            skip(t, mut i, end)
+        } else if i == after { return .None }
+    }
+    if i == end || t[i].kind != ")" || channels.len() < 3 { return .None }
+    i += 1
+    let packed: u64 = 0
+    let phases: [i64; 3] = [0, 240000, 120000]
+    for j in 0..3 {
+        let c = if hsl { hue(channels[0], channels[1], channels[2], phases[j]) }
+            else { channels[j].to_u64() }
+        packed = packed * 256 + c
+    }
+    let alpha: u64 = if channels.len() == 4 { channels[3].to_u64() } else { 255 }
+    assert packed <= 0xffffff
+    .Some(Value { unit: "rgb", rgb: packed.to_u32(), alpha })
+}

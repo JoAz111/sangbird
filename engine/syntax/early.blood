@@ -1,0 +1,268 @@
+/// ECMA-262 §§13.15, 14.3, 15.1. Refine cover forms once their parent production is known.
+namespace syntax
+
+@derive(Copy, Eq)
+pub enum Role {
+    Read, Write, Var, Let, Const, Using, Parameter, Catch, Function, Class, Import, Label,
+    Arguments, ClassSelf,
+}
+
+/// Index a node's contiguous child range; the caller must supply an existing child.
+pub fn child(t: Tree, n: Node, index: u64) -> u64 {
+    assert n.first.to_u64() + n.count.to_u64() <= t.edges.len()
+    assert index < n.count.to_u64()
+    let id = t.edges[n.first.to_u64() + index].to_u64()
+    assert id < t.nodes.len()
+    id
+}
+
+/// Copy a child row before another pass mutates the tree.
+priv fn part(t: Tree, n: Node, index: u64) -> Node { t.nodes[child(t, n, index)] }
+
+/// Return the interned operator or identifier spelling, borrowing the tree.
+pub fn spelling(t: Tree, n: Node) -> view str from { t } {
+    assert n.token <= n.past
+    let id = n.name.to_u64()
+    assert id < t.names.len()
+    t.names[id]
+}
+
+/// Use integer codes for semantic restrictions, leaving spelling for consumers.
+priv fn terminal(n: Node) -> Code { n.code }
+
+/// Anchor a semantic error to the first UTF-16 unit of a completed production.
+priv fn issue(n: Node, reason: str) -> Error {
+    assert n.at <= n.end
+    assert !reason.is_empty()
+    Error { at: n.at.to_u64(), reason: reason.clone() }
+}
+
+/// Propagate binding context only through the left side of an initializer.
+priv fn set_role(mut t: Tree, n: Node, i: u64, role: Role) {
+    assert role != .Read
+    assert n.first.to_u64() + i < t.edges.len()
+    let id = child(t, n, i)
+    assert t.nodes[id].parent != NO_ID
+    assert t.nodes[id].parent.to_u64() > id
+    t.nodes[id].role = role
+}
+
+/// Translate the declaration keyword, including await using, to a binding role.
+priv fn binding_role(t: Tree, n: Node) -> Role {
+    assert n.kind == .Declaration
+    assert n.count > 0
+    match terminal(n) { .KVar => .Var, .KLet => .Let, .KConst => .Const, _ => .Using }
+}
+
+/// Check initializer requirements in classic and iteration headers.
+priv fn declarator(mut t: Tree, n: Node) fails { Error } {
+    assert n.kind == .Declarator
+    assert n.count == 1
+    assert t.nodes[n.parent].kind == .Declaration
+    let decl = t.nodes[n.parent]
+    let parent = t.nodes[decl.parent.to_u64()]
+    let role = binding_role(t, decl)
+    let a = part(t, n, 0)
+    let iter = parent.kind == .For && child(t, parent, 0) == n.parent.to_u64()
+        && part(t, parent, 1).kind == .Key
+    if iter {
+        let of = terminal(part(t, parent, 1)) == .KOf
+        if decl.count != 1 || (role == .Using && !of) { fail issue(n, "loop binding") }
+        if a.kind == .Assign && (of || role != .Var || n.flags & STRICT != 0
+            || part(t, a, 0).kind != .Identifier) { fail issue(n, "loop initializer") }
+    } else if a.kind != .Assign && (a.kind != .Identifier || role == .Const || role == .Using) {
+        fail issue(n, "initializer required")
+    }
+    if role == .Using && (if a.kind == .Assign { part(t, a, 0).kind } else { a.kind })
+        != .Identifier { fail issue(n, "using pattern") }
+    set_role(mut t, n, 0, role)
+}
+
+/// Refine one cover production and schedule its children by assigning their roles.
+priv fn target(mut t: Tree, id: u64, n: Node) fails { Error } {
+    assert n.parent.to_u64() > id
+    assert n.parent.to_u64() < t.nodes.len()
+    assert n.role != .Read
+    let parent = t.nodes[n.parent]
+    let bad = issue(n, "assignment target")
+    let write = n.role == .Write
+    let simple = parent.kind == .Update
+        || (parent.kind == .Assign && terminal(parent) != .Assign)
+    match n.kind {
+        .Identifier => {
+            let text = terminal(n)
+            if n.flags & STRICT != 0 && (text == .KEval || text == .KArguments) { fail bad }
+            if text == .KLet && (n.role is .Let | .Const | .Using | .Import) { fail bad }
+        }
+        .Member => if !write || n.flags & OPTIONAL != 0 { fail bad }
+        .Call => if !write || (parent.kind == .Assign && match terminal(parent) {
+            .BothAssign | .EitherAssign | .NullishAssign => true, _ => false
+        }) || n.flags & (STRICT | OPTIONAL) != 0 || parent.kind == .For
+            || part(t, n, 0).kind == .Super { fail bad }
+        .Group => {
+            if !write || (part(t, n, 0).kind is .Array | .Object) { fail bad }
+            let inner = part(t, n, 0)
+            if inner.kind == .Call && parent.kind == .Assign && match terminal(parent) {
+                .BothAssign | .EitherAssign | .NullishAssign => true, _ => false
+            } { fail bad }
+            set_role(mut t, n, 0, n.role)
+        }
+        .Array | .Object => {
+            if simple { fail bad }
+            t.nodes[id].flags |= PATTERN
+            for i in 0..n.count.to_u64() {
+                let item = part(t, n, i)
+                if item.kind == .Hole { continue }
+                if item.kind == .Spread && i + 1 != n.count.to_u64() { fail bad }
+                set_role(mut t, n, i, n.role)
+            }
+        }
+        .Property => set_role(mut t, n, n.count.to_u64() - 1, n.role)
+        .Spread => {
+            let item = part(t, n, 0)
+            if n.after == .Comma || item.kind == .Assign { fail bad }
+            if parent.kind == .Object && !(item.kind is .Identifier | .Member) {
+                // Group propagates the write and checks its inner simple target.
+                if !write || item.kind != .Group { fail bad }
+            }
+            set_role(mut t, n, 0, n.role)
+        }
+        .Assign => {
+            if terminal(n) != .Assign || (parent.kind is .For | .Catch | .Assign | .Group) {
+                fail bad
+            }
+            set_role(mut t, n, 0, n.role)
+        }
+        _ => fail bad
+    }
+}
+
+/// Check accessor arity and record whether parameters need a separate environment.
+priv fn formal(mut t: Tree, id: u64, n: Node) fails { Error } {
+    assert n.kind == .Parameters
+    assert n.parent.to_u64() > id
+    assert t.nodes[n.parent].kind is .Function | .Arrow | .Method
+    let owner = t.nodes[n.parent]
+    if n.flags & STRICT != 0 && owner.kind == .Function && owner.count == 3 {
+        let key = terminal(part(t, owner, 0))
+        if key == .KEval || key == .KArguments { fail issue(n, "strict function name") }
+    }
+    let simple = true
+    for i in 0..n.count.to_u64() {
+        let arg = part(t, n, i)
+        if arg.kind != .Identifier { simple = false }
+        if arg.kind == .Spread && (i + 1 != n.count.to_u64() || n.flags & SETTER != 0) {
+            fail issue(arg, "rest parameter")
+        }
+        set_role(mut t, n, i, .Parameter)
+    }
+    if !simple {
+        t.nodes[id].flags |= PATTERN
+        if n.flags & DIRECTIVE != 0 {
+            fail issue(n, "strict parameters")
+        }
+    }
+    if (n.flags & GETTER != 0 && n.count != 0) || (n.flags & SETTER != 0 && n.count != 1) {
+        fail issue(n, "accessor arity")
+    }
+}
+
+/// Check the grammar boundaries between short-circuit operators and delete targets.
+priv fn operators(t: Tree, n: Node) fails { Error } {
+    assert n.kind is .Unary | .Binary
+    assert n.count.to_u64() == (if n.kind == .Unary { 1u64 } else { 2u64 })
+    let op = terminal(n)
+    if n.kind == .Binary && (op == .Nullish || op == .Both || op == .Either) {
+        for i in 0..2 {
+            let other = part(t, n, i)
+            let name = terminal(other)
+            if other.kind == .Binary && (name == .Nullish || name == .Either || name == .Both)
+                && (op == .Nullish) != (name == .Nullish) { fail issue(n, "coalescing") }
+        }
+    }
+    if n.kind == .Unary && op == .KDelete {
+        let a = part(t, n, 0)
+        // Ends: every group child has a smaller postorder ID.
+        while a.kind == .Group { a = part(t, a, 0) }
+        if a.kind == .Identifier && n.flags & STRICT != 0 { fail issue(n, "delete name") }
+        if a.kind == .Member && part(t, a, 1).kind == .Private { fail issue(n, "delete private") }
+    }
+}
+
+/// Reverse postorder visits every parent before its children without recursion.
+priv fn early(mut t: Tree) fails { Error } {
+    for step in 0..t.nodes.len() {
+        let id = t.nodes.len() - 1 - step
+        cover_context(mut t, id)?
+        let n = t.nodes[id]
+        if n.role != .Read && n.role != .Label {
+            target(mut t, id, n)?
+            continue
+        }
+        if n.kind is .Declaration | .Function | .Object { positions(t, n)? }
+        match n.kind {
+            .Declarator => declarator(mut t, n)?
+            .Parameters => formal(mut t, id, n)?
+            .Assign | .Update => set_role(mut t, n, 0, .Write)
+            .Catch => if n.count == 2 { set_role(mut t, n, 0, .Catch) }
+            .Label | .Break | .Continue => if n.count > 0 { set_role(mut t, n, 0, .Label) }
+            .Function => if n.count == 3 { set_role(mut t, n, 0, .Function) }
+            .Class => if part(t, n, 0).kind == .Identifier { set_role(mut t, n, 0, .Class) }
+            .For => {
+                let a = part(t, n, 0)
+                if part(t, n, 1).kind == .Key && a.kind != .Declaration {
+                    let restricted = terminal(a) == .KLet || (terminal(a) == .KAsync
+                        && n.flags & ASYNC == 0 && !a.escaped)
+                    if restricted && terminal(part(t, n, 1)) == .KOf {
+                        fail issue(a, "let of")
+                    }
+                    set_role(mut t, n, 0, .Write)
+                }
+            }
+            .Property => if n.flags & SHORTHAND != 0 && part(t, n, 0).kind != .Identifier {
+                fail issue(n, "shorthand initializer")
+            }
+            .New => if part(t, n, 0).kind == .DynamicImport { fail issue(n, "new import") }
+            .DynamicImport => if n.count == 0 || n.count > 2 { fail issue(n, "import arity") }
+            .Unary | .Binary => operators(t, n)?
+            .Import => for i in 0..n.count.to_u64() {
+                let a = part(t, n, i)
+                if a.kind == .Identifier { set_role(mut t, n, i, .Import) }
+                if a.kind == .Specifier { set_role(mut t, a, a.count.to_u64() - 1, .Import) }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Annex B permits an ordinary function in a sloppy if arm, not a loop body.
+priv fn positions(t: Tree, n: Node) fails { Error } {
+    assert n.parent.to_u64() < t.nodes.len()
+    assert n.kind is .Declaration | .Function | .Object
+    let parent = t.nodes[n.parent]
+    if n.kind == .Function && n.flags & DECLARED != 0 {
+        if parent.kind is .While | .Do | .With | .For { fail issue(n, "function position") }
+        if parent.kind == .Label {
+            let outer = t.nodes[parent.parent.to_u64()]
+            // Ends: every enclosing label has a larger postorder ID.
+            while outer.kind == .Label { outer = t.nodes[outer.parent] }
+            if outer.kind is .If | .While | .Do | .With | .For {
+                fail issue(n, "labelled function")
+            }
+        }
+    }
+    if n.kind == .Declaration && parent.kind == .Switch && binding_role(t, n) == .Using {
+        fail issue(n, "using in switch")
+    }
+    if n.kind == .Object && n.flags & PATTERN == 0 {
+        let seen = false
+        for i in 0..n.count.to_u64() {
+            let a = part(t, n, i)
+            if a.kind != .Property || a.count != 2 { continue }
+            let key = part(t, a, 0)
+            if key.kind != .Key || public_name(t, key) != "__proto__" { continue }
+            if seen { fail issue(key, "duplicate __proto__") }
+            seen = true
+        }
+    }
+}

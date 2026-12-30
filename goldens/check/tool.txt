@@ -1,0 +1,5 @@
+tools/check/free.blood
+/// Tools are free.
+namespace check
+
+pub fn one() -> u64 { 1 }

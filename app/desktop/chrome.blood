@@ -1,0 +1,334 @@
+/// Trusted shell controls and clipped compositor textures in logical window points.
+namespace desktop
+
+/// Select foreground contrast independently of the host's theme.
+priv fn ink(theme: session.Theme) -> ui.Color {
+    ui.Color.from_rgb(if theme.dark { 0xf8f8ff } else { 0x34281e }, 1.0)
+}
+
+/// Share Cra's hover and resting tone calculation across tabs and controls.
+priv fn control(theme: session.Theme, raised: bool, active: bool) -> ui.Style {
+    let bg = ui.Color.clear()
+    if raised { bg = ui.Color.from_rgb(shell.tone(theme, false), 1.0) }
+    if active { bg = ui.Color.from_rgb(theme.accent_rgb, 1.0) }
+    ui.Style {
+        radius: 10.0, bg: .Some(bg), color: .Some(ink(theme)), pad: ui.Insets.zero(),
+        font: ui.Font { size_pt: 14.0 },
+        text_align: .Some(.Center),
+        hover_bg: .Some(ui.Color.from_rgb(shell.tone(theme, true), 1.0)),
+        pressed_bg: .Some(ink(theme).with_alpha(0.23))
+    }
+}
+
+/// The desktop owns navigation history. A cold tab may have no writer yet.
+priv fn enabled(s: State, target: shell.HitTarget) -> bool {
+    if target == .SidebarToggle { return true }
+    let id = s.snap.space.selected ?? return false
+    if target == .NavReload { return true }
+    let i = session.find(s.snap.space, id) ?? return false
+    for track in s.tracks {
+        if track.tab != s.snap.space.items[i].tab { continue }
+        if target == .NavBack { return track.writer.cursor > 0 }
+        return track.writer.cursor + 1 < track.writer.history.len()
+    }
+    false
+}
+
+/// Cra d0fc6914 SidebarView.swift and ToolbarComposition.swift: raised hit boxes,
+/// with the symbols dropped back to the traffic lights' center line.
+priv fn header(mut v: ui.View<Msg>, s: State, panel: shell.Rect) {
+    let theme = s.snap.space.theme
+    let background = s.view.clone()
+    background.bar = .None
+    let regions = shell.scene(background, s.snap)
+    let box = ui.Box { h: .Fixed(48.0), align: .Center, pad: ui.Insets { bottom: 2.0 } }
+    v.row("navigation", box) { mut v =>
+        let cursor = panel.x
+        for area in regions {
+            if area.decoration { continue }
+            let (glyph, name, action) = match area.target {
+                .SidebarToggle => ("sidebar.left", "Toggle sidebar", Msg.Key(.CmdS))
+                .NavBack => ("arrow.left", "Back", Msg.Act(.Back))
+                .NavForward => ("arrow.right", "Forward", Msg.Act(.Forward))
+                .NavReload => ("arrow.clockwise", "Reload", Msg.Act(.Reload))
+                _ => continue
+            }
+            let r = area.rect
+            let gap = (r.x - cursor).to_f32()
+            if gap > 0.0 { v.rect("gap$name", ui.Box { w: .Fixed(gap) }) }
+            let live = enabled(s, area.target)
+            let style = ui.Style { radius: area.radius.to_f32() }
+            if live { style.hover_bg = .Some(tone_color(shell.sidebar_tones(theme.dark).pill)) }
+            let color = ui.Color.from_rgb(0, if live { 0.59 } else { 0.24 })
+            if theme.dark {
+                color = ui.Color.from_rgb(0xffffff, if live { 0.55 } else { 0.38 * 0.55 })
+            }
+            let width = ui.Sizing.fixed(r.width.to_f32())
+            let drop: f32 = if area.target == .SidebarToggle { 0.5 } else { 1.0 }
+            let pad = ui.Insets { top: drop * 2.0 }
+            let button = ui.Box {
+                w: width, h: width, align: .Center, justify: .Center,
+                style: v.style(painted_style(theme, style)), pad
+            }
+            let pt: f32 = if area.target == .NavReload { 14.75 } else { 15.5 }
+            if r.width == 28.0 { pt = 13.5 }
+            let weight: u8 = if r.width == 28.0 { 2 } else { 1 }
+            color = painted(theme, color)
+            v.row(name, button) { mut v =>
+                v.system_symbol("symbol", glyph, 24.0, pt, weight, .Color { color })
+            }
+            if live {
+                v.on_click(action)
+                v.describe_click_label(name)
+            }
+            cursor = r.x + r.width
+        }
+    }
+}
+
+/// The pill edits the selected document; favorite buttons activate their saved items.
+priv fn address_pill(mut v: ui.View<Msg>, p: session.Space, panel: shell.Rect) {
+    let url = address(p)
+    let tones = shell.sidebar_tones(p.theme.dark)
+    let style = v.style(painted_style(p.theme, ui.Style {
+        bg: .Some(tone_color(tones.pill)), hover_bg: .Some(tone_color(tones.pill_hover)),
+        radius: 10.0, squircle: true
+    }))
+    let pad = ui.Insets { left: if url.is_empty() { 11.5 } else { 13.0 }, right: 13.0 }
+    let box = ui.Box { h: .Fixed(36.0), pad, gap: 10.5, align: .Center, style }
+    v.row("address", box) { mut v =>
+        let font = ui.Font { size_pt: 13.0 }
+        let color = title_ink(p.theme)
+        let title = end_title(mut v, url, font, (panel.width - 42.0).to_f32())
+        if url.is_empty() {
+            font.face = ui.FACE_MEDIUM
+            title = "Search..."
+            color = tone_color(tones.address_placeholder)
+            let glass = ui.Color.from_rgb(if p.theme.dark { 0xffffff } else { 0 }, 0.38)
+            v.system_symbol("search", "magnifyingglass", 12.0, 12.0, 1, .Color { color: glass })
+        } else if tones.address is .Some(tone) { color = tone_color(tone) }
+        let label = v.style(ui.Style { font, color: .Some(painted(p.theme, color)) })
+        v.text_box("url", title, .Fill, .Hug, label)
+    }
+    v.on_click(.Key(.CmdL))
+    v.describe_click_label("Edit address $url")
+}
+
+/// The single address control moves from the sidebar into the pane toolbar.
+priv fn favorites(mut v: ui.View<Msg>, s: State, panel: shell.Rect) {
+    let p = s.snap.space
+    let tones = shell.sidebar_tones(p.theme.dark)
+    if !shell.has_toolbar(s.view, p) { address_pill(mut v, p, panel) }
+    favorite_grid(mut v, s, panel)
+    let heading = v.style(ui.Style {
+        color: .Some(painted(p.theme, tone_color(tones.section_title))),
+        font: ui.Font { face: ui.FACE_MEDIUM, size_pt: 14.0 }
+    })
+    let pad = ui.Insets { left: 10.0 }
+    v.row("section", ui.Box { h: .Fixed(36.0), align: .Center, pad }) { mut v =>
+        v.text("space", p.name, heading)
+    }
+    v.rect("list inset", ui.Box { h: .Fixed(2.0) })
+}
+
+/// Keep the dock fixed while the Today list scrolls, including restored archive entries.
+priv fn tabs(mut v: ui.View<Msg>, s: State, panel: shell.Rect) {
+    let p = s.snap.space
+    let width = panel.width - 16.0
+    v.scroll("rows${p.id.value}", ui.Box { h: .Fill, gap: 1.0 }) { mut v =>
+        for entry in shell.pinned_entries(p) {
+            tab(mut v, s, entry, width)
+        }
+        divider(mut v, p)
+        new_tab(mut v, s)
+        for i in 0..p.items.len() {
+            if p.items[i].archived == 0 && p.items[i].kind == .Today {
+                tab(mut v, s, shell.Entry { index: i, depth: 0 }, width)
+            }
+        }
+    }
+}
+
+/// Center space indicators independently of the number of visible tabs.
+priv fn dock(mut v: ui.View<Msg>, snap: session.Snapshot, panel: shell.Rect) {
+    let box = ui.Box { h: .Fixed(48.0), align: .Center }
+    let dark = snap.space.theme.dark
+    let hover = painted(snap.space.theme, tone_color(shell.sidebar_tones(dark).pill_hover))
+    v.row("dock", box) { mut v =>
+        let cursor = panel.x + 8.0
+        let style = v.style(ui.Style { hover_bg: .Some(hover), radius: 8.0 })
+        for cell in shell.dock_cells(panel, snap) {
+            let gap = cell.rect.x - cursor
+            if gap > 0.0 { v.rect("gap$cursor", ui.Box { w: .Fixed(gap.to_f32()) }) }
+            cursor = cell.rect.x + cell.rect.width
+            let button = ui.Box {
+                w: .Fixed(cell.rect.width.to_f32()), h: .Fixed(32.0),
+                align: .Center, justify: .Center, style
+            }
+            if cell.target is .SpaceDot { space } {
+                let key = "space${space.value}"
+                let lit = space == snap.space.id || v.hover_within(v.scope_id().child(key))
+                let alpha: f32 = if lit { 0.5 } else if dark { 0.18 } else { 0.25 }
+                let color = ui.Color.from_rgb(if dark { 0xffffff } else { 0 }, alpha)
+                color = painted(snap.space.theme, color)
+                let side = ui.Sizing.fixed(cell.diameter.min(cell.rect.width).to_f32())
+                v.row(key, button) { mut v =>
+                    let dot = v.style(ui.Style { corners: .Circle, bg: .Some(color) })
+                    v.rect("dot", ui.Box { w: side, h: side, style: dot })
+                }
+                v.on_click(.Act(.Switch { space }))
+                for d in snap.destinations {
+                    if d.id == space { v.describe_click_label(d.name) }
+                }
+            } else {
+                let color = if dark { ui.Color.from_rgb(0xffffff, 0.55) } else {
+                    ui.Color.from_rgb(0, 0.26)
+                }
+                color = painted(snap.space.theme, color)
+                v.row("plus", button) { mut v =>
+                    v.system_symbol("add", "plus", 20.0, 14.0, 1, .Color { color })
+                }
+                v.on_click(.Key(.CmdT))
+                v.describe_click_label("New Tab")
+            }
+        }
+    }
+}
+
+/// A detached panel floats above an unchanged page allocation.
+priv fn sidebar(mut v: ui.View<Msg>, s: State) {
+    let side = s.view.side
+    let mode = shell.presentation(side, s.snap.space.selected != .None).mode
+    let fraction = 1.0f32
+    let shift = 0.0f32
+    if s.slide is .Some(t) {
+        fraction = t.value
+        if t.space { shift = (1.0-t.value)*side.width.to_f32() }
+        else { mode = .Docked }
+    }
+    if mode == .Hidden && !side.floating { return }
+    let r = shell.panel(s.view.bounds, side, mode)
+    let pad = ui.Insets { left: r.x.to_f32()+shift, top: r.y.to_f32() }
+    let clip = v.style(ui.Style { clip_children: true, opacity: fraction })
+    let span = if mode == .Docked { r.width.to_f32() } else { r.width.to_f32()+pad.left }
+    v.col("panel", ui.Box { w: .Fixed(span), pad, style: clip }) { mut v =>
+        let style = ui.Style {}
+        if mode != .Docked {
+            style = ui.Style {
+                radius: shell.floating_corner(side, 6.0).to_f32(), overlay: true,
+                frost: 0.9, glass: .Surface, clip_children: true,
+                bg: .Some(ui.Color.from_rgb(s.snap.space.theme.base_rgb, 0.94))
+            }
+        }
+        let panel = ui.Box {
+            w: .Fixed(r.width.to_f32()), h: .Fixed(r.height.to_f32()), style: v.style(style)
+        }
+        v.col("sidebar", panel) { mut v =>
+            header(mut v, s, r)
+            v.col("body", ui.Box { h: .Fill, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+                favorites(mut v, s, r)
+                tabs(mut v, s, r)
+                dock(mut v, s.snap, r)
+            }
+        }
+    }
+    v.on_input({ move e =>
+        if e.kind is .Wheel { dx, dy, .. } && dx.abs() > dy.abs() { return .Send(.Swipe(dx)) }
+        .Pass
+    })
+}
+
+/// Only expose a texture when it matches the current pane, viewport and address.
+priv fn card(mut v: ui.View<Msg>, s: State, r: shell.Rect, i: u64) {
+    let bar = shell.has_toolbar(s.view, s.snap.space)
+    let h: f32 = if bar { 32.0 } else { 0.0 }
+    let placed = slide_rect(s, r)
+    let pad = ui.Insets { left: placed.x.to_f32(), top: (r.y.to_f32()-h).max(0.0) }
+    let size = ui.Size { w: placed.width.to_f32(), h: r.height.to_f32() }
+    let p = s.snap.space
+    v.col("place$i", ui.Box { w: .Hug, pad }) { mut v =>
+        let style = v.style(ui.Style {
+            radii: .Some(ui.CornerRadii.new(6.0, 6.0, 6.0, 6.0)), clip_children: true,
+            bg: .Some(ui.Color.from_rgb(shell.tone(p.theme, false), 1.0))
+        })
+        let box = ui.Box { w: .Fixed(size.w), h: .Fixed(size.h+h), style }
+        let active = p.focused_pane.is_none() || (i < p.panes.len()
+            && p.focused_pane == .Some(p.panes[i].id))
+        if active && s.notice is .Some(message) {
+            let center = ui.Box { align: .Center, justify: .Center, ..box }
+            v.col("notice", center) { mut v =>
+                let text = ui.Style { color: .Some(title_ink(p.theme)), text_align: .Some(.Center) }
+                v.text_box("reason", message, .Fill, .Hug, v.style(text))
+                v.describe_live_polite()
+                v.text("dismiss", "Press Escape to return", v.style(text))
+            }
+            v.on_click(.Key(.Escape))
+            v.describe_click_label("$message Dismiss")
+            return
+        }
+        v.col("card", box) { mut v =>
+            if bar { toolbar(mut v, s, i, size.w, active) }
+            if i >= s.cards.len() || s.cards[i].source != source(p, r, i) { return }
+            let page_card = s.cards[i]
+            if page_card.pending.is_some() {
+                let progress = v.style(ui.Style { bg: .Some(title_ink(p.theme)) })
+                let amount: f32 = if page_card.html.is_some() { 0.25 } else { 0.65 }
+                v.rect("progress", ui.Box { w: .Fixed(size.w*amount), h: .Fixed(2.0),
+                    style: progress })
+            }
+            if page_card.image is .Some(image) {
+                let radius: f32 = if bar { 0.0 } else { 6.0 }
+                v.image_styled("document", size, image, v.style(ui.Style { radius }))
+                v.describe_image("Local document")
+            } else if !page_card.problem.is_empty() {
+                v.text("problem", page_card.problem, v.style(control(p.theme, false, false)))
+            }
+        }
+        v.on_input({ move event =>
+            if event.y < h { return .Pass }
+            match event.kind {
+                .Wheel { dx, dy, .. } => {
+                    if dx.abs() > dy.abs() { return .Send(.Swipe(dx)) }
+                    .Send(Msg.PageWheel { pane: i, dy: dy.to_f64() })
+                }
+                .Down { button: .Left, .. } => {
+                    .Send(Msg.PageClick { pane: i, x: event.x.to_f64(), y: (event.y-h).to_f64() })
+                }
+                _ => .Pass
+            }
+        })
+    }
+}
+
+/// Layer trusted chrome above page surfaces and route hidden-edge dwell samples.
+priv fn draw(s: State, mut v: ui.View<Msg>) {
+    let base = ui.Color.from_rgb(s.snap.space.theme.base_rgb, 1.0)
+    let style = v.style(ui.Style { bg: .Some(base) })
+    v.stack("window", ui.Box { h: .Fill, style }) { mut v =>
+        v.key(.Char { ch: 'f' }, ui.Mods { ctrl: true, cmd: true }, .Fullscreen)
+        backdrop(mut v, s.snap.space.theme, s.view.bounds)
+        let rects = shell.panes(s.view, s.snap)
+        for i in 0..rects.len() { card(mut v, s, rects[i], i) }
+        sidebar(mut v, s)
+        edge(mut v, s)
+        if s.menu is .Some(at) { popup(mut v, s, at, true) }
+        else if s.tip is .Some(at) && at.ready && s.press.is_none() && s.renaming.is_none() {
+            let base = v.scope_id().child("panel").child("sidebar").child("body")
+            let rows = base.child("rows${s.snap.space.id.value}")
+            if v.hover_within(rows.child("tab${at.item.value}")) { popup(mut v, s, at, false) }
+        }
+        if s.snap.space.selected is .Some(id) && s.view.bar.is_none() {
+            v.key(.Char { ch: 'r' }, ui.Mods { cmd: true, shift: true }, .Rename(id))
+        }
+        if s.view.bar is .Some(bar) { overlay(mut v, s, bar) }
+        else { shortcuts(mut v, false, s.snap.destinations.len()) }
+    }
+    if !s.view.side.visible && s.view.bar == .None {
+        v.on_input({ move event =>
+            match event.kind {
+                .Move => .Send(Msg.Motion { x: event.x.to_f64(), y: event.y.to_f64() })
+                _ => .Pass
+            }
+        })
+    }
+}

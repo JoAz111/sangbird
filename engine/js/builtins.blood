@@ -1,0 +1,219 @@
+/// Realm intrinsics are installed before scripts and remain rooted after global replacement.
+namespace js
+
+/// Startup uses only fixed-size data; reserve its descriptor cost before guest allocation.
+priv fn install_name(mut vm: Realm, i: u64, name: str, value: Value) {
+    // Fixed intrinsic labels are installed in an empty realm, before guest allocations.
+    let stored = pack(mut vm, value) ?? Stored.Undefined
+    assert !(stored is .Undefined) || value is .Undefined
+    let cells = vm.heap.values_mut()
+    assert !name.is_empty()
+    assert i < cells.len()
+    cells[i].names.push(Binding { name: name.clone(), value: stored, enumerable: false })
+    added(mut cells[i])
+    cells[i].bytes += 128 + name.len()
+}
+
+/// Install methods as non-enumerable data properties on the actual prototype objects.
+priv fn methods(mut vm: Realm, kind: str, names: [str]) {
+    let raw = intrinsic(vm, kind)
+    assert raw.is_some()
+    let index = locate(vm, raw ?? 0)
+    assert index.is_some()
+    for name in names {
+        install_name(mut vm, index ?? 0, name, .Builtin { name: "$kind.$name" })
+    }
+}
+
+/// Create prototype roots in dependency order, including the Error subclass chain.
+priv fn install(mut vm: Realm) {
+    assert vm.heap.len() == 1
+    for name in [
+        "Object", "Function", "Array", "String", "Number", "Boolean", "Error", "TypeError",
+        "ReferenceError", "RangeError", "SyntaxError",
+    ] {
+        let prototype = if name.ends_with("Error") && name != "Error" {
+            intrinsic(vm, "Error")
+        } else { intrinsic(vm, "Object") }
+        let boxed: Value = match name {
+            "Number" => .Number { value: 0.0 }
+            "String" => .Text { units: [] }
+            "Boolean" => .Boolean { value: false }
+            _ => .Undefined
+        }
+        let raw = vm.heap.insert(Cell { prototype, boxed }).raw()
+        vm.prototypes.push((name.clone(), raw))
+        let i = vm.heap.len() - 1
+        install_name(mut vm, i, "constructor", .Builtin { name: name.clone() })
+        install_name(mut vm, 0, name, .Builtin { name: name.clone() })
+    }
+    methods(mut vm, "Object", ["hasOwnProperty", "toString", "valueOf"])
+    methods(mut vm, "Function", ["call", "apply"])
+    for kind in ["Number", "Boolean", "String"] {
+        methods(mut vm, kind, ["valueOf", "toString"])
+    }
+    methods(mut vm, "Array", [
+        "push", "pop", "shift", "unshift", "slice", "splice", "concat", "join", "indexOf",
+        "includes", "reverse", "map", "filter", "reduce", "forEach", "toString",
+    ])
+    methods(mut vm, "String", [
+        "charAt", "charCodeAt", "slice", "substring", "indexOf", "lastIndexOf", "includes",
+        "startsWith", "endsWith", "split", "trim", "toLowerCase", "toUpperCase", "replace",
+    ])
+    let prototype = intrinsic(vm, "Object")
+    let math = vm.heap.insert(Cell { prototype }).raw()
+    let i = vm.heap.len() - 1
+    install_name(mut vm, i, "PI", .Number { value: std.f64.PI })
+    install_name(mut vm, i, "E", .Number { value: std.f64.E })
+    for key in ["abs", "floor", "ceil", "round", "trunc", "min", "max", "sqrt", "pow", "sign"] {
+        install_name(mut vm, i, key, .Builtin { name: "Math.$key" })
+    }
+    install_name(mut vm, 0, "Math", .Object { handle: math })
+    install_name(mut vm, 0, "NaN", .Number { value: std.f64.NAN })
+    install_name(mut vm, 0, "Infinity", .Number { value: std.f64.INFINITY })
+    install_name(mut vm, 0, "undefined", .Undefined)
+    for name in ["isNaN", "isFinite", "parseInt", "parseFloat"] {
+        install_name(mut vm, 0, name, .Builtin { name: name.clone() })
+    }
+    let root = vm.root
+    install_name(mut vm, 0, "this", .Object { handle: root })
+    install_name(mut vm, 0, "globalThis", .Object { handle: root })
+    let cells = vm.heap.values_mut()
+    cells[0].prototype = prototype
+    for cell in cells { vm.bytes += cell.bytes }
+    assert vm.bytes < HEAP_BYTES_MAX
+}
+
+/// Resolve constructor methods separately from methods on the shared Function prototype.
+priv fn static_method(name: str, key: str) -> Option<Value> {
+    assert !name.is_empty()
+    if name == "Number" {
+        if key == "EPSILON" { return .Some(.Number { value: std.f64.EPSILON }) }
+        if key == "MIN_SAFE_INTEGER" { return .Some(.Number { value: -9007199254740991.0 }) }
+        if key == "parseFloat" || key == "parseInt" {
+            return .Some(.Builtin { name: key.clone() })
+        }
+        if key == "MAX_SAFE_INTEGER" { return .Some(.Number { value: 9007199254740991.0 }) }
+        if key == "NaN" { return .Some(.Number { value: std.f64.NAN }) }
+        if key == "POSITIVE_INFINITY" { return .Some(.Number { value: std.f64.INFINITY }) }
+        if key == "NEGATIVE_INFINITY" { return .Some(.Number { value: std.f64.NEG_INFINITY }) }
+        if key == "MAX_VALUE" { return .Some(.Number { value: std.f64.MAX }) }
+        if key == "MIN_VALUE" { return .Some(.Number { value: std.f64.from_bits(1) }) }
+    }
+    let full = "$name.$key"
+    assert full.len() > name.len()
+    for method in [
+        "Object.keys", "Object.values", "Object.entries", "Object.create", "Object.is",
+        "Object.assign", "Object.defineProperty", "Object.getPrototypeOf", "Array.isArray",
+        "Number.isFinite", "Number.isInteger", "Number.isNaN", "Number.isSafeInteger",
+    ] { if method == full { return .Some(.Builtin { name: full }) } }
+    .None
+}
+
+/// Materialize an ordinary Error instance with its realm-local prototype.
+priv fn error_value(mut vm: Realm, name: str, message: Value) -> Value fails { Fault } {
+    let prototype = intrinsic(vm, name)
+    assert prototype.is_some()
+    assert name.ends_with("Error")
+    let result = Value.Object { handle: allocate(mut vm, Cell { prototype })? }
+    put(mut vm, result, "name", .Text { units: std.utf16.utf8_to_utf16(name) })?
+    if !(message is .Undefined) { put(mut vm, result, "message", message)? }
+    result
+}
+
+/// Guest failures enter the same unwind path as an explicit throw.
+priv fn raise(mut vm: Realm, name: str) fails { Fault } {
+    assert !vm.frames.is_empty()
+    assert intrinsic(vm, name).is_some()
+    let value = error_value(mut vm, name, .Undefined)?
+    complete(mut vm, .Throw { value })?
+}
+
+/// Distinguish sparse arrays from ordinary objects with a length property.
+priv fn is_array(vm: Realm, v: Value) -> bool {
+    let .Object { handle } = v else { return false }
+    let i = locate(vm, handle) ?? return false
+    vm.heap.values_view()[i].array
+}
+
+/// Keep method lookup and argument detachment outside intrinsic evaluation.
+priv fn builtin(mut vm: Realm, name: str, receiver: Value, args: Vec<Value>)
+    -> Value fails { Fault } {
+    let a = args.get(0) ?? Value.Undefined
+    let b = args.get(1) ?? Value.Undefined
+    assert args.len() <= ARGS_MAX
+    assert !name.is_empty()
+    if name.ends_with("Error") { return error_value(mut vm, name, a)? }
+    if name == "Object.valueOf" { return receiver.clone() }
+    if wrapper_method(name) { return unbox_method(vm, receiver, name, a)? }
+    if name == "Object.toString" {
+        let tag = class_tag(vm, receiver)
+        return .Text { units: std.utf16.utf8_to_utf16("[object $tag]") }
+    }
+    if name == "String" {
+        if args.is_empty() { return .Text { units: [] } }
+        return .Text { units: stringify(a)? }
+    }
+    if name == "Boolean" { return .Boolean { value: truthy(a) } }
+    if name.starts_with("String.") { return string_method(mut vm, name, receiver, args)? }
+    if name.ends_with("parseInt") || name.ends_with("parseFloat") {
+        return .Number { value: parse_prefix(a, b, name.ends_with("parseInt"))? }
+    }
+    if name == "Number" { return .Number { value: if args.is_empty() { 0.0 } else { number(a) } } }
+    if name == "Object.is" { return .Boolean { value: same(a, b, false) } }
+    if name.starts_with("Object.") { return object_method(mut vm, name, receiver, args)? }
+    if name == "Array.isArray" { return .Boolean { value: is_array(vm, a) } }
+    if name.starts_with("Array.") { return array_method(mut vm, name, receiver, args)? }
+    if name == "isNaN" || name == "Number.isNaN" {
+        return .Boolean { value: (name == "isNaN" || a is .Number { .. }) && number(a).is_nan() }
+    }
+    if name == "isFinite" || name == "Number.isFinite" {
+        let numeric_arg = name == "isFinite" || a is .Number { .. }
+        return .Boolean { value: numeric_arg && number(a).is_finite() }
+    }
+    if name == "Number.isInteger" || name == "Number.isSafeInteger" {
+        let x = number(a)
+        if name == "Number.isSafeInteger" && x.abs() > 9007199254740991.0 {
+            return .Boolean { value: false }
+        }
+        return .Boolean { value: a is .Number { .. } && x.is_finite() && x == x.trunc() }
+    }
+    if name.starts_with("Math.") { return .Number { value: math_value(name, args) } }
+    if name == "Object" || name == "Array" {
+        let result = create(mut vm, name == "Array")?
+        if name == "Array" {
+            if args.len() == 1 && a is .Number { .. } { put(mut vm, result, "length", a)? }
+            else { for i in 0..args.len() { put(mut vm, result, "$i", args[i])? } }
+        } else if object_like(a) { return a }
+        else if !(a is .Null) && !(a is .Undefined) { return boxed_value(mut vm, a)? }
+        return result
+    }
+    fail Fault { reason: "unsupported intrinsic" }
+}
+
+/// Round ties toward positive infinity, retaining the negative zero interval.
+priv fn math_value(name: str, args: Vec<Value>) -> f64 {
+    let x = number(args.get(0) ?? .Undefined)
+    let y = number(args.get(1) ?? .Undefined)
+    assert name.starts_with("Math.")
+    assert args.len() <= ARGS_MAX
+    match name {
+        "Math.abs" => x.abs()
+        "Math.floor" => x.floor()
+        "Math.ceil" => x.ceil()
+        "Math.trunc" => x.trunc()
+        "Math.sqrt" => x.sqrt()
+        "Math.pow" => arithmetic(x, y, .Pow)
+        "Math.sign" => if x == 0.0 || x.is_nan() { x } else { x.signum() }
+        "Math.round" => if x - x.floor() < 0.5 { x.floor() } else { x.ceil() }
+        _ => {
+            let least = name == "Math.min"
+            let result = if least { std.f64.INFINITY } else { std.f64.NEG_INFINITY }
+            for arg in args {
+                let n = number(arg)
+                result = if least { result.minimum(n) } else { result.maximum(n) }
+            }
+            result
+        }
+    }
+}

@@ -1,0 +1,6 @@
+/// Stylesheet grammar for the block renderer.
+Package {
+    name: "css"
+    version: "0.0.1"
+    caps: []
+}

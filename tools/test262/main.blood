@@ -1,0 +1,123 @@
+/// Offline directory cohorts. Every identity includes the relative path and execution mode.
+namespace test262
+
+priv const BASELINE: str = "tools/test262/baseline.md"
+priv const OUTPUT: str = "out/test262.md"
+
+priv struct Results {
+    rows: str = ""
+    total: u64 = 0
+    passed: u64 = 0
+}
+
+/// Bound traversal of the pinned tree. Reject links, ambiguous rows and empty cohorts.
+priv fn files(root: str, folder: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let pending: Vec<str> = [folder.clone()]
+    let paths: Vec<str> = []
+    let invalid = std.sys.io(.Invalid, folder)
+    for _ in 0..4096 {
+        let dir = pending.pop() ?? break
+        if std.sys.Fs.lstat("$root/test/$dir")?.kind != .Dir { fail invalid }
+        for entry in std.sys.Fs.list("$root/test/$dir")? {
+            let name = entry.name
+            let path = "$dir/$name"
+            if path.len() > 512 || name.contains("\t") || name.contains("\n") { fail invalid }
+            if entry.kind == .Dir { pending.push(path) }
+            else if entry.kind != .File { fail invalid }
+            else if name.ends_with(".js") && !name.contains("_FIXTURE") { paths.push(path) }
+            if pending.len() > 4096 || paths.len() > 10000 { fail invalid }
+        }
+    }
+    if !pending.is_empty() || paths.is_empty() { fail invalid }
+    paths.sort()
+    paths
+}
+
+/// Print per-cohort totals while keeping the machine-readable result independent of host paths.
+priv fn cohort(suite: Suite, folder: str, mut results: Results)
+    needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let start = results.total
+    let before = results.passed
+    for path in files(suite.root, folder)? {
+        let source = read("${suite.root}/test/$path")?
+        let meta = metadata(source)?
+        for mode in variants(meta.flags) {
+            let status = variant(suite, source, meta, mode)
+            results.rows.push("    $path | $mode | $status\n")
+            results.total += 1
+            if status == "pass" { results.passed += 1 }
+        }
+    }
+    let count = results.total - start
+    let passed = results.passed - before
+    std.sys.Stdio.write_out("$folder: $passed/$count passed\n")?
+}
+
+/// Require identical inventory and order. Improvements cannot compensate for an unrelated loss.
+priv fn compatible(before: str, after: str) -> bool {
+    let old = before.lines()
+    let current = after.lines()
+    if old.is_empty() || old.len() != current.len() { return false }
+    for i in 0..old.len() {
+        let a = old[i].split(" | ")
+        let b = current[i].split(" | ")
+        if a.len() != 3 || b.len() != 3 { return false }
+        if a[0] != b[0] || a[1] != b[1] { return false }
+        if a[2] == "pass" && b[2] != "pass" { return false }
+        if b[2].starts_with("skip-") && a[2] != b[2] { return false }
+    }
+    true
+}
+
+/// Run the controls first; a broken harness invalidates the measurement.
+priv fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails {
+    std.sys.IoError, std.Malformed
+} {
+    if args.is_empty() { fail std.sys.io(.Invalid, "expected checkout path") }
+    for i in 1..args.len() {
+        if args[i] != "--stress" && args[i] != "--check" { fail std.sys.io(.Invalid, args[i]) }
+    }
+    let root = args[0]
+    let suite = Suite {
+        root: root.clone(), stress: args.contains("--stress"),
+        harness: [read("$root/harness/assert.js")?, read("$root/harness/sta.js")?],
+    }
+    if !controls(suite) { fail std.sys.io(.Invalid, "runner controls") }
+    let results = Results {}
+    for folder in ["built-ins/Number", "language/expressions/addition", "language/types"] {
+        cohort(suite, folder, mut results)?
+    }
+    if !std.sys.Fs.exists("out")? { std.sys.Fs.create_dir_mode("out", 0o700)? }
+    std.sys.write_text(OUTPUT, results.rows)?
+    std.sys.Stdio.write_out("total: ${results.passed}/${results.total} passed; $OUTPUT\n")?
+    if args.contains("--check") && !compatible(read(BASELINE)?, results.rows) {
+        std.sys.Stdio.eprintln("Test262 regression or inventory change: diff $BASELINE $OUTPUT")
+        return 1
+    }
+    0
+}
+
+/// Exit 2 for incomplete runs and 1 for measured regressions.
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try { run(std.os.args())? } catch {
+            std.sys.IoError { path, .. } => {
+                std.sys.Stdio.eprintln("test262: cannot use $path")
+                2
+            }
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("test262: invalid UTF-8 or unsupported metadata")
+                2
+            }
+        }
+    }
+}
+
+test "equal totals cannot hide a lost variant, a skip or a changed identity" {
+    let old = "a | strict | pass\nb | raw | throw\n"
+    assert !compatible(old, "a | strict | throw\nb | raw | pass\n")
+    assert !compatible(old, "a | strict | skip-host\nb | raw | pass\n")
+    assert !compatible(old, "a | strict | pass\nc | raw | pass\n")
+    assert !compatible(old, "a | strict | pass\n")
+    assert compatible(old, "a | strict | pass\nb | raw | pass\n")
+}

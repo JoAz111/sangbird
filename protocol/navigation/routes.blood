@@ -1,0 +1,63 @@
+/// Keep identity generation behind the navigation package boundary. The frame writer
+/// carries typed IDs without access to raw integer constructors or the wire decoder.
+namespace navigation
+
+/// Use the browser's shared namespace rather than reusing a renderer-supplied ID.
+pub fn Routes.issue_document(mut ids: Routes) -> Document fails { Exhausted } {
+    let raw = ids.counter.next() ?? fail Exhausted {}
+    let doc = document(raw)?
+    assert doc.id.raw() == raw
+    assert raw > ids.last
+    doc
+}
+
+@derive(Copy, Eq)
+pub struct Frame { pub id: identity.FrameId }
+@derive(Copy, Eq)
+pub struct LoadId { pub id: identity.NavigationId }
+@derive(Copy, Eq)
+pub struct Document { pub id: identity.DocumentId }
+@derive(Copy)
+pub struct Exhausted {}
+
+pub linear struct Routes {
+    pub counter: identity.Counter
+    priv last: u64
+}
+
+/// Start a namespace shared by all frame writers belonging to this browser.
+pub fn Routes.open() -> Routes {
+    Routes { counter: identity.Counter.new(), last: 0 }
+}
+
+/// The browser closes the namespace only after all endpoints have stopped.
+pub fn Routes.dispose(move ids: Routes) {
+    let Routes { counter, .. } = move ids
+    identity.Counter.close(move counter)
+}
+
+/// Opaque origins also advance this counter, so gaps are legal but reuse is fatal.
+pub fn Routes.issue(mut ids: Routes) -> LoadId fails { Exhausted } {
+    let raw = ids.counter.next() ?? fail Exhausted {}
+    let id = identity.NavigationId.from_raw(raw) ?? fail Exhausted {}
+    assert id.raw() == raw
+    assert id.raw() > ids.last
+    ids.last = raw
+    LoadId { id }
+}
+
+/// Validate the two independent route components before creating an endpoint.
+pub fn bind(frame: u64, endpoint: u64) -> (Frame, SenderId) fails { Exhausted } {
+    let id = identity.FrameId.from_raw(frame) ?? fail Exhausted {}
+    let source = identity.FrameId.from_raw(endpoint) ?? fail Exhausted {}
+    assert id.raw() == frame
+    assert source.raw() == endpoint
+    (Frame { id }, SenderId { endpoint: source })
+}
+
+/// A browser-issued document generation is never inferred from a navigation generation.
+pub fn document(raw: u64) -> Document fails { Exhausted } {
+    let id = identity.DocumentId.from_raw(raw) ?? fail Exhausted {}
+    assert id.raw() == raw
+    Document { id }
+}

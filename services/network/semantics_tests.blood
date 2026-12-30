@@ -1,0 +1,106 @@
+/// RFC 9110 §§5.5, 15 and RFC 9113 §8.1.1 regressions.
+namespace network
+
+test "RFC 9113 response information, duplicate cookies, HEAD and trailers" {
+    let s = Lane { id: 1 }
+    headers(mut s, [Field { name: ":status", value: "103" },
+        Field { name: "link", value: "style" }], false)?
+    assert s.response.information[0].status == 103
+    assert s.response.status == 0
+    headers(mut s, [Field { name: ":status", value: "200" },
+        Field { name: "set-cookie", value: "a" }, Field { name: "set-cookie", value: "b" }],
+        false)?
+    headers(mut s, [Field { name: "x-trailer", value: "last" }], true)?
+    assert s.response.headers.len() == 2
+    assert s.response.headers[1].value == "b"
+    assert s.response.trailers[0].value == "last"
+    let head = Lane { id: 3, response: Decoder { head: true } }
+    headers(mut head, [Field { name: ":status", value: "200" },
+        Field { name: "content-length", value: "100000000" }], true)?
+    assert piece(mut head)?.is_empty()
+    assert head.content.finished
+}
+
+test "RFC 9110 methods reach both encoders and no request contains Expect" {
+    let url = address.parse("https://local.test/test?q=1")?
+    for method in [Method.Get, .Head, .Post, .Put, .Delete, .Patch, .Options] {
+        let r = Request { method, headers: [Header { name: "X-App", value: "a" }] }
+        let first = request_head(request(url)?, r)
+        assert first.starts_with("${token(method)} /test?q=1 HTTP/1.1\r\n")
+        assert first.contains("X-App: a\r\n")
+        assert !first.contains("Expect:")
+        let block = encode_block(url, r)?
+        let h = Pack {}
+        let fields = unpack(mut h, block)?
+        assert fields[0].value == token(method)
+        assert fields[3].value == "/test?q=1"
+        for f in fields { assert f.name != "expect" }
+        let last = fields[fields.len()-1]
+        assert last.name == "x-app"
+        assert last.value == "a"
+    }
+}
+
+test "103 fields, ordered duplicate set-cookie and trailers stay separate" {
+    let d = decoder()
+    let wire = "HTTP/1.1 103 Early\r\nLink: a\r\n\r\nHTTP/1.1 200 OK\r\n"
+    wire.push("Set-Cookie: a\r\nSet-Cookie: b\r\nTransfer-Encoding: chunked\r\n\r\n")
+    assert feed(mut d, "${wire}0\r\nX: finish\r\n\r\n")?
+    let page = finish(move d)?
+    assert page.information[0].status == 103
+    assert page.information[0].headers[0].value == "a"
+    assert page.headers.len() == 3
+    assert page.headers[0].value == "a"
+    assert page.headers[1].value == "b"
+    assert page.trailers[0].value == "finish"
+}
+
+test "progress refreshes idle time even after five seconds" {
+    let m = Mux { configured: true, next: 3, lanes: [Lane { id: 1, deadline: 5000000000 }] }
+    let f = Frame { kind: 1, id: 1, flags: 4, data: [136] }
+    incoming_frame(mut m, f, 4000000000)?
+    assert deliver(mut m, 5000000001)?.is_none()
+    incoming_frame(mut m, Frame { kind: 0, id: 1, flags: 1, data: [1] }, 6000000000)?
+    let event = deliver(mut m, 6000000000)? ?? fail Failure.Invalid
+    assert event.result is .Ok(_)
+}
+
+test "obs-text HPACK literal succeeds and stays indexed" {
+    let h = Pack {}
+    let list = unpack(mut h, [64,1,120,2,255,128,190])?
+    assert list.len() == 2
+    assert list[0].value == list[1].value
+    assert list[0].value.byte(0) == 195
+    assert h.used == 35
+}
+
+test "uppercase H2 field terminates its stream only" {
+    let m = Mux { configured: true, next: 5,
+        lanes: [Lane { id: 1, deadline: 20 }, Lane { id: 3, deadline: 20 }] }
+    accept_frame(mut m, Frame { kind: 1, flags: 5, id: 1, data: [136,64,1,88,1,97] })?
+    accept_frame(mut m, Frame { kind: 1, flags: 5, id: 3, data: [136] })?
+    let first = deliver(mut m, 1)? ?? fail Failure.Invalid
+    assert first.result is .Err(.Invalid)
+    let second = deliver(mut m, 1)? ?? fail Failure.Invalid
+    assert second.result is .Ok(_)
+}
+
+test "204 rejects content-length while 304 permits representation metadata" {
+    let d = decoder()
+    assert (try feed(mut d, "HTTP/1.1 204 No\r\nContent-Length: 3\r\n\r\n")) is .Err(.Invalid)
+    let other = decoder()
+    assert feed(mut other, "HTTP/1.1 304 Not Modified\r\nContent-Length: 123\r\n\r\n")?
+}
+
+test "RFC 9110 field values are octets, including bytes above ASCII" {
+    let d = decoder()
+    assert !feed(mut d, "HTTP/1.1 200 OK\r\nX: ")?
+    assert !feed(mut d, [255])?
+    assert feed(mut d, "\r\nContent-Length: 0\r\n\r\n")?
+}
+
+test "a response trailer cannot change content coding" {
+    let d = decoder()
+    let head = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+    assert (try feed(mut d, "${head}0\r\nContent-Encoding: br\r\n\r\n")) is .Err(.Invalid)
+}

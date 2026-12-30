@@ -1,0 +1,15 @@
+/// Read a named fixture and present the committed frame on standard output.
+Package {
+    name: "headless"
+    version: "0.0.1"
+    entry: "headless.main"
+    caps: [.Env, .Fs, .Stdio]
+    deps: [
+        Dep { name: "compositor", caps: [] }
+        Dep { name: "display", caps: [] }
+        Dep { name: "font_store", caps: [] }
+        Dep { name: "fonts_macos", caps: [.Fs] }
+        Dep { name: "images", caps: [] }
+        Dep { name: "page", caps: [] }
+    ]
+}

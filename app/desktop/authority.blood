@@ -1,0 +1,43 @@
+/// Authority for a single browser-issued document. No renderer-provided base URL.
+namespace desktop
+
+priv struct Authority {
+    base: address.Address
+    remaining: u64 = resources.DOCUMENT_BYTES_MAX
+}
+
+/// Only local file documents can load subresources in the offline host.
+priv fn resource_body(mut grant: Authority, demand: resources.Demand) -> Option<Vec<u8>>
+    needs { std.sys.Fs } {
+    let asset = read_asset(grant.base, demand, mut grant.remaining) ?? return .None
+    .Some(std.slice.to_vec(asset.bytes.view_of()))
+}
+
+/// A click or fragment event is relative to the last browser commit for this tab.
+priv fn approved_link(base: address.Address, href: str) -> Option<str> {
+    if href.len() > 4096 { return .None }
+    let next = address.resolve(base, href) ?? return .None
+    if policy.loopback(base) {
+        if !policy.loopback(next) { return .None }
+    } else if !policy.offline(next) || next.href().len() > 4096 { return .None }
+    .Some(next.href())
+}
+
+test "renderer requests cannot choose another file root or escape loopback" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/fixture/site")?
+        std.sys.write_text("/fixture/site/a.js", "ok")?
+        std.sys.write_text("/fixture/a.js", "no")?
+        let grant = Authority { base: address.parse("file:///fixture/site/index.html")? }
+        let d = resources.Demand { slot: 0, kind: .Script, reference: "a.js" }
+        assert resource_body(mut grant, d).is_some()
+        for bad in ["../a.js", "file:///fixture/a.js", "http://127.0.0.1:8000/a.js"] {
+            d.reference = bad.clone()
+            assert resource_body(mut grant, d).is_none()
+        }
+        assert grant.remaining == resources.DOCUMENT_BYTES_MAX - 2
+        let base = address.parse("http://127.0.0.1:8080/index.html")?
+        assert approved_link(base, "file:///fixture/site/index.html").is_none()
+        assert approved_link(base, "#a") == .Some("http://127.0.0.1:8080/index.html#a")
+    }
+}

@@ -1,0 +1,163 @@
+/// Token-local attribute buffers. No DOM mutation until the terminating greater-than sign.
+namespace web_html
+
+priv struct Tag {
+    self_closing: bool = false
+    closing: bool = false
+    name: std.bytes.Bytes = std.bytes.Bytes.new()
+    key: std.bytes.Bytes = std.bytes.Bytes.new()
+    value: std.bytes.Bytes = std.bytes.Bytes.new()
+    attributes: Vec<dom.Attribute> = []
+}
+
+/// Check the DOM's byte limit separately from its narrower scripted-name grammar.
+/// The temporary ASCII key has exactly the same byte cost as the tokenizer spelling.
+priv fn allocation_name(name: str) -> str fails { Invalid } {
+    assert !name.is_empty()
+    if dom.valid_name(name) { return name.clone() }
+    let key = ""
+    for i in 0..name.len() {
+        key.push("x")
+        if !dom.valid_name(key) { fail Invalid { reason: "HTML name bytes" } }
+    }
+    assert key.len() == name.len()
+    key
+}
+
+/// DOM owns attribute limits and UTF-16 accounting. For parser-only spellings use distinct
+/// staging keys until all values are charged, then publish the folded names in source order.
+priv fn install_attributes(mut doc: dom.Document, id: u64, t: Tag) fails { Invalid } {
+    assert dom.attributes(doc, id).is_empty()
+    assert t.attributes.len() <= dom.ATTRIBUTES_MAX
+    let stage = false
+    for a in t.attributes {
+        if !dom.valid_name(a.name) {
+            let _ = allocation_name(a.name)?
+            stage = true
+        }
+    }
+    for i in 0..t.attributes.len() {
+        let a = t.attributes[i]
+        let key = if stage { "attribute-$i" } else { a.name }
+        try {
+            dom.set_attribute(mut doc, id, key, a.value)?
+        } catch {
+            dom.Invalid { reason } => fail Invalid { reason }
+        }
+    }
+    assert dom.attributes(doc, id).len() == t.attributes.len()
+    if stage {
+        dom.token_names(mut doc, id, t.attributes) ??
+            fail Invalid { reason: "attribute name bytes" }
+    }
+}
+
+/// A matching raw end tag can enter the same attribute states as an ordinary tag.
+priv fn attribute_state(s: State) -> bool {
+    s == .TagName || s == .BeforeAttributeName || s == .AttributeName ||
+        s == .AfterAttributeName || s == .BeforeAttributeValue ||
+        s == .AttributeValueDoubleQuoted || s == .AttributeValueSingleQuoted ||
+        s == .AttributeValueUnquoted || s == .AfterAttributeValueQuoted ||
+        s == .SelfClosingStartTag
+}
+
+/// Commit only the first value for each folded name, bounding retained token storage.
+priv fn commit(mut t: Tag) fails { Invalid } {
+    if t.key.is_empty() { return }
+    let name = decoded(t.key)
+    t.key.clear()
+    assert !name.is_empty()
+    for a in t.attributes {
+        if a.name == name {
+            t.value.clear()
+            return
+        }
+    }
+    if t.attributes.len() == dom.ATTRIBUTES_MAX { fail Invalid { reason: "attribute count" } }
+    let value = std.utf16.utf8_to_utf16(references(decoded(t.value), true)?)
+    t.value.clear()
+    assert t.value.is_empty()
+    t.attributes.push(dom.Attribute { name, value })
+}
+
+/// Return true when a quoted or unquoted value consumed the byte, including its quote.
+priv fn value_byte(mut p: Parser, b: u8) -> bool {
+    if p.state == .BeforeAttributeValue {
+        if space(b) { return true }
+        if b == '"' {
+            p.state = .AttributeValueDoubleQuoted
+            return true
+        }
+        if b == '\'' {
+            p.state = .AttributeValueSingleQuoted
+            return true
+        }
+        p.state = .AttributeValueUnquoted
+    }
+    let double = p.state == .AttributeValueDoubleQuoted
+    let single = p.state == .AttributeValueSingleQuoted
+    if double || single {
+        if (double && b == '"') || (single && b == '\'') {
+            p.state = .AfterAttributeValueQuoted
+        } else { p.token.value.push_byte(b) }
+        return true
+    }
+    if p.state != .AttributeValueUnquoted || b == '>' { return false }
+    if space(b) { p.state = .BeforeAttributeName }
+    else { p.token.value.push_byte(b) }
+    true
+}
+
+/// Reconsume unexpected bytes after a slash or closing quote as a new attribute name.
+priv fn tag_byte(mut p: Parser, mut doc: dom.Document, b: u8) -> Event fails {
+    Invalid, dom.Invalid
+} {
+    assert attribute_state(p.state)
+    assert p.start <= p.bytes
+    if p.bytes - p.start > TAG_BYTES_MAX { fail Invalid { reason: "tag bytes" } }
+    if value_byte(mut p, b) { return .More }
+    if b == '>' {
+        commit(mut p.token)?
+        let name = decoded(p.token.name)
+        assert !name.is_empty()
+        p.token.self_closing = p.state == .SelfClosingStartTag
+        p.state = .Data
+        if p.mode == .Text {
+            assert name == p.raw
+            let source = flush(mut p, mut doc)?
+            let id = p.open[p.open.len() - 1]
+            pop(mut p)
+            p.mode = p.original
+            p.raw = ""
+            if !p.templates.is_empty() { return .More }
+            if name == "script" && p.scripting { return script_event(doc, id, source) }
+            if name == "style" { return .Style { source } }
+            return .More
+        }
+        if foreign(mut p, mut doc, name)? is .Some(event) { return event }
+        let html = if name == "image" && !p.token.closing { "img" } else { name }
+        return tree(mut p, mut doc, html)?
+    }
+    if b == '/' {
+        p.state = .SelfClosingStartTag
+        return .More
+    }
+    if space(b) {
+        if p.state == .AttributeName || p.state == .AfterAttributeName {
+            p.state = .AfterAttributeName
+        } else { p.state = .BeforeAttributeName }
+        return .More
+    }
+    if p.state == .TagName {
+        p.token.name.push_byte(std.text.ascii_lower(b))
+        return .More
+    }
+    if b == '=' && (p.state == .AttributeName || p.state == .AfterAttributeName) {
+        p.state = .BeforeAttributeValue
+        return .More
+    }
+    if p.state != .AttributeName { commit(mut p.token)? }
+    p.state = .AttributeName
+    p.token.key.push_byte(std.text.ascii_lower(b))
+    .More
+}

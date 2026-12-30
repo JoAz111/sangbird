@@ -1,0 +1,43 @@
+/// The page receives offsets into a single browser-owned immutable generation.
+namespace channel
+
+pub const FONT_MAP_BYTES: u64 = 268435456
+pub const FACE_BYTES_MAX: u64 = 83886080
+pub const PAGE_FONTS_MAX: u64 = 100663296
+
+/// A zero-length range has a single representation and denotes refusal.
+priv fn range_ok(offset: u64, length: u64) -> bool {
+    if length == 0 { return offset == 0 }
+    length <= FACE_BYTES_MAX && offset <= FONT_MAP_BYTES - length
+}
+
+/// Bind the returned range to the requested opaque face, never a TTC index from the page.
+priv fn write_font(mut out: Vec<u8>, msg: Message) -> Option<u8> {
+    assert out.len() == 32
+    match msg {
+        .Face(id) => {
+            if id == 0 { return .None }
+            out.push_u64_be(id)
+            .Some(21)
+        }
+        .FaceRange { id, offset, length } => {
+            if id == 0 || !range_ok(offset, length) { return .None }
+            for n in [id, offset, length] { out.push_u64_be(n) }
+            assert out.len() == 56
+            .Some(22)
+        }
+        _ => .None
+    }
+}
+
+/// Exact sizes reject trailing records and short reads without touching the mapping.
+priv fn read_font(kind: u8, data: [u8]) -> Option<Message> {
+    if data.len != (if kind == 21 { 8 } else { 24 }) { return .None }
+    let id = std.bytes.load_u64_be(data, 0)
+    if id == 0 { return .None }
+    if kind == 21 { return .Some(.Face(id)) }
+    let offset = std.bytes.load_u64_be(data, 8)
+    let length = std.bytes.load_u64_be(data, 16)
+    if !range_ok(offset, length) { return .None }
+    .Some(.FaceRange { id, offset, length })
+}

@@ -1,0 +1,68 @@
+/// Validate the proposed graph in the architecture document without activating any package.
+namespace check
+
+priv const PLAN: str = "docs/architecture.md"
+priv const MARKER: str = "<!-- proposed packages -->\n```text\n"
+
+/// Paths are unique. A temporary name lets the plan use the same checker as real manifests.
+priv fn plan_member(row: str) -> Option<Member> {
+    let sides = row.split("→")
+    if sides.len() != 2 { return .None }
+    let path = sides[0].trim()
+    if path.starts_with("tools/") { return .None }
+    let deps: Vec<str> = []
+    if sides[1].trim() != "standard library only" {
+        for dependency in sides[1].split(",") {
+            let target = dependency.trim()
+            let parts = target.split("/")
+            if parts.len() != 2 || parts[0].contains("_") || !identifier(parts[1]) { return .None }
+            deps.push(target.replace("/", "_"))
+        }
+    }
+    .Some(Member { path: path.clone(), name: path.replace("/", "_"), deps })
+}
+
+priv fn proposed(text: str) -> Option<Vec<Member>> {
+    let sections = text.split(MARKER)
+    if sections.len() != 2 { return .None }
+    let block = sections[1].splitn("\n```", 2)
+    if block.len() != 2 { return .None }
+    let plan: Vec<Member> = []
+    let row = ""
+    for line in block[0].lines() {
+        row.push(line.trim())
+        if row.ends_with(",") { continue }
+        plan.push(plan_member(row) ?? return .None)
+        row = ""
+    }
+    if !row.is_empty() || plan.is_empty() { return .None }
+    .Some(plan)
+}
+
+/// A plan may lead the implementation. Shipping code cannot introduce an unplanned edge.
+priv fn fits_plan(plan: Vec<Member>, active: Vec<Member>) -> bool {
+    for m in active {
+        if m.path.starts_with("tools/") { continue }
+        let index = member_index(plan, m.path.replace("/", "_")) ?? return false
+        if plan[index].path != m.path { return false }
+        for name in m.deps {
+            if external_allowed(m.path, name) { continue }
+            let k = member_index(active, name) ?? return false
+            if !plan[index].deps.contains(active[k].path.replace("/", "_")) { return false }
+        }
+    }
+    true
+}
+
+priv fn inspect_plan(text: str, active: Vec<Member>) -> Vec<Finding> needs { std.sys.Stdio }
+    fails { std.sys.IoError } {
+    let invalid: Vec<Finding> = [Finding { rule: .BadPlan, path: PLAN }]
+    let plan = proposed(text) ?? return invalid
+    if !fits_plan(plan, active) { return invalid }
+    let found = inspect_policy(plan)
+    for i in 0..found.len() { found[i].path = "$PLAN (${found[i].path})" }
+    let edges: u64 = 0
+    for m in plan { edges += m.deps.len() }
+    std.sys.Stdio.write_out("plan: ${plan.len()} packages, $edges direct dependencies\n")?
+    found
+}

@@ -1,0 +1,199 @@
+/// Exercise transport decisions without opening sockets.
+namespace transport_tests
+
+priv fn routes() {
+    let local: std.sys.IpAddr = .V4(std.sys.Ipv4Addr.LOCALHOST)
+    let remote: std.sys.IpAddr = .V4(std.sys.Ipv4Addr.from_bits(0xc0000201))
+    assert transport.loopback([local])
+    assert !transport.loopback([local, remote])
+    let mapped: std.sys.IpAddr = .V6(std.sys.Ipv6Addr { hi: 0, lo: 0xffff7f000001 })
+    assert !transport.loopback([mapped])
+    assert transport.loopback([.V6(std.sys.Ipv6Addr.LOCALHOST)])
+    assert !transport.loopback([])
+    assert !transport.loopback(Vec.filled(17, local))
+}
+
+@derive(Copy)
+priv struct State {
+    active: u64 = 0
+    ready: bool = false
+    aborted: bool = false
+    pending: bool = false
+    finished: bool = false
+}
+
+/// A provider returning mixed answers must never reach start.
+priv layer Script: transport.Backend {
+    let state: Shared<Mutex<State>> = Shared.new_mutex(State {})
+    fn wait(_timeout_ns: u64) {}
+    fn resolve(host: str) -> Vec<std.sys.IpAddr> {
+        let answers: Vec<std.sys.IpAddr> = [.V4(std.sys.Ipv4Addr.LOCALHOST)]
+        if host == "mixed.test" { answers.push(.V4(std.sys.Ipv4Addr.UNSPECIFIED)) }
+        answers
+    }
+    fn start(target: transport.Target) -> u64 {
+        assert target.host() == "local.test"
+        assert target.address() == .V4(std.sys.Ipv4Addr.LOCALHOST)
+        assert target.secure()
+        if target.alpn() != "http/1.1" { assert target.alpn() == "h2,http/1.1" }
+        state.with_mutex { mut s =>
+            assert s.active == 0
+            s = State { active: target.port().to_u64() }
+            s.active
+        }
+    }
+    fn poll(token: u64) -> transport.Ready fails { transport.Failure } {
+        let ready = state.with_mutex { mut s =>
+            assert !s.aborted
+            let old = s.ready
+            s.ready = true
+            old
+        }
+        if token == 444 { return .Plain }
+        if token == 445 { fail .Certificate }
+        if !ready { fail .Busy }
+        .Secure(transport.Peer { version: .Tls13, alpn: "http/1.1", certificate: "local.test" })
+    }
+    fn receive(token: u64, maximum: u64) -> transport.Input fails { transport.Failure } {
+        assert maximum <= transport.CHUNK_BYTES_MAX
+        let (pending, finished) = state.with_mutex { mut s =>
+            assert !s.aborted
+            let old = s.pending
+            s.pending = false
+            (old, s.finished)
+        }
+        if pending { return .Bytes([42]) }
+        if token == 446 { fail .Truncated }
+        if !finished { fail .Busy }
+        .End
+    }
+    fn send(_token: u64, bytes: [u8]) fails { transport.Failure } {
+        assert bytes[0] == 42
+        let busy = state.with_mutex { mut s =>
+            assert !s.finished
+            assert !s.aborted
+            let old = s.pending
+            s.pending = true
+            old
+        }
+        if busy { fail .Busy }
+    }
+    fn finish(_token: u64) {
+        state.with_mutex { mut s =>
+            assert !s.finished
+            s.finished = true
+        }
+    }
+    fn abort(_token: u64) {
+        state.with_mutex { mut s =>
+            assert !s.aborted
+            s.aborted = true
+        }
+    }
+    fn release(token: u64) {
+        state.with_mutex { mut s =>
+            assert s.active == token
+            s.active = 0
+        }
+    }
+}
+
+priv fn rejected(host: str, secure: bool) -> transport.Failure needs { transport.Backend } {
+    match try transport.open(host, 443, secure, "") {
+        .Err(reason) => reason
+        .Ok(stream) => {
+            transport.close(move stream)
+            .Io
+        }
+    }
+}
+
+priv fn exercise() needs { transport.Backend } fails { transport.Failure } {
+    assert rejected("mixed.test", true) == .Denied
+    for port in 443..447 {
+        let stream = transport.open("local.test", port.to_u16(), true, "http/1.1")?
+        defer transport.close(move stream)
+        if port == 444 || port == 445 {
+            let reason: transport.Failure = if port == 444 { .Handshake } else { .Certificate }
+            assert (try transport.write(mut stream, [42])) == .Err(reason)
+            assert (try transport.poll(mut stream)) == .Err(reason)
+            continue
+        }
+        assert (try transport.write(mut stream, [42])) == .Err(.Busy)
+        transport.write(mut stream, [42])?
+        assert (try transport.write(mut stream, [42])) == .Err(.Busy)
+        assert transport.read(mut stream, 1)? == .Bytes([42])
+        transport.half_close(mut stream)?
+        assert (try transport.write(mut stream, [42])) == .Err(.Closed)
+        if port == 446 {
+            assert (try transport.read(mut stream, 1)) == .Err(.Truncated)
+        } else {
+            assert transport.read(mut stream, 1)? == .End
+        }
+    }
+    for i in 0..1000 {
+        let stream = transport.open("local.test", 443, true, "http/1.1")?
+        defer transport.close(move stream)
+        if i % 3 > 0 { assert (try transport.poll(mut stream)) == .Err(.Busy) }
+        if i % 3 == 2 { transport.write(mut stream, [42])? }
+        transport.cancel(mut stream)
+        transport.cancel(mut stream)
+        assert (try transport.read(mut stream, 1)) == .Err(.Cancelled)
+    }
+}
+
+pub fn main() needs { std.sys.Clock, std.sys.Net, std.sys.Stdio, std.sys.Fs, std.sys.Process }
+    fails { transport.Failure, std.sys.IoError } {
+    routes()
+    provide { transport.Unsupported } {
+        assert rejected("localhost", true) == .Unsupported
+        assert rejected("localhost", false) == .Unsupported
+    }
+    provide { Script } { exercise()? }
+    let root = "out/transport-${std.sys.Process.pid()}"
+    std.sys.Fs.make_dir_all("out")?
+    std.sys.Fs.create_dir_mode(root, 0o700)?
+    defer std.sys.Fs.remove_tree(root)?
+    authorities(root)?
+    matrix_certs(root)?
+    std.sys.Fs.create_dir_mode("$root/pages", 0o700)?
+    // s_server -HTTP handles only one request per connection.
+    let page = "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 9\r\n\r\n<p>ok</p>"
+    std.sys.Fs.write("$root/pages/index.html", std.bytes.of_str(page))?
+    provide { transport_macos.Native, transport_macos.Mac } {
+        let before = transport_macos.started()
+        assert rejected("192.0.2.1", true) == .Denied
+        assert transport_macos.started() == before
+        std.sys.Stdio.eprintln("non-loopback denied before native start")
+        check_peer(root, false)?
+        let der = std.sys.Fs.read("$root/root.der")?
+        provide { transport_macos.FixtureCalls, transport_macos.Fixture(move der) } {
+            many(root)?
+            hostile(root)?
+            check_peer(root, true)?
+            matrix(root)?
+            response_cases(root)?
+            cycles(root)?
+        }
+    }
+}
+
+test "transport decisions under scripted completions" {
+    routes()
+    provide { Script } { exercise()? }
+}
+
+/// Script.start asserts that even a second attempt must remain secure.
+test "the HTTP owner preserves certificate refusal and cannot downgrade" {
+    let denied = address.parse("https://local.test:445/")?
+    provide { std.sys.Clock.Fixed, Script } {
+        assert (try network.fetch(denied)) is .Err(.Certificate)
+    }
+    let numeric = address.parse("https://127.0.0.1:8443/")?
+    provide { std.sys.Clock.Fixed, std.sys.Net.Live, std.sys.Poll.Live, network.Plain } {
+        for host in ["127.0.0.1.example", "example.org", "localhost", "192.0.2.1", "0.0.0.0"] {
+            assert (try transport.Backend.resolve(host)) is .Err(.Denied)
+        }
+        assert (try network.fetch(numeric)) is .Err(.Unsupported)
+    }
+}

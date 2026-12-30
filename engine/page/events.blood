@@ -1,0 +1,167 @@
+/// DOM b86566b9 dispatch and inner invoke. HTML dfb63a41 source:121819 checkpoints.
+namespace page
+
+@derive(Eq)
+pub struct Navigation { pub href: str, pub target: Option<str>, pub source: u64 }
+
+/// Transfer the last unconsumed activation. URL resolution and policy belong to the embedder.
+pub fn take_navigation(mut state: Page) -> Option<Navigation> {
+    let request = std.mem.replace(mut state.navigation, .None)
+    assert state.navigation.is_none()
+    if request is .Some(r) { assert r.source < state.doc.nodes.len() }
+    request
+}
+
+/// DOM b86566b9 dom.bs:1414–1462 fixes the activation target on the original path.
+/// HTML dfb63a41 source:26795 checks the live href only after cancellation is settled.
+priv fn activate(mut state: Page, path: Vec<u64>) {
+    assert !path.is_empty()
+    for offset in 0..path.len() {
+        let source = path[path.len() - offset - 1]
+        if source >= bindings.DOCUMENT { break }
+        assert source < state.doc.nodes.len()
+        if state.doc.nodes[source].tag != "a" { continue }
+        let units = dom.attribute(state.doc, source, "href") ?? return
+        let href = std.utf16.utf16_to_utf8_lossy(units)
+        let target: Option<str> = .None
+        if dom.attribute(state.doc, source, "target") is .Some(value) {
+            target = .Some(std.utf16.utf16_to_utf8_lossy(value))
+        }
+        state.navigation = .Some(Navigation { href, target, source })
+        return
+    }
+}
+
+priv const DISPATCHES_MAX: u64 = 64
+priv struct EventDispatch {
+    event: u64
+    path: Vec<u64>
+    group: u64 = 0
+    pending: Vec<u64> = []
+}
+
+/// Freeze the path once. A second dispatch of this event cannot overwrite its flags.
+priv fn begin_dispatch(mut state: Page, target: u64, event: u64) fails { Problem } {
+    if state.platform.events[event].active { fail Problem { reason: "InvalidStateError" } }
+    if state.dispatches.len() >= DISPATCHES_MAX { fail Problem { reason: "dispatch depth" } }
+    let path: Vec<u64> = []
+    if target >= bindings.DOCUMENT || state.doc.nodes[target].connected {
+        if target != bindings.DOCUMENT || state.platform.events[event].kind != "load" {
+            path.push(bindings.WINDOW)
+        }
+        if target != bindings.WINDOW { path.push(bindings.DOCUMENT) }
+    }
+    if target < bindings.DOCUMENT { path.append_move(dom.event_path(state.doc, target)) }
+    assert path[path.len() - 1] == target
+    assert path.len() <= dom.NODES_MAX + 2
+    state.platform.events[event].active = true
+    state.platform.events[event].target = .Some(target)
+    state.dispatches.push(EventDispatch { path, event })
+}
+
+/// Snapshot one invocation at a time; additions can participate in a later phase.
+priv fn group(mut state: Page, top: u64, index: u64) {
+    let n = state.dispatches[top].path.len()
+    let step = state.dispatches[top].group
+    assert step < 2 * n
+    assert state.dispatches[top].pending.is_empty()
+    let capture = step < n
+    let pos = if capture { step } else { 2 * n - step - 1 }
+    let node = state.dispatches[top].path[pos]
+    let phase: u64 = if pos == n - 1 { 2 } else if capture { 1 } else { 3 }
+    state.platform.events[index].current = .Some(node)
+    state.platform.events[index].phase = phase
+    state.dispatches[top].group += 1
+    let kind = state.platform.events[index].kind
+    state.dispatches[top].pending = dom.listener_ids(state.doc, node, kind, capture)
+    state.dispatches[top].pending.reverse()
+    assert state.dispatches[top].pending.len() <= dom.LISTENERS_MAX
+}
+
+/// Advance to one callable registration, skipping removals and consuming once before entry.
+priv fn advance(mut state: Page) -> bool fails { Problem, bindings.Rejected, js.Fault } {
+    let top = state.dispatches.len() - 1
+    let index = state.dispatches[top].event
+    let n = state.dispatches[top].path.len()
+    let limit = if state.platform.events[index].bubbles { 2 * n } else { n + 1 }
+    // Ends: each step spends one of limit groups or a bounded registration in that group.
+    while !state.platform.events[index].immediate {
+        if state.dispatches[top].pending.is_empty() {
+            if state.dispatches[top].group == limit || state.platform.events[index].stopped {
+                return false
+            }
+            group(mut state, top, index)
+            continue
+        }
+        let id = state.dispatches[top].pending.pop() ?? fail Problem { reason: "listener" }
+        if state.platform.positions.lookup(id) is .Some(i) {
+            assert state.platform.callbacks[i].entry.listener_id == id
+            let c = state.platform.callbacks[i].clone()
+            assert state.platform.events[index].current == .Some(c.node)
+            assert state.platform.events[index].kind == c.entry.event_type
+            if c.entry.once { bindings.forget(mut state.platform, mut state.doc, i)? }
+            let event = js.Value.Host { id: bindings.EVENT_BASE + index }
+            let receiver = bindings.receiver(state.doc, state.vm, .Some(c.node))
+            js.listen(mut state.vm, c.job, receiver, event)?
+            return true
+        }
+    }
+    false
+}
+
+/// Keep target and defaultPrevented after dispatch; propagation flags are per dispatch.
+priv fn end_dispatch(mut state: Page) -> bool fails { Problem } {
+    let frame = state.dispatches.pop() ?? fail Problem { reason: "dispatch stack" }
+    let i = frame.event
+    assert state.platform.events[i].active
+    assert state.platform.events[i].target.is_some()
+    state.platform.events[i].active = false
+    state.platform.events[i].phase = 0
+    state.platform.events[i].current = .None
+    state.platform.events[i].stopped = false
+    state.platform.events[i].immediate = false
+    !state.platform.events[i].canceled
+}
+
+/// Host clicks enter from an empty JS stack, so each outer listener gets a checkpoint.
+priv fn deliver(mut state: Page, target: u64) fails { Problem, bindings.Rejected } {
+    assert state.dispatches.is_empty()
+    let event = bindings.Event { kind: "click", bubbles: true, cancelable: true }
+    fire(mut state, target, event, false)?
+    assert state.dispatches.is_empty()
+}
+
+/// HTML dfb63a41 source:153393–153477. The offline parser has no pending fetches at EOF.
+priv fn lifecycle(mut state: Page) fails { Problem, bindings.Rejected } {
+    assert state.loaded
+    assert state.dispatches.is_empty()
+    state.platform.ready = "interactive"
+    for kind in ["DOMContentLoaded", "load"] {
+        let load = kind == "load"
+        if load { state.platform.ready = "complete" }
+        let interested = false
+        for c in state.platform.callbacks {
+            if c.node >= bindings.DOCUMENT && c.entry.event_type == kind { interested = true }
+        }
+        if !interested { continue }
+        let event = bindings.Event { kind: kind.clone(), bubbles: !load, cancelable: false }
+        let target = if load { bindings.WINDOW } else { bindings.DOCUMENT }
+        fire(mut state, target, event, load)?
+    }
+}
+
+/// The legacy target override changes load's target, leaving the Window invocation intact.
+priv fn fire(mut state: Page, target: u64, event: bindings.Event, legacy: bool)
+    fails { Problem, bindings.Rejected } {
+    let index = bindings.create_event(mut state.platform, event)?
+    begin_dispatch(mut state, target, index)?
+    if legacy { state.platform.events[index].target = .Some(bindings.DOCUMENT) }
+    // Ends: listener consumes a registration or finishes; JS has a finite instruction budget.
+    while listener(mut state)? {
+        checkpoint(mut state)?
+        assert state.dispatches.len() == 1
+    }
+    let path = state.dispatches[0].path.clone()
+    if end_dispatch(mut state)? && event.kind == "click" { activate(mut state, path) }
+    assert state.dispatches.is_empty()
+}

@@ -1,0 +1,122 @@
+/// Cra d0fc6914 SidebarMotion, SpaceListView, SelectionGlide and LibrarySwipe (MIT, NOTICE.md).
+namespace desktop
+
+/// Scale the already allocated pane group into the animated area, preserving its right edge.
+priv fn slide_rect(s: State, r: shell.Rect) -> shell.Rect {
+    let .Some(t) = s.slide else { return r }
+    if t.space { return r }
+    let side = s.view.side
+    let gap = shell.inset(side)
+    let end = s.view.bounds.width-gap
+    let dock = shell.sidebar_edge(side.width, false)
+    let base = if side.visible { dock } else { gap }
+    let x = gap+(dock-gap)*t.value.to_f64()
+    let k = (end-x)/(end-base).max(1.0)
+    shell.Rect { x: end-(end-r.x)*k, width: r.width*k, ..r }
+}
+
+/// SidebarMotion.swift:9–11. Invert the monotone x coordinate to within 1/65536.
+priv fn sidebar_progress(u: f32) -> f32 {
+    if u <= 0.0 { return 0.0 }
+    if u >= 1.0 { return 1.0 }
+    let lo = 0.0f32
+    let hi = 1.0f32
+    for _ in 0..16 {
+        let t = (lo+hi)*0.5
+        let x = 0.96*t*(1.0-t)*(1.0-t)+t*t*t
+        if x < u { lo = t } else { hi = t }
+    }
+    let t = (lo+hi)*0.5
+    (2.16*t*(1.0-t)*(1.0-t)+t*t*(3.0-2.0*t)).min(1.0)
+}
+
+/// A sidebar slide changes presentation alone. The page process sees one final resize.
+@derive(Copy)
+priv struct Slide {
+    start: u64 = 0
+    at: u64 = 0
+    from: f32
+    to: f32
+    value: f32
+    space: bool
+}
+
+/// Match SidebarMotion.swift:9–15 and retain the current position on reversal.
+priv fn begin_slide(mut s: State, visible: bool, space: session.SpaceId) {
+    if !s.animate { return }
+    let switched = s.snap.space.id != space
+    if !switched && visible == s.view.side.visible { return }
+    let from: f32 = if visible { 1.0 } else { 0.0 }
+    if s.slide is .Some(prior) && !prior.space { from = prior.value }
+    if switched { from = 0.0 }
+    let to: f32 = if switched || s.view.side.visible { 1.0 } else { 0.0 }
+    s.slide = .Some(Slide { from, to, value: from, space: switched })
+}
+
+/// LibrarySwipe.swift:19–22 uses the critically damped 205 ms response.
+priv fn advance_slide(mut s: State, now: u64) -> bool {
+    let .Some(t) = s.slide.take() else { return false }
+    if t.start == 0 { t.start = now }
+    let elapsed = now.saturating_sub(t.start)
+    if elapsed >= (if t.space { 315000000 } else { 260000000 }) { return true }
+    let u = elapsed.to_f32()/260000000.0
+    let progress = sidebar_progress(u)
+    if t.space {
+        let x = elapsed.to_f64()*6.283185307179586/205000000.0
+        progress = (1.0-(1.0+x)*(-x).exp()).to_f32()
+    }
+    t.value = t.from+(t.to-t.from)*progress
+    t.at = now
+    assert t.value >= 0.0
+    assert t.value <= 1.0
+    s.slide = .Some(t)
+    true
+}
+
+/// One switch per horizontal gesture, ignoring momentum until the user pauses.
+priv fn swipe(mut s: State, dx: f32) {
+    if !dx.is_finite() { return }
+    if s.now_ms.saturating_sub(s.swipe_ms) > 200 { s.swipe = 0.0 }
+    s.swipe_ms = s.now_ms
+    if s.swipe.abs() >= 48.0 { return }
+    s.swipe += dx
+    if s.swipe.abs() < 48.0 { return }
+    let key = if s.swipe > 0.0 { shell.Key.NextSpace } else { shell.Key.PreviousSpace }
+    route(mut s, .KeyPress { key })
+}
+
+/// Deterministic tests service pages with the bitmap font.
+priv fn service(mut s: State, mut ids: navigation.Routes, mut pool: Vec<renderers.Live>,
+    program: str) -> bool needs {
+    std.sys.Process, sandbox.Guard, sandbox.Monitor, std.sys.Fs, std.sys.Clock
+} {
+    provide { font_store.Memory([]), Bitmap } {
+        host_service(mut s, mut ids, mut pool, program)
+    }
+}
+
+/// Poll only while a child is working. A settled page with no timers has no wakeup.
+priv fn host_service(mut s: State, mut ids: navigation.Routes, mut pool: Vec<renderers.Live>,
+    program: str) -> bool needs {
+    std.sys.Process, sandbox.Guard, sandbox.Monitor, std.sys.Fs, std.sys.Clock, Typography,
+    font_store.Installed
+} {
+    let changed = host_pump(mut s, mut ids, mut pool, program)
+    s.polling = false
+    // A page process looks settled while a browser thread still draws its last frame.
+    for c in s.cards { if c.drawing { s.polling = true } }
+    for i in 0..pool.len() { if !renderers.settled(pool[i]) { s.polling = true } }
+    changed
+}
+
+/// Keep process, document and animation deadlines independent of the idle runner.
+priv fn schedule(s: State, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
+    let busy = s.polling
+    for c in s.cards {
+        if c.dirty || c.pending.is_some() || renderers.queued(c.queue) { busy = true }
+    }
+    let due = next_wake(s) ?? std.u64.MAX
+    if busy { due = std.num.min(due, s.page_ms+4) }
+    if due != std.u64.MAX { sh.at("page timers", due*1000000, .Wake) }
+    if s.slide is .Some(t) { sh.at("slide", t.at+8333333, .Wake) }
+}

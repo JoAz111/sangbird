@@ -1,0 +1,49 @@
+/// Run with `AHEM=PATH/TO/Ahem.ttf blood test app/headless/ahem.blood`. No host font in goldens.
+namespace headless
+
+/// Ahem's advance is 1em, ascent 0.8em, descent 0.2em. The first row fits exactly:
+/// 10px A, 10px separator, 20px B. C wraps. Both first-row baselines are 16.
+priv fn verify_ahem(path: str) needs { std.sys.Fs } fails {
+    page.Problem, display.Invalid, std.sys.IoError
+} {
+    let data = std.sys.Fs.read_regular_bounded_nofollow(path,1048576)?
+    let catalog = page.test_face(data)?
+    let files: Vec<font_store.Fixture> = [font_store.Fixture {
+        record: font_store.Record { id: 1 }, bytes: std.bytes.Bytes.into_vec(move data)
+    }]
+    let html = "<style>body{margin:0;font-family:Ahem;font-size:10px}span{font-size:20px}"
+    html.push("</style><body>A <span>B</span> C")
+    let doc = page.load(html,page.Options { width: 40,height: 32 })?
+    provide { font_store.Memory(move files), Reader } {
+        page.resolve_fonts(mut doc,catalog)
+        let frame = page.frame(mut doc)?
+        let runs = frame.text_runs
+        assert runs.len() == 3
+        assert runs[0].origin == 0
+        assert runs[0].baseline == 16
+        assert runs[1].origin == 20
+        assert runs[1].baseline == 16
+        assert runs[2].origin == 0
+        assert runs[2].baseline == 28
+        let cache = compositor.font_cache(font_store.Installed.list() ?? fail display.Invalid {
+            reason: "fixture"
+        })
+        let surface = compositor.raster_installed(frame,mut cache)?
+        for y in 0..32 {
+            for x in 0..40 {
+                let small = x < 10 && ((y >= 8 && y < 18) || (y >= 20 && y < 30))
+                let large = x >= 20 && y < 20
+                assert (surface.pixels[40*y+x] == 255) == (small || large)
+            }
+        }
+    }
+}
+
+/// Keep the optional pinned WPT input outside the repository and the ordinary test gate.
+test "WPT Ahem exact mixed size baselines and wrap" {
+    provide { std.sys.Host } {
+        let path = std.os.env("AHEM") ?? return
+        std.sys.Stdio.eprintln("Checking WPT Ahem")
+        verify_ahem(path)?
+    }
+}

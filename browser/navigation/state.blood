@@ -1,0 +1,204 @@
+/// HTML dfb63a41 source: setting ongoing navigation revokes the previous provisional route.
+namespace browser_navigation
+
+pub const REDIRECTS_MAX: u64 = 20
+pub const HISTORY_MAX: u64 = 128
+
+pub struct Pending {
+    pub nav_id: navigation.LoadId
+    pub sender: navigation.SenderId
+    pub url: address.Address
+    pub creator: Option<policy.Origin>
+    pub redirects: u64 = 0
+    priv destination: Option<u64> = .None
+}
+
+pub struct Committed {
+    pub nav_id: navigation.LoadId
+    pub sender: navigation.SenderId
+    pub url: address.Address
+    pub doc_id: navigation.Document
+    pub origin: policy.Origin
+    pub live: bool = true
+}
+
+pub struct State {
+    pub frame: navigation.Frame
+    pub committed: Option<Committed> = .None
+    pub pending: Option<Pending> = .None
+    pub history: Vec<navigation.HistoryEntry> = []
+    pub cursor: u64 = 0
+    pub closed: bool = false
+    priv documents: Vec<Committed> = []
+}
+
+pub enum Command {
+    Start(navigation.Request)
+    Cancel { nav_id: navigation.LoadId, reason: navigation.CancelReason }
+    Follow { nav_id: navigation.LoadId, url: address.Address }
+    Commit(navigation.CommitEvent)
+    Release(navigation.Document)
+    Activate(navigation.Document)
+}
+
+/// Open an empty writer for one browser-issued frame generation.
+pub fn State.new(frame: navigation.Frame) -> State
+    ensures { s => aligned(s) }
+    ensures { s => s.pending.is_none() }
+{
+    let s = State { frame }
+    assert valid(s)
+    s
+}
+
+/// Each visible row needs a private snapshot even when its serialization is null.
+priv fn aligned(s: State) -> bool {
+    s.history.len() == s.documents.len() && s.history.len() <= HISTORY_MAX
+}
+
+/// Check paired history and security snapshots together after each mutation.
+pub fn valid(s: State) -> bool {
+    if s.closed && s.pending.is_some() { return false }
+    if s.history.len() != s.documents.len() || s.history.len() > HISTORY_MAX { return false }
+    let .Some(c) = s.committed else { return s.history.is_empty() && s.cursor == 0 }
+    if s.cursor >= s.history.len() { return false }
+    let entry = s.history[s.cursor]
+    c.doc_id.id == entry.doc_id && c.url.href() == entry.url.href() &&
+        policy.same_origin(c.origin, s.documents[s.cursor].origin) &&
+        entry.origin_serialized == policy.serialize(c.origin)
+}
+
+/// Revocation consumes only the pending route; duplicate failures carry no commands.
+pub fn handle_failure(mut s: State, nav_id: navigation.LoadId, reason: navigation.CancelReason)
+    -> Vec<Command>
+    requires aligned(s)
+    ensures { result => result.len() <= 1 }
+{
+    let .Some(p) = s.pending else { return [] }
+    if p.nav_id != nav_id { return [] }
+    s.pending = .None
+    assert valid(s)
+    [.Cancel { nav_id, reason }]
+}
+
+/// Competing same-document and cross-document changes share the revocation path.
+priv fn revoke(mut s: State, reason: navigation.CancelReason) -> Vec<Command>
+    requires aligned(s)
+    ensures { result => result.len() <= 1 }
+{
+    let .Some(p) = s.pending else { return [] }
+    let id = p.nav_id
+    handle_failure(mut s, id, reason)
+}
+
+/// Mint before revocation so exhaustion leaves the current load intact.
+pub fn start_navigation(mut s: State, mut ids: navigation.Routes, sender: navigation.SenderId,
+    url: address.Address, user_initiated: bool, creator_origin: Option<policy.Origin>)
+    -> Vec<Command> fails { navigation.Exhausted }
+    requires aligned(s)
+    ensures { result => result.len() <= 2 }
+{
+    if s.closed || !policy.authorized(url) { return [] }
+    let nav_id = ids.issue()?
+    if s.pending is .Some(previous) { assert previous.nav_id != nav_id }
+    let out = revoke(mut s, .Superseded)
+    s.pending = .Some(Pending {
+        nav_id, sender, url: url.clone(), creator: creator_origin.clone()
+    })
+    out.push(.Start(navigation.Request {
+        frame: s.frame.id, nav_id: nav_id.id, url: url.clone(), user_initiated, replace: false
+    }))
+    assert valid(s)
+    out
+}
+
+/// Fetch a6bf6049 fetch.bs: reject the twenty-first hop and non-HTTP(S) locations.
+pub fn handle_redirect(mut s: State, nav_id: navigation.LoadId, next_url: address.Address)
+    -> Vec<Command>
+    requires aligned(s)
+    ensures { result => result.len() <= 1 }
+{
+    let .Some(p) = s.pending else { return [] }
+    if p.nav_id != nav_id { return [] }
+    if p.redirects >= REDIRECTS_MAX { return handle_failure(mut s, nav_id, .RedirectLoop) }
+    if !policy.network(p.url) || !policy.network(next_url) || !policy.authorized(next_url) {
+        return handle_failure(mut s, nav_id, .PolicyDenied)
+    }
+    let next = p.clone()
+    next.redirects += 1
+    next.url = next_url.clone()
+    assert next.redirects <= REDIRECTS_MAX
+    s.pending = .Some(move next)
+    assert valid(s)
+    [.Follow { nav_id, url: next_url.clone() }]
+}
+
+/// Truncate forward history, evict the oldest pair at capacity and publish one snapshot.
+priv fn push(mut s: State, c: Committed, mut out: Vec<Command>)
+    requires aligned(s)
+    requires !s.closed
+{
+    let old = s.history.len()
+    let discarded: Vec<navigation.Document> = []
+    if old > 0 {
+        for _ in s.cursor + 1..old {
+            let _ = s.history.pop() ?? return
+            let removed = s.documents.pop() ?? return
+            if removed.live { discarded.push(removed.doc_id) }
+        }
+    }
+    if s.history.len() == HISTORY_MAX {
+        let _ = s.history.remove(0) ?? return
+        let removed = s.documents.remove(0) ?? return
+        if removed.live { discarded.push(removed.doc_id) }
+    }
+    s.cursor = s.history.len()
+    s.history.push(navigation.HistoryEntry {
+        url: c.url.clone(), doc_id: c.doc_id.id, origin_serialized: policy.serialize(c.origin),
+        title: ""
+    })
+    s.documents.push(c.clone())
+    s.committed = .Some(c.clone())
+    for i in 0..discarded.len() {
+        let id = discarded[i]
+        let retained = false
+        for row in s.documents { if row.doc_id == id { retained = true } }
+        for j in 0..i { if discarded[j] == id { retained = true } }
+        if !retained { out.push(.Release(id)) }
+    }
+    assert valid(s)
+    assert s.cursor + 1 == s.history.len()
+}
+
+/// The frame owner supplies a fresh document ID. Only browser state supplies the final URL.
+pub fn handle_ready(mut s: State, mut ids: navigation.Routes, sender: navigation.SenderId,
+    nav_id: navigation.LoadId, doc_id: navigation.Document)
+    -> Vec<Command> fails { navigation.Exhausted }
+    requires aligned(s)
+    ensures { result => result.len() <= HISTORY_MAX + 1 }
+{
+    let .Some(p) = s.pending else { return [] }
+    if s.closed || p.sender != sender || p.nav_id != nav_id { return [] }
+    for entry in s.history { if entry.doc_id == doc_id.id { return [] } }
+    let origin = policy.derive_origin(p.url, mut ids.counter, p.creator) ??
+        fail navigation.Exhausted {}
+    let c = Committed { nav_id, sender, url: p.url.clone(), doc_id, origin: origin.clone() }
+    let ready = navigation.ReadyAck {
+        sender, frame: s.frame.id, nav_id: nav_id.id, doc_id: doc_id.id, final_url: c.url.clone()
+    }
+    let opaque_id = policy.opaque_id(origin)
+    let destination = p.destination
+    s.pending = .None
+    let out: Vec<Command> = []
+    if destination is .Some(index) {
+        replace_entry(mut s, c, index, mut out)
+    } else {
+        push(mut s, c, mut out)
+    }
+    assert s.history[s.cursor].doc_id == doc_id.id
+    assert valid(s)
+    out.push(.Commit(navigation.CommitEvent {
+        ready, opaque_id, origin_serialized: policy.serialize(origin)
+    }))
+    out
+}

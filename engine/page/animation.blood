@@ -1,0 +1,70 @@
+/// HTML dfb63a41 source:136031–136099. A rendering opportunity is supplied by the host.
+namespace page
+
+/// Independent handles prevent timer cancellation from affecting animation callbacks.
+priv fn request_frame(mut state: Page, job: js.Value) -> u64 fails { Problem } {
+    if state.frames.len() >= TIMERS_MAX || state.frame_id >= 2147483647 {
+        fail Problem { reason: "animation capacity" }
+    }
+    state.frame_id += 1
+    if state.frames.is_empty() {
+        state.frame_due = std.num.min(state.now_ms, std.u64.MAX - 16) + 16
+    }
+    state.frames.insert(state.frame_id, job.clone())
+    assert state.frames.len() <= TIMERS_MAX
+    assert state.frame_id >= state.frames.len()
+    state.frame_id
+}
+
+/// Removing an unknown ID has no effect, including self-cancellation of a one-shot.
+priv fn cancel(mut state: Page, id: u64, animation: bool) {
+    assert state.frames.len() <= TIMERS_MAX
+    assert state.timers.len() <= TIMERS_MAX
+    if animation {
+        let _ = state.frames.remove(id)
+    } else {
+        let _ = take_timer(mut state, id)
+    }
+}
+
+/// The VM's public listener entry point supplies one argument and reports callback exceptions.
+priv fn invoke_one(mut state: Page, job: js.Value, argument: js.Value)
+    fails { Problem, bindings.Rejected } {
+    assert js.idle(state.vm)
+    assert state.dispatches.is_empty()
+    try {
+        js.listen(mut state.vm, job, .Undefined, argument)?
+        turn(mut state)?
+    } catch {
+        js.Fault { reason, .. } => recover(mut state, reason, 0)?
+        _ => ?
+    }
+    assert js.idle(state.vm)
+}
+
+/// Snapshot handles in registration order. Reentrant requests wait; cancellations stay visible.
+pub fn animation_frame(mut state: Page, now_ms: u64) -> u64 fails { Problem } {
+    if !state.loaded || state.failed || now_ms < state.now_ms {
+        fail Problem { reason: "invalid animation time" }
+    }
+    state.now_ms = now_ms
+    state.frame_due = std.num.min(now_ms, std.u64.MAX - 16) + 16
+    let handles = state.frames.keys()
+    handles.sort()
+    let count: u64 = 0
+    try {
+        for id in handles {
+            let job = state.frames.remove(id) ?? continue
+            assert !state.frames.contains(id)
+            invoke_one(mut state, job, .Number { value: now_ms.to_f64() })?
+            checkpoint(mut state)?
+            count += 1
+        }
+    } catch {
+        bindings.Rejected { reason } => fail Problem { reason }
+        _ => ?
+    }
+    assert count <= TIMERS_MAX
+    assert state.jobs.is_empty()
+    count
+}

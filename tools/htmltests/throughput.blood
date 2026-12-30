@@ -1,0 +1,65 @@
+/// Decimal MB, excluding fixture creation, layout and script execution.
+namespace htmltests
+
+/// Fixed-size inputs exercise depth saturation, formatting reconstruction and table rules.
+priv fn throughput(mut b: std.perf.Bencher, mb: u64, kind: str) -> u64 {
+    let n = mb * 1000000
+    let s = ""
+    if kind == "deep" { s = "<div>".repeat(n / 5) }
+    if kind == "format" { s = "<b>".repeat(100000) }
+    if kind == "table" {
+        let row = "<tr><td>alpha<td>beta</tr>"
+        s = "<table>"
+        s.push(row.repeat((n - 15) / row.len()))
+        s.push("</table>")
+    }
+    s.push("x".repeat(n - s.len()))
+    assert s.len() == n
+    let sum: u64 = 0
+    // Ends: the benchmark controller limits the number of complete parses.
+    while b.step() {
+        let doc = dom.document()
+        let p = web_html.parser()
+        for byte in std.bytes.of_str(s) {
+            let event = web_html.push(mut p, mut doc, byte) ?? fail_bench()
+            assert !(event is .Script { .. })
+        }
+        web_html.finish(mut p, mut doc) ?? {
+            assert false
+            return 0
+        }
+        sum = sum.wrapping_add(doc.nodes.len())
+    }
+    sum
+}
+
+/// A quota refusal invalidates the timing sample.
+priv fn fail_bench() -> web_html.Event {
+    assert false
+    .More
+}
+
+/// Plain text, 1 MB.
+pub fn bench_plain_1(mut b: std.perf.Bencher) -> u64 { throughput(mut b, 1, "plain") }
+/// Plain text, 2 MB.
+pub fn bench_plain_2(mut b: std.perf.Bencher) -> u64 { throughput(mut b, 2, "plain") }
+/// Plain text, 4 MB.
+pub fn bench_plain_4(mut b: std.perf.Bencher) -> u64 { throughput(mut b, 4, "plain") }
+/// Repeated nested divs, 1 MB.
+pub fn bench_deep_1(mut b: std.perf.Bencher) -> u64 { throughput(mut b, 1, "deep") }
+/// Repeated nested divs, 2 MB.
+pub fn bench_deep_2(mut b: std.perf.Bencher) -> u64 { throughput(mut b, 2, "deep") }
+/// Repeated nested divs, 4 MB.
+pub fn bench_deep_4(mut b: std.perf.Bencher) -> u64 { throughput(mut b, 4, "deep") }
+/// 100,000 unclosed bold elements and trailing text, 1 MB.
+pub fn bench_format_1(mut b: std.perf.Bencher) -> u64 { throughput(mut b, 1, "format") }
+/// 100,000 unclosed bold elements and trailing text, 2 MB.
+pub fn bench_format_2(mut b: std.perf.Bencher) -> u64 { throughput(mut b, 2, "format") }
+/// 100,000 unclosed bold elements and trailing text, 4 MB.
+pub fn bench_format_4(mut b: std.perf.Bencher) -> u64 { throughput(mut b, 4, "format") }
+/// Rows with implied cell ends, 1 MB.
+pub fn bench_table_1(mut b: std.perf.Bencher) -> u64 { throughput(mut b, 1, "table") }
+/// Rows with implied cell ends, 2 MB.
+pub fn bench_table_2(mut b: std.perf.Bencher) -> u64 { throughput(mut b, 2, "table") }
+/// Rows with implied cell ends, 4 MB.
+pub fn bench_table_4(mut b: std.perf.Bencher) -> u64 { throughput(mut b, 4, "table") }

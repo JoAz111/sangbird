@@ -1,0 +1,10 @@
+/// Match rules against the current document.
+Package {
+    name: "style"
+    version: "0.0.1"
+    caps: []
+    deps: [
+        Dep { name: "css", caps: [] }
+        Dep { name: "dom", caps: [] }
+    ]
+}

@@ -1,0 +1,199 @@
+/// Selectors 4. Each compound contains a conjunction of tests, with grouped negations.
+namespace css
+
+pub struct Test {
+    pub kind: str
+    pub name: str = ""
+    pub value: str = ""
+    pub fold: bool = false
+    pub a: i64 = 0
+    pub b: i64 = 0
+    pub group: u64 = 0
+}
+pub struct Compound { pub relation: str = "", pub tests: Vec<Test> = [] }
+pub struct Selector { pub chain: Vec<Compound> = [], pub rank: u64 = 0 }
+priv const CLASS: u64 = 65536
+priv const ID: u64 = 4294967296
+
+/// Skip whitespace only inside the current grammar production.
+priv fn skip(t: Vec<Token>, mut i: u64, end: u64) {
+    assert i <= end
+    assert end <= t.len()
+    // Ends: at most end - i whitespace tokens.
+    while i < end && t[i].kind == " " { i += 1 }
+}
+
+/// Parse existence and comparison tests, keeping quoted whitespace intact.
+priv fn attribute(t: Vec<Token>, mut i: u64, end: u64) -> Option<Test> {
+    assert i > 0
+    assert t[i - 1].kind == "["
+    skip(t, mut i, end)
+    if i == end || t[i].kind != "name" { return .None }
+    let result = Test { kind: "exists", name: std.text.ascii_lower_str(t[i].text) }
+    i += 1
+    skip(t, mut i, end)
+    if i == end { return .Some(result) }
+    result.kind = "="
+    if t[i].kind != "=" {
+        if !listed(t[i].kind, ["~", "|", "^", "$", "*"]) { return .None }
+        result.kind = t[i].kind.clone()
+        i += 1
+    }
+    if i == end || t[i].kind != "=" { return .None }
+    i += 1
+    skip(t, mut i, end)
+    if i == end || (t[i].kind != "name" && t[i].kind != "string") { return .None }
+    result.value = t[i].text.clone()
+    i += 1
+    skip(t, mut i, end)
+    if i < end && t[i].kind == "name" {
+        let flag = std.text.ascii_lower_str(t[i].text)
+        if flag != "i" && flag != "s" { return .None }
+        result.fold = flag == "i"
+        i += 1
+        skip(t, mut i, end)
+    }
+    if i != end { return .None }
+    .Some(result)
+}
+
+/// Bound coefficients so subtracting any DOM position cannot overflow.
+priv fn coefficient(s: str) -> Option<i64> {
+    if s.is_empty() || s.len() > 10 { return .None }
+    let start: u64 = if s.starts_with("+") { 1 } else { 0 }
+    if start == 1 && (s.len() == 1 || !std.text.is_ascii_digit(s.byte(1))) { return .None }
+    let n = std.num.parse_i64(s[start..]) ?? return .None
+    assert n > -10000000000
+    assert n < 10000000000
+    .Some(n)
+}
+
+/// Convert the An+B microsyntax to a signed linear progression.
+priv fn nth(t: Vec<Token>, start: u64, end: u64) -> Option<Test> {
+    assert start <= end
+    assert end <= t.len()
+    let text = ""
+    for i in start..end {
+        let k = t[i].kind
+        if k == " " { continue }
+        if k == "+" || k == "-" {
+            text.push(k)
+            continue
+        }
+        if k != "name" && k != "number" { return .None }
+        text.push(std.text.ascii_lower_str(t[i].text))
+        text.push(t[i].unit)
+    }
+    let result = Test { kind: "nth-child" }
+    if text == "odd" || text == "even" {
+        result.a = 2
+        if text == "odd" { result.b = 1 }
+    } else if text.contains("n") {
+        let pair = text.splitn("n", 2)
+        if pair[0] == "" || pair[0] == "+" { result.a = 1 }
+        else if pair[0] == "-" { result.a = -1 }
+        else { result.a = coefficient(pair[0]) ?? return .None }
+        if !pair[1].is_empty() {
+            if !pair[1].starts_with("+") && !pair[1].starts_with("-") { return .None }
+            result.b = coefficient(pair[1]) ?? return .None
+        }
+    } else { result.b = coefficient(text) ?? return .None }
+    .Some(result)
+}
+
+/// Consume a single simple selector and charge its specificity in base 65536.
+priv fn simple(t: Vec<Token>, mut i: u64, end: u64, first: bool) -> Option<Test> {
+    assert i < end
+    assert end <= t.len()
+    let k = t[i].kind
+    i += 1
+    if first && k == "*" { return .Some(Test { kind: "any" }) }
+    if first && k == "name" {
+        return .Some(Test { kind: "tag", name: std.text.ascii_lower_str(t[i - 1].text) })
+    }
+    if k == "id" { return .Some(Test { kind: "id", name: "id", value: t[i - 1].text.clone() }) }
+    if k == "[" {
+        let start = i
+        // Ends: seek the closing bracket within the selector.
+        while i < end && t[i].kind != "]" { i += 1 }
+        if i == end { return .None }
+        i += 1
+        return attribute(t, mut start, i - 1)
+    }
+    if i == end || t[i].kind != "name" { return .None }
+    i += 1
+    if k == "." { return .Some(Test { kind: "~", name: "class", value: t[i - 1].text.clone() }) }
+    if k != ":" { return .None }
+    let name = std.text.ascii_lower_str(t[i - 1].text)
+    if listed(name, ["root", "empty", "first-child", "last-child", "only-child"]) {
+        return .Some(Test { kind: name })
+    }
+    if name != "nth-child" || i == end || t[i].kind != "(" { return .None }
+    i += 1
+    let start = i
+    // Ends: at most the remaining selector tokens.
+    while i < end && t[i].kind != ")" { i += 1 }
+    if i == end { return .None }
+    i += 1
+    nth(t, start, i - 1)
+}
+
+/// Build in source order, then reverse for matching. A negation owns exactly one compound.
+priv fn selector(t: Vec<Token>, start: u64, end: u64) -> Option<Selector> {
+    assert start <= end
+    assert end <= t.len()
+    let result = Selector {}
+    let i = start
+    skip(t, mut i, end)
+    let part = Compound {}
+    let group: u64 = 0
+    let first = true
+    // Ends: each branch consumes punctuation, whitespace or one simple selector.
+    while i < end {
+        if t[i].kind == " " || listed(t[i].kind, [">", "+", "~"]) {
+            if first { return .None }
+            skip(t, mut i, end)
+            if group != 0 {
+                if i == end || t[i].kind != ")" { return .None }
+            } else {
+                if i == end { break }
+                let relation = " "
+                if listed(t[i].kind, [">", "+", "~"]) {
+                    relation = t[i].kind.clone()
+                    i += 1
+                    skip(t, mut i, end)
+                }
+                result.chain.push(part)
+                part = Compound { relation }
+                first = true
+                continue
+            }
+        }
+        if group != 0 && t[i].kind == ")" {
+            if first { return .None }
+            group = 0
+            i += 1
+            continue
+        }
+        if group == 0 && i + 2 < end && t[i].kind == ":" && t[i + 1].kind == "name"
+            && std.text.ascii_lower_str(t[i + 1].text) == "not" && t[i + 2].kind == "(" {
+            group = i + 1
+            i += 3
+            skip(t, mut i, end)
+            first = true
+            continue
+        }
+        let item = simple(t, mut i, end, first) ?? return .None
+        item.group = group
+        if item.kind == "tag" { result.rank += 1 }
+        else if item.kind == "id" { result.rank += ID }
+        else if item.kind != "any" { result.rank += CLASS }
+        part.tests.push(item)
+        first = false
+    }
+    if first || group != 0 { return .None }
+    result.chain.push(part)
+    result.chain.reverse()
+    assert result.rank < 1 << 48
+    .Some(result)
+}

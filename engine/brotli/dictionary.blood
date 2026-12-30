@@ -1,0 +1,73 @@
+/// RFC 7932 Appendix A. Decode only rows touched by a word (at most two 60-byte rows).
+namespace web_brotli
+
+/// Materialize a single row from the checked-in dictionary.
+priv fn row(i: u64) -> Vec<u8> fails { Error } {
+    let j = i % 360
+    assert i < 2047
+    assert j < WORDS0.len
+    let text = match i / 360 {
+        0 => WORDS0[j]
+        1 => WORDS1[j]
+        2 => WORDS2[j]
+        3 => WORDS3[j]
+        4 => WORDS4[j]
+        _ => WORDS5[j]
+    }
+    std.enc.base64_decode_vec(text, .Standard) ?? fail .Invalid
+}
+
+/// The RFC transform uses byte toggles, independent of locale or Unicode case mapping.
+priv fn upper(mut word: Vec<u8>, all: bool) {
+    assert word.len() >= 4
+    assert word.len() <= 24
+    let i: u64 = 0
+    for _ in 0..word.len() {
+        if i >= word.len() { break }
+        let b = word[i]
+        if b < 192 {
+            if b >= 97 && b <= 122 { word[i] ^= 32 }
+            i += 1
+        } else if b < 224 {
+            if i+1 < word.len() { word[i+1] ^= 32 }
+            i += 2
+        } else {
+            if i+2 < word.len() { word[i+2] ^= 5 }
+            i += 3
+        }
+        if !all { break }
+    }
+}
+
+/// Distances past the available history encode a word index and a transform.
+priv fn dictionary(id: u64, size: u64) -> Vec<u8> fails { Error } {
+    if size < 4 || size > 24 { fail .Invalid }
+    let width = DICT_BITS[size].to_u64()
+    let transform = id >> width
+    if transform >= 121 { fail .Invalid }
+    let at = DICT_OFF[size].to_u64() + size * (id % (1u64 << width))
+    assert at + size <= 122784
+    assert width <= 11
+    let bytes = row(at / 60)?
+    if at % 60 + size > 60 { bytes.append_move(row(at / 60 + 1)?) }
+    let spec = TR_SPEC[transform]
+    let kind = spec.kind.to_u64()
+    let start = if kind >= 3 && kind <= 11 { std.num.min(kind-2, size) } else { 0 }
+    let end = if kind >= 12 { size.saturating_sub(kind-11) } else { size }
+    let word = std.slice.to_vec(bytes[at%60+start..at%60+end])
+    if kind == 1 || kind == 2 { upper(mut word, kind == 2) }
+    let prefix = spec.prefix.to_u64()
+    let suffix = spec.suffix.to_u64()
+    let out = std.slice.to_vec(TR_STR[prefix..prefix+spec.prefix_len.to_u64()])
+    out.append_move(move word)
+    out.push_bytes(TR_STR[suffix..suffix+spec.suffix_len.to_u64()])
+    out
+}
+
+test "RFC 7932 Appendix A dictionary SHA-256" {
+    let data: Vec<u8> = []
+    for i in 0..2047 { data.append_move(row(i)?) }
+    assert data.len() == 122784
+    let digest = std.enc.hex_32(std.crypto.sha256(data))
+    assert digest == DIGEST
+}

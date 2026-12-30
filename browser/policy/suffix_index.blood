@@ -1,0 +1,24 @@
+/// Public Suffix List fb7b2f6c, converted to ASCII by tools/models/suffixes.
+/// This Source Code Form is subject to the terms of the Mozilla Public
+/// License, v. 2.0. If a copy of the MPL was not distributed with this
+/// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+namespace policy
+
+priv const ROWS: u64 = 1967
+
+/// Look up a sorted group without allocating the entire list.
+priv fn rule_row(i: u64) -> str
+    requires i < ROWS
+{
+    assert i / 256 < 8
+    match i / 256 {
+        0 => RULES_0[i % 256].clone()
+        1 => RULES_1[i % 256].clone()
+        2 => RULES_2[i % 256].clone()
+        3 => RULES_3[i % 256].clone()
+        4 => RULES_4[i % 256].clone()
+        5 => RULES_5[i % 256].clone()
+        6 => RULES_6[i % 256].clone()
+        _ => RULES_7[i % 256].clone()
+    }
+}

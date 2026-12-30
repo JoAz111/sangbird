@@ -1,0 +1,68 @@
+/// Two concurrent sessions on one owner. Port 1 misbehaves; port 2 returns one byte.
+namespace transport_tests
+
+/// Both connections must have pending work before either sees the second batch.
+priv layer SessionPair(bad: Vec<u8>): transport.Backend {
+    let writes: Shared<Mutex<u64>> = Shared.new_mutex(0u64)
+    fn wait(_ns: u64) {}
+    fn resolve(_name: str) -> Vec<std.sys.IpAddr> { [.V4(std.sys.Ipv4Addr.LOCALHOST)] }
+    fn start(target: transport.Target) -> u64 {
+        assert target.alpn() == "h2,http/1.1"
+        target.port().to_u64()
+    }
+    fn poll(_id: u64) -> transport.Ready {
+        .Secure(transport.Peer { version: .Tls13, certificate: "local.test", alpn: "h2" })
+    }
+    fn send(_id: u64, _bytes: [u8]) { writes.with_mutex { mut n => n += 1 } }
+    fn receive(id: u64, _max: u64) -> transport.Input fails { transport.Failure } {
+        let sent = writes.with_mutex { mut n => n }
+        if sent <= 2 { return .Bytes([0,0,0,4,0,0,0,0,0]) }
+        if id == 1 {
+            if bad.is_empty() { fail .Busy }
+            return .Bytes(bad.clone())
+        }
+        .Bytes([0,0,1,1,4,0,0,0,1,136,0,0,1,0,1,0,0,0,1,42])
+    }
+    fn finish(_id: u64) {}
+    fn abort(_id: u64) {}
+    fn release(_id: u64) {}
+}
+
+test "RFC 9113 section 10.5 concurrent sessions isolate floods and stalled peers" {
+    let a = address.parse("https://local.test:1/")?
+    let b = address.parse("https://local.test:2/")?
+    for kind in [3u8, 4u8, 6u8, 9u8, 255u8] {
+        let bad: Vec<u8> = []
+        if kind == 9 { bad.push_bytes([0,0,1,1,0,0,0,0,1,136]) }
+        for _ in 0..33 {
+            match kind {
+                3 => bad.push_bytes([0,0,4,3,0,0,0,0,1,0,0,0,8])
+                4 => bad.push_bytes([0,0,0,4,0,0,0,0,0])
+                6 => bad.push_bytes([0,0,8,6,0,0,0,0,0,0,0,0,0,0,0,0,0])
+                9 => bad.push_bytes([0,0,0,9,0,0,0,0,1])
+                _ => {}
+            }
+        }
+        provide { std.sys.Clock.Test, SessionPair(bad) } {
+            let one = network.session(a)?
+            defer network.disconnect(move one)
+            let two = network.session(b)?
+            defer network.disconnect(move two)
+            assert network.pump(mut one)?.is_none()
+            assert network.pump(mut two)?.is_none()
+            assert network.submit(mut one, a)? == 1
+            assert network.submit(mut two, b)? == 1
+            if kind == 255 { assert (try network.pump(mut one)) is .Err(.WouldBlock) }
+            else { assert (try network.pump(mut one)) is .Err(.Limit) }
+            let .Some(event) = network.pump(mut two)? else { fail network.Failure.Invalid }
+            let .Ok(response) = event.result else { fail network.Failure.Invalid }
+            assert event.last
+            assert response.body == [42]
+            if kind == 255 {
+                std.sys.Clock.Test.advance(std.time.nanos(5000000000))
+                let .Some(stop) = network.pump(mut one)? else { fail network.Failure.Invalid }
+                assert stop.result is .Err(.Timeout)
+            }
+        }
+    }
+}

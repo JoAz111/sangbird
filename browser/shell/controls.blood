@@ -1,0 +1,64 @@
+/// Small original monochrome marks for the rectangle-only display protocol.
+namespace shell
+
+/// One opaque stroke in window points, always transparent to hit testing.
+priv fn stroke(mut out: Vec<Region>, rect: Rect, color: u32) {
+    assert color <= 0xffffff
+    assert rect.width > 0.0
+    assert rect.height > 0.0
+    out.push(Region { target: .Empty, rect, color: .Some(color), decoration: true })
+}
+
+/// Small bitmap silhouettes keep controls recognizable without a host font dependency.
+priv fn mark(mut out: Vec<Region>, target: HitTarget, rect: Rect, dark: bool) {
+    let pattern: Vec<str> = match target {
+        .SidebarToggle => [
+            "#########", "# #     #", "# #     #", "# #     #",
+            "# #     #", "# #     #", "#########"
+        ]
+        .NavBack => ["   #", "  # ", " #  ", "#   ", " #  ", "  # ", "   #"]
+        .NavForward => ["#   ", " #  ", "  # ", "   #", "  # ", " #  ", "#   "]
+        .NavReload => ["  ### #", " #   ##", "#   ###", "#      ", "#     #", " #   # ", "  ###  "]
+        .NewTabRow => ["   #   ", "   #   ", "   #   ", "#######", "   #   ", "   #   ", "   #   "]
+        .TabClose { item } => {
+            assert item.value > 0
+            ["#   #", " # # ", "  #  ", " # # ", "#   #"]
+        }
+        _ => return
+    }
+    let ink: u32 = if dark { 0xeeeeee } else { 0x333333 }
+    let cx = if target == .NewTabRow { rect.x + 18.0 } else { rect.x + rect.width / 2.0 }
+    let y = rect.y + rect.height / 2.0 - pattern.len().to_f64()
+    assert pattern.len() <= 7
+    for i in 0..pattern.len() {
+        let line = pattern[i]
+        let x = cx - line.len().to_f64()
+        let start: u64 = 0
+        for k in 0..(line.len() + 1) {
+            if k < line.len() && line.byte(k) == '#' { continue }
+            if k > start {
+                let r = box(x + start.to_f64() * 2.0, y + i.to_f64() * 2.0,
+                    (k - start).to_f64() * 2.0, 2.0)
+                stroke(mut out, r, ink)
+            }
+            start = k + 1
+        }
+    }
+}
+
+/// Show the close mark only on a hovered row; the hit area remains stable.
+priv fn close_mark(
+    mut out: Vec<Region>, p: session.Space, row: session.Item, rect: Rect, hover_target: HitTarget
+) {
+    let target = HitTarget.TabClose { item: row.id }
+    let body = HitTarget.TabRow { item: row.id }
+    if hover_target != target && hover_target != body { return }
+    assert row.kind != .Folder
+    assert row.archived == 0
+    if session.keep_pin(p, row, false) {
+        let ink: u32 = if p.theme.dark { 0xeeeeee } else { 0x333333 }
+        stroke(mut out, box(rect.x + 8.0, rect.y + 13.0, 12.0, 2.0), ink)
+    } else {
+        mark(mut out, target, rect, p.theme.dark)
+    }
+}

@@ -1,0 +1,109 @@
+/// Capture census and disjunction paths for forward references and duplicate names.
+namespace regexp
+
+/// Count only parentheses outside character classes, including nested v sets.
+priv fn census(s: [u16], mut p: Parser) {
+    let depth: u64 = 0
+    let skip = false
+    for i in 0..s.len() {
+        if skip {
+            skip = false
+            continue
+        }
+        let c = at(s, i)
+        if c == 92 {
+            skip = true
+            continue
+        }
+        if c == 91 && (depth == 0 || p.out.flags.sets) { depth += 1 }
+        if c == 93 && depth > 0 { depth -= 1 }
+        if depth != 0 || c != 40 { continue }
+        if at(s, i + 1) == 63 {
+            let d = at(s, i + 3)
+            if at(s, i + 2) != 60 || d == 61 || d == 33 { continue }
+            p.named = true
+        }
+        p.total += 1
+    }
+    assert p.total.to_u64() <= s.len()
+    assert !p.named || p.total > 0
+}
+
+/// Inline modifier lists are disjoint, with at most one separator.
+priv fn modes(s: [u16], mut p: Parser) fails { Error } {
+    let seen: u32 = 0
+    let off = false
+    for _ in 0..5 {
+        let c = at(s, p.i)
+        if c == 58 && seen != 0 {
+            p.i += 1
+            return
+        }
+        if c == 45 && !off {
+            p.i += 1
+            off = true
+            continue
+        }
+        let bit = modifier(c)
+        if bit == 0 || bit & seen != 0 { fail Error { at: p.i } }
+        assert bit <= S
+        assert p.i < s.len()
+        seen |= bit
+        if off { p.modes &= 7 ^ bit } else { p.modes |= bit }
+        p.i += 1
+    }
+    fail Error { at: p.i }
+}
+
+/// Paths are unique per alternative. Two groups can coexist unless their first different
+/// path elements denote distinct alternatives of the same disjunction.
+priv fn exclusive(p: Parser, x0: u32, y0: u32) -> bool {
+    let a = x0
+    let b = y0
+    for _ in 0..p.paths.len() {
+        if a == b || a == END || b == END { return false }
+        let x = p.paths[a]
+        let y = p.paths[b]
+        if x.0 == y.0 { return true }
+        if a > b { a = x.1 } else { b = y.1 }
+    }
+    false
+}
+
+/// Open a disjunction, preserving outer modes and the enclosing alternative.
+priv fn open(s: [u16], mut p: Parser, parent: u32) -> Frame fails { Error } {
+    let n = Node { kind: .Group, modes: p.modes }
+    let capture = true
+    if at(s, p.i) == 63 {
+        p.i += 1
+        let c = at(s, p.i)
+        let d = at(s, p.i + 1)
+        capture = false
+        if c == 58 { p.i += 1 }
+        else if c == 61 || c == 33 || (c == 60 && (d == 61 || d == 33)) {
+            n.kind = .Look
+            n.behind = c == 60
+            n.negative = if n.behind { d == 33 } else { c == 33 }
+            p.i += if n.behind { 2 } else { 1 }
+        } else if c == 60 {
+            capture = true
+            let key = group_name(s, mut p.i)?
+            for j in 0..p.groups.len() {
+                if p.out.names[j].0 == key && !exclusive(p, parent, p.groups[j]) {
+                    fail Error { at: p.i }
+                }
+            }
+            p.groups.push(parent)
+            p.out.names.push((key, p.out.captures + 1))
+        } else { modes(s, mut p)? }
+    }
+    if capture {
+        p.out.captures += 1
+        n.value = p.out.captures
+    }
+    assert parent.to_u64() < p.paths.len()
+    assert p.i <= s.len()
+    let branch = p.paths.len().to_u32()
+    p.paths.push((branch, parent))
+    Frame { node: n, branch }
+}

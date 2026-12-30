@@ -1,0 +1,89 @@
+/// Zero is reserved at every wire boundary.
+namespace identity
+
+test "zero never names a tab" {
+    assert TabId.from_raw(0).is_none()
+    assert ProfileId.from_raw(0).is_none()
+    assert WindowId.from_raw(0).is_none()
+    assert SpaceId.from_raw(0).is_none()
+    assert ItemId.from_raw(0).is_none()
+    assert FrameId.from_raw(0).is_none()
+    assert DocumentId.from_raw(0).is_none()
+    assert NavigationId.from_raw(0).is_none()
+    assert RequestId.from_raw(0).is_none()
+    assert SurfaceId.from_raw(0).is_none()
+    assert OriginId.from_raw(0).is_none()
+    let id = TabId.from_raw(std.u64.MAX) ?? fail Exhausted {}
+    assert id.raw() == std.u64.MAX
+}
+
+test "counter permanently exhausts after the final generation" {
+    let counter = Counter { last: std.u64.MAX - 1 }
+    defer Counter.close(move counter)
+    assert counter.next()? == std.u64.MAX
+    assert (try counter.next()) is .Err(Exhausted {})
+    assert (try counter.next()) is .Err(Exhausted {})
+}
+
+test "equal slot keys from different owners cannot read or remove" {
+    let owners = Counter.new()
+    defer Counter.close(move owners)
+    let a = OwnedTable.new<u64>(mut owners, 1)?
+    let b = OwnedTable.new<u64>(mut owners, 1)?
+    let first = a.insert(17)?
+    let other = b.insert(42)?
+    assert first.key.raw() == other.key.raw()
+    assert first.owner != other.owner
+    assert b.get(first).is_none()
+    assert a.get(other).is_none()
+    assert b.remove(first).is_none()
+    assert a.remove(other).is_none()
+    let value = b.get(other) ?? fail Exhausted {}
+    assert value == 42
+    assert (try a.insert(23)) is .Err(Full { entries_max: 1 })
+    assert a.remove(first) == .Some(17)
+    let replacement = a.insert(29)?
+    assert a.get(first).is_none()
+    assert a.remove(first).is_none()
+    assert a.remove(replacement) == .Some(29)
+    assert b.remove(other) == .Some(42)
+}
+
+test "zero capacity and unrepresentable slot limits fail explicitly" {
+    let owners = Counter.new()
+    defer Counter.close(move owners)
+    let empty = OwnedTable.new<str>(mut owners, 0)?
+    assert (try empty.insert("value")) is .Err(Full { entries_max: 0 })
+    assert (try OwnedTable.new<str>(mut owners, std.u64.MAX)) is .Err(Exhausted {})
+}
+
+test "wire order, exact limits and every truncation boundary" {
+    let frame = Frame { kind: 0x1234, payload: [0, 255, 8] }
+    let bytes: Vec<u8> = [0xb1, 1, 0x12, 0x34, 0, 0, 0, 3, 0, 255, 8]
+    assert encode(frame, 3)? == bytes
+    assert decode(bytes, 3)? == frame
+    assert (try encode(frame, 2)) is .Err(WireError.Limit)
+    assert (try decode(bytes, 2)) is .Err(WireError.Limit)
+    for i in 0..bytes.len() {
+        assert (try decode(bytes[0..i], 3)) is .Err(WireError.Truncated)
+    }
+    bytes.push(0)
+    assert (try decode(bytes, 3)) is .Err(WireError.Trailing)
+}
+
+test "wire rejects invalid headers before allocating" {
+    let frame = Frame { kind: 1, payload: [] }
+    let bytes = encode(frame, 0)?
+    assert decode(bytes, 0)? == frame
+    bytes[0] = 0
+    assert (try decode(bytes, 0)) is .Err(WireError.Magic)
+    bytes[0] = 0xb1
+    bytes[1] = 2
+    assert (try decode(bytes, 0)) is .Err(WireError.Version)
+    bytes[1] = 1
+    bytes[3] = 0
+    assert (try decode(bytes, 0)) is .Err(WireError.Kind)
+    bytes[3] = 1
+    bytes.put_u32_be(4, std.u32.MAX)
+    assert (try decode(bytes, 128)) is .Err(WireError.Limit)
+}

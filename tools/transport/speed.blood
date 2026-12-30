@@ -1,0 +1,69 @@
+/// Compare equal TLS responses on a single independent Node server, no response timer.
+namespace transport_tests
+
+/// Keep up to 64 requests in flight and discard verified pieces immediately.
+priv fn transfer(base: str, path: str, count: u64, size: u64)
+    needs { transport.Backend, std.sys.Clock, std.sys.Stdio } fails { transport.Failure } {
+    let url = address.parse("$base/$path") ?? fail .Invalid
+    let limits = network.Limits { stream_bytes: .None, buffer_bytes: 16384 }
+    let p = network.client(limits, network.Timeouts {}) ?? fail .Io
+    defer network.shutdown(move p)
+    let offsets = Vec.filled<u64>(count, 0)
+    let done: u64 = 0
+    let submitted: u64 = 0
+    let start = std.sys.Clock.now()
+    for _ in 0..1000000 {
+        if std.sys.Clock.now().saturating_sub(start) > 60000000000 { fail .Timeout }
+        for _ in 0..64 {
+            if submitted == count || submitted-done >= 64 { break }
+            let _ = network.enqueue(mut p, url, .Document) ?? fail .Io
+            submitted += 1
+        }
+        let event = network.step(mut p) ?? {
+            transport.Backend.wait(100000)
+            continue
+        }
+        if event.result is .Err(e) {
+            std.sys.Stdio.eprintln("$path job=${event.id} failure=$e done=$done")
+            fail .Io
+        }
+        let .Ok(r) = event.result else { fail .Io }
+        if r.status != 200 || r.body.len() > 16384 { fail .Invalid }
+        for b in r.body { if b != 65 { fail .Invalid } }
+        offsets[event.id-1] += r.body.len()
+        if event.last {
+            if offsets[event.id-1] != size { fail .Truncated }
+            done += 1
+            if done == count { return }
+        } else if !network.resume(mut p, event.id) { fail .Io }
+    }
+    fail .Timeout
+}
+
+/// Pin curl to the same numeric loopback listener, generated CA and negotiated protocol.
+priv fn speeds(root: str, port: u16, label: str)
+    needs { transport.Backend, std.sys.Clock, std.sys.Process, std.sys.Stdio,
+        transport_macos.Native }
+    fails { transport.Failure, std.sys.IoError } {
+    let base = "https://local.test:$port"
+    for path in ["large","small"] {
+        let start = std.sys.Clock.now()
+        if path == "large" { transfer(base, path, 1, 100000000)? }
+        else { transfer(base, path, 10000, 32)? }
+        let ms = std.sys.Clock.now().saturating_sub(start)/1000000
+        let peak = (std.perf.peak_rss_bytes() ?? fail transport.Failure.Io)/1024
+        std.sys.Stdio.eprintln("$label $path ms=$ms peak_kib=$peak")
+        if peak > 98304 { fail transport.Failure.Limit }
+        drain()?
+    }
+    let cmd = std.sys.command("/usr/bin/curl")
+    cmd.cwd = root.clone()
+    cmd.timeout_ns = 30000000000
+    let proto = if label == "h2" { "--http2" } else { "--http1.1" }
+    cmd.args = ["-q", "--noproxy", "*", "--resolve", "local.test:$port:127.0.0.1",
+        "--cacert", "root.pem", proto, "-fsS", "-o", "/dev/null", "-w",
+        "%{http_version} bytes=%{size_download} B/s=%{speed_download}", "$base/large"]
+    let result = std.sys.Process.run_status(cmd)?
+    std.sys.Stdio.eprintln("curl ${result.stdout} ${result.stderr}")
+    if result.status != (.Code { code: 0 }) { fail transport.Failure.Io }
+}

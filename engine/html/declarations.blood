@@ -1,0 +1,264 @@
+/// HTML §13.2.5 markup declarations and §13.2.6 comment and doctype placement.
+namespace web_html
+
+/// Comments and processing instructions share the same insertion point.
+priv fn leaf_parent(p: Parser) -> Option<u64> {
+    if p.mode == .AfterBody {
+        assert !p.open.is_empty()
+        return .Some(p.open[0])
+    }
+    if p.mode == .AfterAfterBody || p.mode == .AfterAfterFrameset { return .None }
+    assert p.open.len() <= DEPTH_MAX
+    parent(p)
+}
+
+/// HTML dfb63a41 source:147849–147995. Both bogus comments and instructions stop at '>'.
+/// Delay classification until that delimiter; at EOF only the bogus comment survives.
+priv fn instruction(mut p: Parser, mut doc: dom.Document, eof: bool) fails { dom.Invalid } {
+    assert p.state == .Instruction
+    assert p.comment_bytes.byte(0) == '?'
+    let s = std.text.from_utf8_lossy(p.comment_bytes.view_of())
+    let i: u64 = 1
+    // Ends: each accepted target byte is ASCII.
+    while i < s.len() {
+        let b = s.byte(i)
+        if b != '_' && !std.text.is_ascii_alpha(b) &&
+            !(i > 1 && (b == '-' || std.text.is_ascii_alnum(b))) { break }
+        i += 1
+    }
+    let name = s[1..i].clone()
+    let invalid = i < s.len() && !space(s.byte(i)) && s.byte(i) != '?'
+    let reserved = (i < s.len() || !eof) &&
+        among(std.text.ascii_lower_str(name), "xml xml-stylesheet")
+    if invalid || reserved || (name.is_empty() && (!eof || s.len() > 1)) {
+        p.state = .BogusComment
+        end_comment(mut p)
+        publish(mut p, mut doc, false, false)?
+        return
+    }
+    p.state = .Data
+    p.comment_bytes.clear()
+    if eof { return }
+    // Ends: skip only the ASCII space prefix of the data.
+    while i < s.len() && space(s.byte(i)) { i += 1 }
+    let end = s.len()
+    if i < end && s.ends_with("?") { end -= 1 }
+    let owner = destination(doc, leaf_parent(p))
+    let _ = dom.instruction(mut doc, owner, name, s[i..end].clone())?
+}
+
+/// Only the initial mode admits a doctype. Comments outside html belong to the document.
+priv fn publish(mut p: Parser, mut doc: dom.Document, was_doctype: bool, initial: bool)
+    fails { dom.Invalid } {
+    assert p.state == .Data
+    if was_doctype {
+        if !initial { return }
+        assert p.mode == .BeforeHtml
+        doc.quirks = p.quirks
+        let _ = dom.insert(mut doc, .None, "#doctype", p.doctype.name)?
+        doc.public_id = (p.doctype.public_id ?? "").clone()
+        doc.system_id = (p.doctype.system_id ?? "").clone()
+        return
+    }
+    let owner = destination(doc, leaf_parent(p))
+    let _ = dom.insert(mut doc, owner, "#comment", p.last_comment ?? "")?
+}
+
+pub struct DoctypeToken {
+    pub name: str = ""
+    pub public_id: Option<str> = .None
+    pub system_id: Option<str> = .None
+    pub force_quirks: bool = false
+}
+
+/// Compare ASCII-insensitively while retaining identifier spelling on the token.
+priv fn compatibility(t: DoctypeToken) -> dom.QuirksMode {
+    if t.force_quirks || t.name != "html" { return .Quirks }
+    let a = std.text.ascii_lower_str(t.public_id ?? "")
+    let b = std.text.ascii_lower_str(t.system_id ?? "")
+    if a == "html" || a == "-//w3o//dtd w3 html strict 3.0//en//" ||
+        a == "-/w3c/dtd html 4.0 transitional/en" ||
+        b == "http://www.ibm.com/data/dtd/v11/ibmxhtml1-transitional.dtd" { return .Quirks }
+    for prefix in LEGACY {
+        if a.starts_with(prefix) { return .Quirks }
+    }
+    if a.starts_with("-//w3c//dtd html 4.01 frameset//") ||
+        a.starts_with("-//w3c//dtd html 4.01 transitional//") {
+        if b.is_empty() { return .Quirks }
+        return .LimitedQuirks
+    }
+    if a.starts_with("-//w3c//dtd xhtml 1.0 frameset//") ||
+        a.starts_with("-//w3c//dtd xhtml 1.0 transitional//") { return .LimitedQuirks }
+    .NoQuirks
+}
+
+/// Distinguish a complete DOCTYPE keyword from a truncated declaration at EOF.
+priv fn doctype_state(s: State) -> bool {
+    s == .Doctype || s == .BeforeDoctypeName || s == .DoctypeName ||
+        s == .AfterDoctypeName || s == .BogusDoctype || s == .Keyword ||
+        s == .BeforePublic || s == .PublicIdentifier || s == .AfterPublic ||
+        s == .BeforeSystem || s == .SystemIdentifier || s == .AfterSystem
+}
+
+/// Publish only the first initial doctype, including unfinished identifiers at EOF.
+priv fn end_doctype(mut p: Parser, eof: bool) {
+    assert doctype_state(p.state)
+    let s = p.state
+    p.state = .Data
+    if p.mode != .Initial { return }
+    assert p.open.is_empty()
+    if s == .DoctypeName { p.doctype.name = decoded(p.token.name) }
+    if s == .PublicIdentifier { p.doctype.public_id = .Some(decoded(p.token.value)) }
+    if s == .SystemIdentifier { p.doctype.system_id = .Some(decoded(p.token.value)) }
+    if s != .BogusDoctype {
+        p.doctype.force_quirks = eof || p.doctype.name.is_empty() ||
+            (s != .DoctypeName && s != .AfterDoctypeName && s != .AfterPublic && s != .AfterSystem)
+    }
+    p.quirks = compatibility(p.doctype)
+    p.mode = .BeforeHtml
+}
+
+/// A greater-than abruptly ends even a quoted doctype identifier.
+priv fn doctype_byte(mut p: Parser, b: u8) {
+    assert doctype_state(p.state)
+    assert p.bytes >= p.start
+    if b == '>' {
+        end_doctype(mut p, false)
+        return
+    }
+    if p.state == .BogusDoctype { return }
+    if p.state == .Doctype { p.state = .BeforeDoctypeName }
+    if p.state == .BeforeDoctypeName {
+        if space(b) { return }
+        p.state = .DoctypeName
+    }
+    if p.state == .DoctypeName {
+        if !space(b) {
+            p.token.name.push_byte(std.text.ascii_lower(b))
+            return
+        }
+        if p.mode == .Initial { p.doctype.name = decoded(p.token.name) }
+        p.state = .AfterDoctypeName
+        return
+    }
+    if p.state == .PublicIdentifier || p.state == .SystemIdentifier {
+        if b != p.quote {
+            p.token.value.push_byte(b)
+            return
+        }
+        if p.state == .PublicIdentifier {
+            if p.mode == .Initial { p.doctype.public_id = .Some(decoded(p.token.value)) }
+            p.state = .AfterPublic
+        } else {
+            if p.mode == .Initial { p.doctype.system_id = .Some(decoded(p.token.value)) }
+            p.state = .AfterSystem
+        }
+        p.token.value.clear()
+        return
+    }
+    if space(b) && p.state != .Keyword { return }
+    if p.state == .AfterDoctypeName {
+        p.probe = ""
+        p.state = .Keyword
+    }
+    if p.state == .Keyword && std.text.is_ascii_alpha(b) {
+        p.probe.push_byte(std.text.ascii_lower(b))
+        if p.probe == "public" {
+            p.state = .BeforePublic
+            return
+        }
+        if p.probe == "system" {
+            p.state = .BeforeSystem
+            return
+        }
+        if "public".starts_with(p.probe) || "system".starts_with(p.probe) { return }
+    } else if b == '"' || b == '\'' {
+        p.quote = b
+        if p.state == .BeforePublic {
+            p.state = .PublicIdentifier
+            return
+        }
+        if p.state == .BeforeSystem || p.state == .AfterPublic {
+            p.state = .SystemIdentifier
+            return
+        }
+    }
+    if p.mode == .Initial { p.doctype.force_quirks = p.state != .AfterSystem }
+    p.state = .BogusDoctype
+}
+
+/// Exclude pending delimiter bytes. Retain one token for consumers until DOM supports comments.
+priv fn end_comment(mut p: Parser) {
+    let s = p.state
+    let suffix: u64 = 0
+    if s == .CommentStartDash || s == .CommentEndDash { suffix = 1 }
+    if s == .CommentEnd { suffix = 2 }
+    if s == .CommentEndBang { suffix = 3 }
+    assert p.comment_bytes.len() >= suffix
+    assert p.comment_bytes.len() <= COMMENT_BYTES_MAX
+    let keep = p.comment_bytes.len() - suffix
+    p.comment_bytes.truncate(keep)
+    p.last_comment = .Some(decoded(p.comment_bytes))
+    p.comment_bytes.clear()
+    p.state = .Data
+}
+
+/// Detect normal, abrupt and bogus terminations without treating embedded tags as markup.
+priv fn comment(mut p: Parser, b: u8) {
+    let s = p.state
+    assert !doctype_state(s)
+    assert p.mode != .Text
+    if s == .BogusComment {
+        if b == '>' { end_comment(mut p) }
+        else { p.comment_bytes.push_byte(b) }
+        return
+    }
+    if b == '>' && (s == .CommentStart || s == .CommentStartDash ||
+        s == .CommentEnd || s == .CommentEndBang) {
+        end_comment(mut p)
+        return
+    }
+    p.comment_bytes.push_byte(b)
+    if b == '-' {
+        if s == .CommentStart { p.state = .CommentStartDash }
+        else if s == .CommentStartDash || s == .CommentEndDash || s == .CommentEnd {
+            p.state = .CommentEnd
+        } else { p.state = .CommentEndDash }
+    } else if b == '!' && s == .CommentEnd { p.state = .CommentEndBang }
+    else if b == '<' { p.state = .CommentLessThan }
+    else { p.state = .Comment }
+}
+
+/// Incremental keyword recognition makes short declarations bogus comments at EOF.
+priv fn declaration(mut p: Parser, b: u8) fails { Invalid } {
+    assert p.start <= p.bytes
+    assert p.mode != .Text
+    let count = p.bytes - p.start
+    if doctype_state(p.state) {
+        if count > TAG_BYTES_MAX { fail Invalid { reason: "doctype bytes" } }
+        doctype_byte(mut p, b)
+        return
+    }
+    if count > COMMENT_BYTES_MAX { fail Invalid { reason: "comment bytes" } }
+    if p.state == .MarkupDeclarationOpen {
+        if b == '-' || std.text.is_ascii_alpha(b) {
+            p.probe.push_byte(std.text.ascii_lower(b))
+            if p.probe == "--" {
+                p.comment_bytes.clear()
+                p.state = .CommentStart
+                return
+            }
+            if p.probe == "doctype" {
+                p.token = Tag {}
+                p.state = .Doctype
+                return
+            }
+            if p.probe == "-" || "doctype".starts_with(p.probe) {
+                p.comment_bytes.push_byte(b)
+                return
+            }
+        }
+        p.state = .BogusComment
+    }
+    comment(mut p, b)
+}

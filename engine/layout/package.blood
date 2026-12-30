@@ -1,0 +1,12 @@
+/// Block geometry from document order and computed styles.
+Package {
+    name: "layout"
+    version: "0.0.1"
+    caps: []
+    deps: [
+        Dep { name: "dom", caps: [] }
+        Dep { name: "fonts", caps: [] }
+        Dep { name: "style", caps: [] }
+        Dep { name: "web_text", caps: [] }
+    ]
+}

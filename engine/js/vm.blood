@@ -1,0 +1,389 @@
+/// Metered dispatch with explicit returns, host suspensions and resumable instruction slices.
+namespace js
+
+pub enum CallKind { Method, Get, Set { result: Value } }
+pub struct Call {
+    pub receiver: Value
+    pub name: str
+    pub args: Vec<Value>
+    pub kind: CallKind = .Method
+}
+pub enum Stop { Yield, Done, Request { call: Call } }
+
+priv fn truthy(value: Value) -> bool {
+    match value {
+        .Undefined => false
+        .Null => false
+        .Boolean { value: b } => b
+        .Number { value: n } => n != 0.0 && !n.is_nan()
+        .Text { units } => !units.is_empty()
+        _ => true
+    }
+}
+
+/// Only primitive conversions that cannot re-enter JS are supported.
+pub fn stringify(value: Value) -> Vec<u16> fails { Fault } {
+    if value is .Text { units } {
+        if units.len() > STRING_UNITS_MAX { fail Fault { reason: "string units" } }
+        return units.clone()
+    }
+    let text = match value {
+        .Null => "null"
+        .Undefined => "undefined"
+        .Number { value: n } => decimal(n)
+        .Boolean { value: b } => if b { "true" } else { "false" }
+        _ => fail Fault { reason: "object conversion" }
+    }
+    assert !text.is_empty()
+    assert text.len() <= 25
+    std.utf16.utf8_to_utf16(text)
+}
+
+/// Addition concatenates after primitive conversion; comparisons preserve operand order.
+priv fn binary(left: Value, right: Value, operator: Binary) -> Value fails { Fault } {
+    assert operator != .In
+    assert operator != .Instance
+    let strict = operator == .Strict || operator == .NotStrict
+    if strict || operator == .Equal || operator == .Unequal {
+        let negate = operator == .NotStrict || operator == .Unequal
+        return .Boolean { value: equal(left, right, strict) != negate }
+    }
+    if operator == .Lt || operator == .Gt || operator == .Le || operator == .Ge {
+        return .Boolean { value: compare(left, right, operator) }
+    }
+    if operator == .Add && (left is .Text { .. } || right is .Text { .. }) {
+        let units = stringify(left)?
+        let suffix = stringify(right)?
+        if units.len() + suffix.len() > STRING_UNITS_MAX { fail Fault { reason: "string units" } }
+        units.append_move(suffix)
+        assert units.len() <= STRING_UNITS_MAX
+        return .Text { units }
+    }
+    .Number { value: arithmetic(number(left), number(right), operator) }
+}
+
+/// Return the result of a suspended operation once, to the waiting frame.
+pub fn resume(mut vm: Realm, value: Value) fails { Fault } {
+    if !vm.waiting { fail Fault { reason: "no pending host call" } }
+    assert !vm.frames.is_empty()
+    assert vm.stack.len() < FRAMES_MAX * (STACK_MAX + FRAMES_MAX)
+    push_value(mut vm, value)?
+    vm.waiting = false
+}
+
+/// Detach arguments before handing control to the host or creating another activation.
+priv fn call_site(mut vm: Realm, method: bool, count: u64, construct: bool)
+    -> Option<Call> fails { Fault } {
+    assert count <= ARGS_MAX
+    assert vm.stack.len() > count
+    let start = vm.stack.len() - count
+    if !method && !construct && direct_call(mut vm, start, count)? { return .None }
+    let slots = vm.stack.slice(start, vm.stack.len())
+    vm.stack.truncate(start)
+    let fn_value = pop_value(mut vm)?
+    let target = Stored.Undefined
+    if method { target = vm.stack.pop() ?? fail Fault { reason: "receiver" } }
+    if fn_value is .Builtin { name } {
+        if name == "Function.call" || name == "Function.apply" {
+            let apply = name == "Function.apply"
+            fn_value = unpack(vm, target)
+            target = slots.get(0) ?? .Undefined
+            if apply {
+                let list = unpack(vm, slots.get(1) ?? Stored.Undefined)
+                let size = uint32(number(get(vm, list, "length")))
+                if size > ARGS_MAX { fail Fault { reason: "arguments" } }
+                slots = []
+                for i in 0..size { slots.push(read_slot(mut vm, list, "$i")?) }
+            } else if !slots.is_empty() { slots = slots.slice(1, slots.len()) }
+        }
+    }
+    if !(fn_value is .Native { .. }) && !(fn_value is .Builtin { .. }) {
+        guest_call(mut vm, fn_value, slots, target, construct)?
+        return .None
+    }
+    let receiver = unpack(vm, target)
+    let args = [unpack(vm, s) for s in slots]
+    if fn_value is .Native { name } { return .Some(Call { receiver, name: name.clone(), args }) }
+    if fn_value is .Builtin { name } {
+        if builtin_error(vm, name, receiver, args, construct) is .Some(reason) {
+            raise(mut vm, reason)?
+            return .None
+        }
+        if name == "Array.toString" || name == "Array.join" {
+            let sep = if name == "Array.join" { args.get(0) ?? Value.Undefined }
+                else { Value.Undefined }
+            begin_join(mut vm, receiver, sep, .None)?
+            return .None
+        }
+        if name == "Array.map" || name == "Array.filter" || name == "Array.reduce" ||
+            name == "Array.forEach" {
+            iterate(mut vm, name, receiver, args)?
+            return .None
+        }
+        let result = builtin(mut vm, name, receiver, args)?
+        if construct && !object_like(result) { result = boxed_value(mut vm, result)? }
+        push_value(mut vm, result)?
+    }
+    .None
+}
+
+/// Distinguish missing names from uninitialized lexical bindings, even for typeof.
+priv fn load(mut vm: Realm, name: str, inspect: bool) fails { Fault } {
+    let top = vm.frames.len() - 1
+    let scope = vm.frames[top].scope
+    assert !name.is_empty()
+    assert locate(vm, scope).is_some()
+    let value = Stored.Undefined
+    if resolve(vm, scope, name) is .Some((owner, i)) {
+        if !vm.heap.values_view()[owner].names[i].initialized {
+            raise(mut vm, "ReferenceError")?
+            return
+        }
+        if !inspect && append_literal(mut vm, owner, i, name)? { return }
+        value = vm.heap.values_view()[owner].names[i].value
+        if !inspect { share(mut vm, value) }
+    } else if !inspect {
+        raise(mut vm, "ReferenceError")?
+        return
+    }
+    if inspect { push_value(mut vm, unary(unpack(vm, value), .Type))? }
+    else { vm.stack.push(value) }
+}
+
+/// Lexical initialization may write once before a constant becomes read-only.
+priv fn store(mut vm: Realm, name: str, init: bool) fails { Fault } {
+    let top = vm.frames.len() - 1
+    let scope = vm.frames[top].scope
+    assert vm.stack.len() > vm.frames[top].base
+    let value = vm.stack.pop() ?? fail Fault { reason: "store operand" }
+    if resolve(vm, scope, name) is .Some((owner, i)) {
+        let binding = vm.heap.values_view()[owner].names[i]
+        if !init && !binding.initialized {
+            raise(mut vm, "ReferenceError")?
+            return
+        }
+        if !init && !binding.writable {
+            raise(mut vm, "TypeError")?
+            return
+        }
+        assert binding.name == name
+        share(mut vm, value)
+        let cells = vm.heap.values_mut()
+        cells[owner].names[i].value = value
+        cells[owner].names[i].initialized = true
+    } else {
+        let root = vm.root
+        bind_slot(mut vm, root, name, value, true)?
+    }
+}
+
+/// A member reference carries base and computed key until the last operation using either.
+priv fn member(mut vm: Realm, op: Op) -> Option<Call> fails { Fault } {
+    let value = Value.Undefined
+    let result = Value.Undefined
+    if op is .Set { post } {
+        value = pop_value(mut vm)?
+        result = if post { pop_value(mut vm)? } else { value.clone() }
+    }
+    assert vm.stack.len() >= 2
+    let key_value = pop_value(mut vm)?
+    let base = pop_value(mut vm)?
+    if base is .Null || base is .Undefined {
+        raise(mut vm, "TypeError")?
+        return .None
+    }
+    let key = property_key(key_value)?
+    if op is .Read { keep } {
+        assert keep <= 2
+        if base is .Host { .. } && keep != 1 && property(vm, base, key, true).is_none() {
+            if keep == 2 {
+                push_value(mut vm, base)?
+                push_value(mut vm, key_value)?
+            }
+            return .Some(Call { receiver: base, name: key, args: [], kind: .Get })
+        }
+        let stored = read_slot(mut vm, base, key)?
+        if keep > 0 { push_value(mut vm, base)? }
+        if keep == 2 { push_value(mut vm, key_value)? }
+        vm.stack.push(stored)
+        return .None
+    } else if op is .Delete { result = .Boolean { value: erase(mut vm, base, key)? } }
+    else {
+        if base is .Host { .. } && property(vm, base, key, true).is_none() {
+            return .Some(Call { receiver: base, name: key, args: [value], kind: .Set { result } })
+        }
+        if key == "length" && is_array(vm, base) &&
+            uint32(number(value)).to_f64() != number(value) {
+            raise(mut vm, "RangeError")?
+            return .None
+        }
+        put(mut vm, base, key, value)?
+    }
+    push_value(mut vm, result)?
+    .None
+}
+
+/// All language transfers share a completion path; only normal branches bypass unwinding.
+priv fn dispatch_flow(mut vm: Realm, op: Op) fails { Fault } {
+    let top = vm.frames.len() - 1
+    let scope = vm.frames[top].scope
+    let invalid = Fault { reason: "operand stack" }
+    assert vm.frames[top].pc > 0
+    assert vm.frames[top].base <= vm.stack.len()
+    match op {
+        .Branch { target } => {
+            let condition = vm.stack.pop() ?? fail invalid
+            if !slot_truth(vm, condition) { vm.frames[top].pc = target }
+        }
+        .Short { operator, target } => {
+            let v = vm.stack.pop() ?? fail invalid
+            let skip = if operator == "??" { !(v is .Undefined) && !(v is .Null) }
+                else { slot_truth(vm, v) == (operator == "||") }
+            if skip {
+                vm.stack.push(v)
+                vm.frames[top].pc = target
+            }
+        }
+        .Jump { target } => { vm.frames[top].pc = target }
+        .Transfer { target, levels } => complete(mut vm, .Transfer { target, levels })?
+        .Enter { block } => {
+            let next = allocate(mut vm, Cell { parent: .Some(scope) })?
+            vm.frames[top].scope = next
+            vm.frames[top].levels += 1
+            let body = vm.frames[top].body
+            lexical(mut vm, next, body, block)?
+        }
+        .Leave => {
+            let levels = vm.frames[top].levels
+            assert levels > 0
+            unwind(mut vm, levels - 1)?
+        }
+        .Renew => {
+            let i = slot(vm, scope)?
+            let cell = vm.heap.values_view()[i].clone()
+            assert cell.parent.is_some()
+            assert vm.frames[top].levels > 0
+            for entry in cell.names { share(mut vm, entry.value) }
+            let next = allocate(mut vm, cell)?
+            vm.frames[top].scope = next
+        }
+        .Catch { name } => {
+            let value = vm.exception.clone()
+            vm.exception = .Undefined
+            if !name.is_empty() { bind(mut vm, scope, name, value, true)? }
+        }
+        .Finally => {
+            let n = vm.frames[top].pending.len()
+            if n > 0 && vm.frames[top].pending[n - 1].end == vm.frames[top].pc {
+                let saved = vm.frames[top].pending.pop() ?? fail invalid
+                complete(mut vm, saved.completion)?
+            }
+        }
+        .Throw => {
+            let value = pop_value(mut vm)?
+            complete(mut vm, .Throw { value })?
+        }
+        .Return => {
+            let value = vm.stack.pop() ?? fail invalid
+            complete(mut vm, .Return { value })?
+        }
+        _ => fail invalid
+    }
+}
+
+/// Values crossing the operand stack are owned, so collection cannot invalidate a borrow.
+priv fn step(mut vm: Realm, op: Op) -> Option<Call> fails { Fault } {
+    let top = vm.frames.len() - 1
+    let scope = vm.frames[top].scope
+    let invalid = Fault { reason: "operand stack" }
+    assert vm.frames[top].base <= vm.stack.len()
+    assert vm.stack.len() - vm.frames[top].base <= STACK_MAX + 1
+    if vm.frames[top].converting.is_none() && !vm.frames[top].replay {
+        vm.frames[top].pc += 1
+    }
+    vm.frames[top].replay = false
+    if prepare(mut vm, op)? { return .None }
+    match op {
+        .Constant { index } => {
+            let body = vm.frames[top].body
+            vm.stack.push(vm.code[body].constants[index])
+        }
+        .Parameter { index, write } => parameter(mut vm, index, write)?
+        .Load { name } => load(mut vm, name, false)?
+        .TypeOf { name } => load(mut vm, name, true)?
+        .Store { name } => store(mut vm, name, false)?
+        .Initialize { name } => store(mut vm, name, true)?
+        .Read { .. } | .Set { .. } | .Delete => return member(mut vm, op)?
+        .Dup => {
+            let value = vm.stack[vm.stack.len() - 1]
+            vm.stack.push(value)
+        }
+        .Create { array } => {
+            let value = create(mut vm, array)?
+            push_value(mut vm, value)?
+        }
+        .Closure { body } => {
+            let value = closure(mut vm, body, scope)?
+            push_value(mut vm, value)?
+        }
+        .Unary { operator } => {
+            let value = pop_value(mut vm)?
+            push_value(mut vm, unary(value, operator))?
+        }
+        .Binary { operator } => {
+            if numeric_pair(mut vm, operator) { return .None }
+            let right = pop_value(mut vm)?
+            let left = pop_value(mut vm)?
+            if operator == .In || operator == .Instance {
+                membership(mut vm, left, right, operator)?
+                return .None
+            }
+            let value = binary(left, right, operator)?
+            push_value(mut vm, value)?
+        }
+        .Call { method, count, construct } => return call_site(mut vm, method, count, construct)?
+        .Drop => { let _ = vm.stack.pop() ?? fail invalid }
+        _ => dispatch_flow(mut vm, op)?
+    }
+    .None
+}
+
+/// A yield keeps the task's instruction credit. It also marks a safe point for collection.
+pub fn run(mut vm: Realm, slice: u64) -> Stop fails { Fault } {
+    if vm.waiting || vm.frames.is_empty() || slice == 0 { fail Fault { reason: "not runnable" } }
+    if vm.bytes > HEAP_BYTES_MAX { fail Fault { reason: "heap capacity" } }
+    let start_steps = vm.steps
+    for _ in 0..slice {
+        if vm.steps - start_steps >= slice { return .Yield }
+        if vm.steps == vm.task_limit { fail Fault { reason: "instruction count" } }
+        vm.steps += 1
+        assert vm.frames.len() <= FRAMES_MAX
+        let top = vm.frames.len() - 1
+        if !vm.frames[top].joins.is_empty() {
+            join_step(mut vm)?
+            continue
+        }
+        if vm.frames[top].iteration.is_some() {
+            iterate_step(mut vm)?
+            continue
+        }
+        let body = vm.frames[top].body
+        let pc = vm.frames[top].pc
+        if vm.frames[top].converting.is_some() || vm.frames[top].replay { pc -= 1 }
+        assert body < vm.code.len()
+        assert pc < vm.code[body].ops.len()
+        let op = vm.code[body].ops[pc].clone()
+        if pc < FEEDBACK_MAX { observe(mut vm, body, pc, op) }
+        if step(mut vm, op)? is .Some(call) {
+            vm.waiting = true
+            return .Request { call: call.clone() }
+        }
+        if vm.waiting || (!vm.frames.is_empty() && pressed(vm)) { return .Yield }
+        if vm.frames.is_empty() {
+            assert vm.stack.is_empty()
+            assert vm.exception is .Undefined
+            return .Done
+        }
+    }
+    .Yield
+}

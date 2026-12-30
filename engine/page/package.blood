@@ -1,0 +1,19 @@
+/// Page ownership, script scheduling and final rendering.
+Package {
+    name: "page"
+    version: "0.0.1"
+    caps: []
+    deps: [
+        Dep { name: "bindings", caps: [] }
+        Dep { name: "css", caps: [] }
+        Dep { name: "display", caps: [] }
+        Dep { name: "dom", caps: [] }
+        Dep { name: "fonts", caps: [] }
+        Dep { name: "js", caps: [] }
+        Dep { name: "layout", caps: [] }
+        Dep { name: "paint", caps: [] }
+        Dep { name: "resources", caps: [] }
+        Dep { name: "style", caps: [] }
+        Dep { name: "web_html", caps: [] }
+    ]
+}

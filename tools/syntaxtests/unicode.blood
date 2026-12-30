@@ -1,0 +1,32 @@
+/// Convert the pinned Unicode 18 DerivedCoreProperties intervals to binary-search tables.
+namespace syntaxtests
+
+priv fn intervals(data: str, prop: str, name: str) -> str {
+    let body = ""
+    let size: u64 = 0
+    for line in data.lines() {
+        let pair = line.splitn("#", 2)[0].splitn(";", 2)
+        if pair.len() != 2 || pair[1].trim() != prop { continue }
+        let bounds = pair[0].trim().split("..")
+        if size % 8 == 0 { body.push("\n    ") }
+        body.push("0x${bounds[0]},0x${bounds[bounds.len() - 1]},")
+        size += 2
+    }
+    assert size > 1000
+    let intro = "/// Unicode 18 $prop. See engine/syntax/UNICODE.md for the Unicode License V3."
+    "$intro\nnamespace regexp\n\npriv const $name: [u32; $size] = [$body\n]\n"
+}
+
+priv fn generate(path: str) -> u8 needs { std.sys.Fs } {
+    try {
+        let data = std.sys.Fs.read_text(path)?
+        let start = intervals(data, "ID_Start", "STARTS")
+        let part = intervals(data, "ID_Continue", "PARTS")
+        std.sys.write_text("engine/regexp/start.blood", start)?
+        std.sys.write_text("engine/regexp/part.blood", part)?
+    } catch {
+        std.sys.IoError { .. } => return 2
+        std.Malformed { .. } => return 2
+    }
+    0
+}

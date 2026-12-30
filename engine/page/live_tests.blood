@@ -1,0 +1,117 @@
+/// WPT dom/events and dom/nodes probes at 268d47fe, exercised through real guest scripts.
+namespace page
+
+test "nested dispatch preserves synchronous order and defers outer script microtasks" {
+    let s = "<body><div id=x></div><script>var x=document.getElementById('x'),log='';"
+    s.push("var p=x.parentNode;function mark(c){log+=c}")
+    s.push("p.addEventListener('a',function(e){mark(e.eventPhase)},true);")
+    s.push("x.addEventListener('a',function(e){if(this===e.currentTarget && e.target===x)")
+    s.push("mark(e.type+e.eventPhase);queueMicrotask(()=>mark('m'));")
+    s.push("if(!p.dispatchEvent(new Event('b',{cancelable:true})))mark('r');mark('z')});")
+    s.push("p.addEventListener('b',function(e){mark('b');e.preventDefault();")
+    s.push("if(e.defaultPrevented)mark('!');queueMicrotask(()=>mark('n'))});")
+    s.push("p.addEventListener('a',function(e){mark(e.eventPhase)});")
+    s.push("var a=createEvent('a',true);x.dispatchEvent(a);")
+    s.push("if(a.currentTarget===null && a.target===x)mark('s');</script>")
+    let state = load(s, Options { stress: true })?
+    assert js.global(state.vm, "log") == .Text { units: std.utf16.utf8_to_utf16("1a2b!rz3smn") }
+    assert state.dispatches.is_empty()
+    assert state.jobs.is_empty()
+}
+
+test "once deduplication removal and immediate versus ordinary stop" {
+    let s = "<body><p></p><script>var x=document.body.firstChild,log='';"
+    s.push("function late(){log+='L'}function first(e){log+='F';e.stopPropagation();")
+    s.push("x.removeEventListener('a',late)}")
+    s.push("x.addEventListener('a',first,{once:true});x.addEventListener('a',first);")
+    s.push("x.addEventListener('a',late);x.addEventListener('a',()=>log+='A');")
+    s.push("document.body.addEventListener('a',()=>log+='P');")
+    s.push("var e=createEvent('a',true);x.dispatchEvent(e);x.dispatchEvent(e);")
+    s.push("x.addEventListener('b',function(e){log+='B';e.stopImmediatePropagation()});")
+    s.push("x.addEventListener('b',late);x.dispatchEvent(new Event('b'));</script>")
+    let state = load(s, Options { stress: true })?
+    assert js.global(state.vm, "log") == .Text { units: std.utf16.utf8_to_utf16("FAAPB") }
+    assert state.platform.callbacks.len() == 4
+}
+
+test "timer deadlines are stable and each task drains a cancellable checkpoint" {
+    let s = "<script>var log='';setTimeout(()=>log+='C',10);"
+    s.push("setTimeout(function(){log+='A';queueMicrotask(function(){log+='m';")
+    s.push("clearTimeout(id)})},5);var id=setTimeout(()=>log+='X',5);")
+    s.push("setTimeout(()=>log+='B',5);</script>")
+    let state = load(s, Options { stress: true })?
+    assert tick(mut state, 4)? == 0
+    assert tick(mut state, 5)? == 2
+    assert tick(mut state, 10)? == 1
+    assert js.global(state.vm, "log") == .Text { units: std.utf16.utf8_to_utf16("AmBC") }
+    assert state.timers.is_empty()
+}
+
+test "detached wrappers and array queries follow moves under newer parents" {
+    let s = "<title>Old</title><body><p id=x></p><script>var b=document.body;"
+    s.push("var p=b.firstChild;b.removeChild(p);var gone=document.getElementById('x')===null;")
+    s.push("var d=document.createElement('div');b.appendChild(d);d.appendChild(p);")
+    s.push("p.className='a b';p.setAttribute('data-x','ok');p.textContent='a';")
+    s.push("p.appendChild(document.createTextNode('b'));var q=document.querySelectorAll(")
+    s.push("'body div > p#x.b[data-x=\"ok\"]');")
+    s.push("if(gone && q.length===1 && q[0]===p && document.querySelector('[data-x]')===p")
+    s.push(" && document.getElementsByTagName('P')[0]===p && p.tagName==='P'")
+    s.push(" && d.parentNode===b && p.firstChild.nextSibling===p.lastChild)")
+    s.push("document.title=d.textContent;</script>")
+    let state = load(s, Options { stress: true })?
+    assert title(state) == "ab"
+    assert frame(mut state)?.revision == state.doc.revision
+    assert dom.check_tree_invariants(state.doc)
+}
+
+test "click resolves compact clipped boxes and changes painted pixels after resize" {
+    let s = "<style>body{margin:0}div{width:8px;height:8px;background:red}"
+    s.push("div.on{background:blue}</style><body><div></div><script>")
+    s.push("var x=document.body.firstChild;x.addEventListener('click',function(e){")
+    s.push("if(e.bubbles && e.cancelable)queueMicrotask(()=>x.className='on')});</script>")
+    let state = load(s, Options { stress: true })?
+    resize(mut state, 8, 8)?
+    assert frame(mut state)?.fills[0].color == 0xff0000
+    assert !click(mut state, 8, 7)?
+    assert click(mut state, 7, 7)?
+    assert frame(mut state)?.fills[0].color == 0x0000ff
+}
+
+test "detached listener cycles survive through a wrapper then lose their last root" {
+    let s = "<body><script>function make(){var x=document.createElement('p');"
+    s.push("x.addEventListener('a',function(){x.id='ok'});return x}")
+    s.push("var x=make();x.dispatchEvent(new Event('a'));var seen=x.id;</script>")
+    let state = load(s, Options { stress: true })?
+    assert js.global(state.vm, "seen") == .Text { units: std.utf16.utf8_to_utf16("ok") }
+    let callback = state.platform.callbacks[0].job.clone()
+    execute(mut state, "x=null;")?
+    assert state.platform.callbacks.is_empty()
+    let result = try js.callback(mut state.vm, callback)
+    assert result is .Err(js.Fault { reason: "expired handle", .. })
+}
+
+test "click keeps original path through nested dispatch and checkpoints between listeners" {
+    let s = "<style>body{margin:0}p{margin:0;height:4px;width:4px}</style>"
+    s.push("<title>  Ready \n now </title><body><p></p><script>var b=document.body;")
+    s.push("var x=b.firstChild,log='';x.addEventListener('click',function(){log+='a';")
+    s.push("queueMicrotask(()=>log+='m');b.removeChild(x);")
+    s.push("x.dispatchEvent(createEvent('inner'));log+='c'});")
+    s.push("x.addEventListener('inner',()=>log+='b');")
+    s.push("b.addEventListener('click',()=>log+='d');</script>")
+    let state = load(s, Options { stress: true })?
+    assert title(state) == "Ready now"
+    assert click(mut state, 1, 1)?
+    assert js.global(state.vm, "log") == .Text { units: std.utf16.utf8_to_utf16("abcmd") }
+}
+
+test "replacement reflection and attribute removal retain detached text identity" {
+    let s = "<body><div id=a>old</div><script>var d=document.getElementById('a');"
+    s.push("var old=d.firstChild;d.textContent='new';var n=d.firstChild;")
+    s.push("var same=d.replaceChild(old,n)===n;d.insertBefore(n,old);")
+    s.push("d.removeAttribute('id');d.className='ok';")
+    s.push("if(same && old.previousSibling===n && !d.hasAttribute('id') && d.className==='ok')")
+    s.push("document.title=d.textContent;</script>")
+    let state = load(s, Options { stress: true })?
+    assert title(state) == "newold"
+    assert dom.check_tree_invariants(state.doc)
+}

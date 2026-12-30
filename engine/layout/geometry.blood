@@ -1,0 +1,244 @@
+/// Border-box geometry in CSS pixels. Signed origins permit clipping at the viewport edges.
+namespace layout
+
+/// One fixed bitmap face supplies metrics for every scene in this build.
+pub const FONT_REVISION: u64 = 1
+
+pub struct Invalid { pub reason: str }
+@derive(Copy, Eq)
+pub struct Edge { pub width: u64 = 0, pub color: Option<u32> = .None }
+@derive(Eq)
+pub struct Box {
+    pub x: u64 = 0
+    pub y: u64 = 0
+    pub width: u64 = 0
+    pub height: u64 = 0
+    pub color: Option<u32> = .None
+    pub visible: bool = true
+    pub top: Edge = Edge {}
+    pub right: Edge = Edge {}
+    pub bottom: Edge = Edge {}
+    pub left: Edge = Edge {}
+}
+/// Keep the original diameter and clip offsets so scrolling never reshapes a bullet.
+@derive(Eq)
+pub struct Marker {
+    pub x: u64, pub y: u64, pub width: u64, pub height: u64, pub color: u32
+    pub shape: str, pub size: u64, pub dx: u64, pub dy: u64
+}
+@derive(Eq)
+pub struct Scene {
+    pub marker_ink: Vec<Marker> = []
+    pub truncated: bool = false
+    pub images: Vec<Placement> = []
+    pub scroll_height: u64 = 0
+    pub background: u32 = 0xffffff
+    pub revision: u64
+    pub boxes: Vec<Box> = []
+    pub text_runs: Vec<TextRun> = []
+}
+
+/// CSS Values 4 §Range Checking (a4b56897). A content length and four independent
+/// edge lengths can each saturate; the complete box still fits display coordinates.
+priv const LIMIT: i64 = 1000000
+priv const BOX_MAX: i64 = 5 * LIMIT
+@derive(Copy)
+priv struct View { pub width: i64, pub height: i64 }
+priv struct Axis {
+    pub origin: i64 = 0
+    pub size: i64 = 0
+    pub automatic: bool = true
+    pub before: i64 = 0
+    pub after: i64 = 0
+    pub start: i64 = 0
+    pub end: i64 = 0
+    pub lower: i64 = 0
+    pub upper: i64 = LIMIT
+    pub leading: Edge = Edge {}
+    pub trailing: Edge = Edge {}
+}
+priv struct Item {
+    pub measured_at: i64 = 0
+    pub floating: bool = false
+    pub has_floats: bool = false
+    pub spill: Option<(Band, Band)> = .None
+    pub right_float: bool = false
+    pub clear_left: bool = false
+    pub clear_right: bool = false
+    pub top_margin: Strut = Strut {}
+    pub bottom_margin: Strut = Strut {}
+    pub through: bool = false
+    pub baseline: Option<i64> = .None
+    pub clipped: bool = false
+    pub rtl: bool = false
+    pub independent: bool = false
+    pub owner: u64 = 0
+    pub flatten: bool = false
+    pub hard_break: bool = false
+    pub shared: bool = false
+    pub first: bool = false
+    pub group_height: i64 = 0
+    pub group_width: i64 = 0
+    pub local_x: i64 = 0
+    pub local_y: i64 = 0
+    pub replaced: bool = false
+    pub axes: [Axis; 2] = [Axis {}, Axis {}]
+    pub parent: u64
+    pub skip: bool = false
+    pub absolute: bool = false
+    pub flex: bool = false
+    pub inline_level: bool = false
+    pub anonymous: bool = false
+    pub leading_space: i64 = 0
+    pub trailing_space: i64 = 0
+    pub main: u64 = 0
+    pub gap: i64 = 0
+    pub basis: Option<i64> = .None
+    pub grow: i64 = 0
+    pub shrink: i64 = 1000
+    pub border_box: bool = false
+}
+
+/// Resolve percentages against the caller-selected axis, limiting every input length.
+priv fn length(s: style.Computed, key: str, base: i64, view_size: View) -> Option<i64> {
+    assert base >= 0
+    assert base <= BOX_MAX
+    let v = style.get(s, key)
+    let n = v.amount
+    if n < -1000000000 || n > 1000000000 { return .None }
+    if v.unit == "%" { n = n * base / 100 }
+    else if v.unit == "vw" { n = n * view_size.width / 100 }
+    else if v.unit == "vh" { n = n * view_size.height / 100 }
+    else if v.unit != "px" && v.unit != "" { return .None }
+    .Some(std.num.max(-LIMIT, std.num.min(LIMIT, n / 1000)))
+}
+
+/// A nonpainting none/hidden border contributes zero width.
+priv fn edge(s: style.Computed, side: str, view_size: View) -> Edge {
+    let mode = style.get(s, "border-$side-style").unit
+    if mode == "none" || mode == "hidden" { return Edge {} }
+    let width = length(s, "border-$side-width", 0, view_size) ?? 0
+    assert width >= 0
+    assert width <= LIMIT
+    let v = style.get(s, "border-$side-color")
+    let result = Edge { width: width.to_u64() }
+    if v.alpha > 0 { result.color = .Some(if v.unit == "currentcolor" { s.color } else { v.rgb }) }
+    result
+}
+
+/// Subtract padding and border widths for a child's containing block.
+priv fn inner(axis: Axis) -> i64 {
+    assert axis.start >= 0
+    assert axis.end >= 0
+    std.num.max(0, axis.size - axis.start - axis.end)
+}
+
+/// Min wins over max. Padding and borders cannot be squeezed below their combined size.
+priv fn clamp(axis: Axis, size: i64) -> i64 {
+    assert axis.lower >= axis.start + axis.end
+    assert axis.upper >= 0
+    std.num.max(axis.lower, std.num.min(axis.upper, size))
+}
+
+/// Resolve each margin and padding percentage against inline size, even on the vertical axis.
+priv fn measure(s: style.Computed, d: u64, parent: Item, border_box: bool,
+    view_size: View) -> Axis {
+    assert d < 2
+    let a = Axis {}
+    let first = if d == 0 { "left" } else { "top" }
+    let last = if d == 0 { "right" } else { "bottom" }
+    let key = if d == 0 { "width" } else { "height" }
+    let inline_size = inner(parent.axes[0])
+    let base = inner(parent.axes[d])
+    a.leading = edge(s, first, view_size)
+    a.trailing = edge(s, last, view_size)
+    let before = if d == 0 { "margin-left" } else { "margin-top" }
+    let after = if d == 0 { "margin-right" } else { "margin-bottom" }
+    let start = if d == 0 { "padding-left" } else { "padding-top" }
+    let end = if d == 0 { "padding-right" } else { "padding-bottom" }
+    a.before = length(s, before, inline_size, view_size) ?? 0
+    a.after = length(s, after, inline_size, view_size) ?? 0
+    a.start = a.leading.width.to_i64() + (length(s, start, inline_size, view_size) ?? 0)
+    a.end = a.trailing.width.to_i64() + (length(s, end, inline_size, view_size) ?? 0)
+    let extra = if border_box { 0 } else { a.start + a.end }
+    let lower_key = if d == 0 { "min-width" } else { "min-height" }
+    let upper_key = if d == 0 { "max-width" } else { "max-height" }
+    let low = length(s, lower_key, base, view_size) ?? 0
+    let high = length(s, upper_key, base, view_size) ?? LIMIT
+    // CSS2 §10.7: an indefinite percentage basis makes the constraints initial.
+    if d == 1 && parent.axes[1].automatic && !parent.flex {
+        if style.get(s, "min-height").unit == "%" { low = 0 }
+        if style.get(s, "max-height").unit == "%" { high = LIMIT }
+    }
+    a.lower = std.num.max(low + extra, a.start + a.end)
+    a.upper = high + extra
+    let specified = length(s, key, base, view_size)
+    if d == 0 && s.width is .Some(w) { specified = .Some(std.num.min(w, LIMIT.to_u64()).to_i64()) }
+    if d == 1 && s.height is .Some(h) { specified = .Some(std.num.min(h, LIMIT.to_u64()).to_i64()) }
+    if d == 1 && parent.axes[1].automatic && style.get(s, key).unit == "%" { specified = .None }
+    a.automatic = specified.is_none()
+    let fallback = a.start + a.end
+    let inline_level = s.display == "inline-block" || s.display == "inline"
+    if d == 0 && !inline_level && (!parent.flex || parent.main != 0) {
+        fallback = base - a.before - a.after
+    }
+    a.size = clamp(a, if specified is .Some(n) { n + extra } else { fallback })
+    assert a.size >= a.lower
+    a
+}
+
+/// Use a positioned ancestor's padding box for absolute descendants.
+priv fn containing(parent: Item) -> Item {
+    let result = parent.clone()
+    for d in 0..2 {
+        let a = parent.axes[d]
+        assert a.start >= a.leading.width.to_i64()
+        assert a.end >= a.trailing.width.to_i64()
+        result.axes[d].start = a.leading.width.to_i64()
+        result.axes[d].end = a.trailing.width.to_i64()
+        result.axes[d].automatic = false
+    }
+    result
+}
+
+/// Initialize independently sized axes and the item's flex inputs.
+priv fn prepare(s: style.Computed, parent: Item, mut item: Item, view_size: View) {
+    item.measured_at = inner(parent.axes[0])
+    item.border_box = style.get(s, "box-sizing").unit == "border-box"
+    for d in 0..2 { item.axes[d] = measure(s, d, parent, item.border_box, view_size) }
+    item.flex = s.display == "flex"
+    item.rtl = style.get(s, "direction").unit == "rtl"
+    if !item.absolute && !parent.flex {
+        let side = style.get(s, "float").unit
+        item.floating = side != "none"
+        item.right_float = side == "right"
+        let clear = style.get(s, "clear").unit
+        item.clear_left = clear == "left" || clear == "both"
+        item.clear_right = clear == "right" || clear == "both"
+    }
+    let overflow = style.get(s, "overflow").unit
+    item.clipped = overflow != "visible"
+    item.independent = item.flex || item.absolute || parent.flex || s.display == "inline-block"
+        || (item.clipped && overflow != "clip") || s.display == "flow-root"
+    item.top_margin = strut(item.axes[1].before)
+    item.bottom_margin = strut(item.axes[1].after)
+    item.inline_level = s.display == "inline-block" || s.display == "inline"
+    if item.floating {
+        item.independent = true
+        item.inline_level = false
+        if item.axes[0].automatic { item.axes[0].size = clamp(item.axes[0], inner(parent.axes[0])) }
+    }
+    if item.flex {
+        let direction = style.get(s, "flex-direction").unit
+        if direction.starts_with("column") { item.main = 1 }
+        let gap = if item.main == 0 { "column-gap" } else { "row-gap" }
+        item.gap = length(s, gap, inner(item.axes[item.main]), view_size) ?? 0
+    }
+    if parent.flex {
+        item.grow = style.get(s, "flex-grow").amount
+        item.shrink = style.get(s, "flex-shrink").amount
+        item.basis = length(s, "flex-basis", inner(parent.axes[parent.main]), view_size)
+    }
+    assert item.main <= 1
+    assert item.gap >= 0
+}

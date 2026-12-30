@@ -1,0 +1,100 @@
+/// Browser-owned outlines and glyph masks. Only the installed provider supplies font bytes.
+namespace compositor
+
+pub struct FontCache { priv book: fonts.Book = fonts.Book {} }
+
+/// Register only trusted host metadata. The renderer cannot supply a TTC index.
+pub fn font_cache(catalog: font_store.Catalog) -> FontCache {
+    let cache = FontCache {}
+    for f in catalog.faces {
+        if f.id == 0 || f.index >= 256 || cache.book.list.len() >= 4096 { continue }
+        cache.book.list.push(fonts.Description { id: f.id,index: f.index,family: "" })
+    }
+    assert cache.book.list.len() <= 4096
+    assert cache.book.faces.is_empty()
+    cache
+}
+
+/// Resolve each visible face once. Refuse unknown IDs before asking the provider.
+pub fn raster_installed(frame: display.Frame,mut cache: FontCache) -> Surface
+    needs { font_store.Installed } fails { display.Invalid } {
+    raster_screen(frame,mut cache,false)?
+}
+
+/// The browser chooses backing density; the renderer controls only CSS coordinates.
+pub fn raster_screen(frame: display.Frame,mut cache: FontCache,retina: bool) -> Surface
+    needs { font_store.Installed } fails { display.Invalid } {
+    display.validate(frame)?
+    let double = retina
+    for r in frame.text_runs {
+        if r.face_id != 0 && r.font_size > 256 { double = false }
+        if r.face_id == 0 || cache.book.ids.contains(r.face_id) { continue }
+        let known = for f in cache.book.list {
+            if f.id == r.face_id { break true }
+        } else { false }
+        if !known { fail display.Invalid { reason: "unknown font" } }
+        let bytes = font_store.Installed.read(r.face_id) ??
+            fail display.Invalid { reason: "unavailable font" }
+        if !fonts.supply(mut cache.book,r.face_id,bytes) {
+            fail display.Invalid { reason: "invalid installed font" }
+        }
+    }
+    assert cache.book.ids.len() <= 32
+    assert cache.book.ids.len() == cache.book.faces.len()
+    render(frame,mut cache,double)?
+}
+
+/// Use the post table's top edge relative to the baseline. Clip to the run's advance.
+priv fn underline(mut dst: graphics.Surface, m: fonts.Metrics, x: f64, baseline: i64,
+    size: f64, advance: f64, ink: [u8;4]) {
+    let scale = size/m.units.to_f64()
+    let offset = if m.underline_thickness > 0 { -m.underline_position.to_f64()*scale }
+        else { size/10.0 }
+    let thickness = (m.underline_thickness.to_f64()*scale).round().max(1.0).to_i64()
+    let top = baseline+offset.round().to_i64()
+    let end = std.num.min(dst.height.to_i64(),top+thickness)
+    let right = (x+advance).round().min(dst.width.to_f64()).to_i64()
+    assert end <= dst.height.to_i64()
+    assert right <= dst.width.to_i64()
+    for y in std.num.max(0,top)..end {
+        for col in x.round().max(0.0).to_i64()..right {
+            dst.pixels[y.to_u64()*dst.width+col.to_u64()] = ink
+        }
+    }
+}
+
+/// Render into a transparent clip-local tile. Compose once over the existing image.
+priv fn installed_text(mut pixels: Vec<u32>, width: u64, height: u64, r: display.TextRun,
+    mut cache: FontCache) fails { display.Invalid } {
+    let w = std.num.min(width.saturating_sub(r.x),r.width)
+    let h = std.num.min(height.saturating_sub(r.y),r.height)
+    if w == 0 || h == 0 { return }
+    let k = fonts.slot(cache.book,r.face_id) ?? fail display.Invalid { reason: "unknown font" }
+    let dst = graphics.surface(w,h,[0,0,0,0])
+    let ink: [u8;4] = [(r.color>>16).to_u8(),(r.color>>8).to_u8(),r.color.to_u8(),255]
+    let c = fonts.Choice {
+        id: r.face_id,index: 0, synthetic_bold: r.synthetic_bold,
+        synthetic_angle: r.synthetic_angle.to_f64()
+    }
+    let x = r.origin.to_f64()-r.x.to_f64()+r.fraction.to_f64()/65536.0
+    let baseline = r.baseline-r.y.to_i64()
+    let size = r.font_size.to_f64()
+    let mask: [u8;4] = [255,255,255,255]
+    let info = fonts.draw_choice(mut cache.book.faces[k],mut dst,r.text,size,x,baseline,mask,c)
+        ?? fail display.Invalid { reason: "font run" }
+    if r.underline {
+        underline(mut dst,fonts.metrics(cache.book.faces[k]),x,baseline,size,info.width,mask)
+    }
+    assert w*h <= display.PIXELS_MAX*4
+    assert dst.pixels.len() == w*h
+    for y in 0..h {
+        let base = (r.y+y)*width+r.x
+        for col in 0..w {
+            // Graphics tiles are premultiplied. Apply coverage once to straight RGB.
+            let a = dst.pixels[y*w+col][3]
+            if a == 0 { continue }
+            ink[3] = a
+            pixels[base+col] = over(ink,pixels[base+col])
+        }
+    }
+}

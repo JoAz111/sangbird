@@ -1,0 +1,147 @@
+/// Paint backgrounds in tree order. The compositor owns clipping and the output buffer.
+namespace paint
+
+/// Reserve a command only after checking its geometry and the remaining display-list budget.
+priv fn fill(mut frame: display.Frame, mut remaining: u64, x: u64, top: u64,
+    width: u64, extent: u64, color: Option<u32>, scroll: u64) {
+    let cut = scroll.saturating_sub(top)
+    let height = extent.saturating_sub(cut)
+    let y = top.saturating_sub(scroll)
+    if width == 0 || height == 0 || x >= frame.width || y >= frame.height { return }
+    let rgb = color ?? return
+    let work = std.num.min(width, frame.width - x) * std.num.min(height, frame.height - y)
+    if frame.fills.len() >= display.FILLS_MAX || work > remaining {
+        frame.truncated = true
+        return
+    }
+    remaining -= work
+    assert width > 0
+    assert height > 0
+    frame.fills.push(display.Fill { x, y, width, height, color: rgb })
+}
+
+/// Default viewport for one-shot callers.
+pub fn build(scene: layout.Scene, width: u64, height: u64) -> display.Frame fails {
+    display.Invalid
+} {
+    viewport(scene, width, height, 0)?
+}
+
+/// Translate each edge independently so the top border never sticks to the scrollport.
+pub fn viewport(scene: layout.Scene, width: u64, height: u64, scroll: u64)
+    -> display.Frame fails { display.Invalid } {
+    resources(scene, width, height, scroll, [])?
+}
+
+/// Cull before retaining source pixels and charge only the intersecting destination.
+priv fn pictures(mut frame: display.Frame, scene: layout.Scene, scroll: u64,
+    sources: Vec<display.ImageBlit>, mut left: u64) {
+    let bytes = display.IMAGE_BYTES_MAX
+    for r in scene.images {
+        let y = r.y.saturating_sub(scroll)
+        let cut = scroll.saturating_sub(r.y)
+        if r.x >= frame.width || y >= frame.height || cut >= r.height { continue }
+        let work = std.num.min(frame.width - r.x, r.width)
+            * std.num.min(frame.height - y, r.height - cut)
+        if work > left || r.slot >= sources.len() || frame.images.len() == display.IMAGES_MAX
+            || sources[r.slot].rgba.len() > bytes {
+            frame.truncated = true
+            continue
+        }
+        let src = sources[r.slot]
+        assert work <= frame.width * frame.height
+        assert cut < r.height
+        left -= work
+        bytes -= src.rgba.len()
+        frame.images.push(display.ImageBlit {
+            x: r.x, y, width: r.width, height: r.height - cut,
+            offset_x: r.offset_x, offset_y: r.offset_y.saturating_add(cut),
+            full_width: r.full_width, full_height: r.full_height,
+            src_width: src.src_width, src_height: src.src_height, rgba: src.rgba.clone(),
+        })
+    }
+    assert frame.images.len() <= display.IMAGES_MAX
+    assert frame.images.len() <= scene.images.len()
+}
+
+/// Paint against the exact resource set used for intrinsic measurement.
+pub fn resources(scene: layout.Scene, width: u64, height: u64, scroll: u64,
+    sources: Vec<display.ImageBlit>) -> display.Frame fails { display.Invalid } {
+    let frame = display.Frame {
+        width, height, background: scene.background, revision: scene.revision,
+        truncated: scene.truncated,
+    }
+    display.validate(frame)?
+    let left = display.WRITES_MAX
+    for box in scene.boxes {
+        if !box.visible || box.width == 0 || box.height == 0 { continue }
+        let x = box.x
+        let y = box.y
+        let w = box.width
+        let h = box.height
+        if x >= width || y.saturating_sub(scroll) >= height || scroll.saturating_sub(y) >= h {
+            continue
+        }
+        if x > 1 << 24 || w > 1 << 24 || h > 1 << 24
+            || box.left.width > w || box.right.width > w
+            || box.top.width > h || box.bottom.width > h {
+            fail display.Invalid { reason: "border geometry" }
+        }
+        let right = x + w - box.right.width
+        let bottom = y.saturating_add(h - box.bottom.width)
+        assert right >= x
+        assert bottom >= y
+        fill(mut frame, mut left, x, y, w, h, box.color, scroll)
+        fill(mut frame, mut left, x, y, w, box.top.width, box.top.color, scroll)
+        fill(mut frame, mut left, right, y, box.right.width, h, box.right.color, scroll)
+        fill(mut frame, mut left, x, bottom, w, box.bottom.width, box.bottom.color, scroll)
+        fill(mut frame, mut left, x, y, box.left.width, h, box.left.color, scroll)
+    }
+    pictures(mut frame, scene, scroll, sources, mut left)
+    let bytes = display.TEXT_BYTES_MAX
+    for r in scene.text_runs {
+        let y = r.y.saturating_sub(scroll)
+        let cut = scroll.saturating_sub(r.y)
+        if r.x >= width || y >= height || cut >= r.height { continue }
+        let work = std.num.min(width - r.x, r.width) * std.num.min(height - y, r.height - cut)
+        if frame.text_runs.len() >= display.TEXT_RUNS_MAX || r.text.len() > bytes || work > left {
+            frame.truncated = true
+            continue
+        }
+        left -= work
+        bytes -= r.text.len()
+        frame.text_runs.push(display.TextRun {
+            face_id: r.face_id, fraction: r.fraction, origin: r.origin,
+            baseline: if r.face_id == 0 { 0i64 } else { r.baseline-scroll.to_i64() },
+            synthetic_bold: r.synthetic_bold, synthetic_angle: r.synthetic_angle,
+            x: r.x, y, width: r.width, height: r.height - cut,
+            offset_x: r.offset_x, offset_y: r.offset_y.saturating_add(cut),
+            font_size: r.font_size, color: r.color, text: r.text.clone(),
+            font_family: if r.font_family.len() <= 64 { r.font_family.clone() } else { "" },
+            font_style: r.font_style.clone(),
+            font_weight: r.font_weight,
+            underline: r.underline,
+        })
+    }
+    markers(mut frame,mut left,scene,scroll)
+    display.validate(frame)?
+    assert frame.revision == scene.revision
+    assert frame.fills.len() <= 5 * scene.boxes.len() + scene.marker_ink.len()
+    frame
+}
+
+/// Only attach source coordinates if the fill survived scrolling and the paint budget.
+priv fn markers(mut frame: display.Frame,mut left: u64,scene: layout.Scene,scroll: u64) {
+    for ink in scene.marker_ink {
+        let i = frame.fills.len()
+        fill(mut frame, mut left, ink.x, ink.y, ink.width, ink.height, .Some(ink.color), scroll)
+        if frame.fills.len() == i { continue }
+        assert frame.fills.len() == i+1
+        assert ink.width <= ink.size
+        frame.fills[i].marker = if ink.shape == "square" { 3 }
+            else if ink.shape == "circle" { 2 } else { 1 }
+        frame.fills[i].diameter = ink.size
+        frame.fills[i].dx = ink.dx
+        frame.fills[i].dy = ink.dy + scroll.saturating_sub(ink.y)
+    }
+}

@@ -1,0 +1,278 @@
+/// ECMA-262 §13. Operator continuations keep even right-associative chains off the host stack.
+namespace syntax
+
+/// Return binding power; zero ends the current expression.
+priv fn power(op: Code) -> u64 {
+    let rank: u64 = match op {
+        .Comma => 1
+        .Assign | .AddAssign | .SubAssign | .MulAssign | .DivAssign | .RemAssign
+        | .AndAssign | .OrAssign | .XorAssign | .EitherAssign | .BothAssign |
+        .NullishAssign | .ShlAssign | .ShrAssign | .UShrAssign | .PowAssign => 2
+        .Question => 3
+        .Either | .Nullish => 4
+        .Both => 5
+        .Or => 6
+        .Xor => 7
+        .And => 8
+        .Eq | .Ne | .StrictEq | .StrictNe => 9
+        .Lt | .Le | .Gt | .Ge | .KIn | .KInstanceof => 10
+        .Shl | .Shr | .UShr => 11
+        .Add | .Sub => 12
+        .Mul | .Div | .Rem => 13
+        .Pow => 14
+        .Inc | .Dec => 17
+        .LParen => 18
+        .Dot | .LBracket | .Optional => 19
+        _ => 0
+    }
+    assert rank <= 19
+    if rank > 0 { assert op != .Other }
+    rank
+}
+
+/// Apply strict, generator and module restrictions to decoded identifiers.
+priv fn reserved(text: Code, ctx: Context, module: bool) -> bool {
+    match text {
+        .KBreak | .KCase | .KCatch | .KClass | .KConst | .KContinue | .KDebugger | .KDefault
+        | .KDelete | .KDo | .KElse | .KEnum | .KExport | .KExtends | .KFalse | .KFinally
+        | .KFor | .KFunction | .KIf | .KImport | .KIn | .KInstanceof | .KNew | .KNull | .KReturn
+        | .KSuper | .KSwitch | .KThis | .KThrow | .KTrue | .KTry | .KTypeof | .KVar | .KVoid
+        | .KWhile | .KWith => true
+        .KImplements | .KInterface | .KPackage | .KPrivate | .KProtected | .KPublic | .KStatic
+        | .KLet => ctx.strict
+        .KYield => ctx.strict || ctx.generator
+        .KAwait => module || ctx.async_fn || ctx.static_await
+        _ => false
+    }
+}
+
+/// Parse a binding or reference, checking escaped reserved names as well.
+priv fn name(mut p: Parser, binding: bool) fails { Error } {
+    assert p.i <= p.source.len()
+    let text = here(p)
+    if token(p, p.i).kind != .Word || reserved(text, p.ctx, p.mode == .Module) {
+        fail error(p, "identifier expected")
+    }
+    if binding && p.ctx.strict && (text == .KEval || text == .KArguments) {
+        fail error(p, "strict binding")
+    }
+    if text == .KArguments && p.ctx.field { fail error(p, "field arguments") }
+    leaf(mut p, .Identifier)?
+}
+
+/// Start an expression and leave a continuation for suffixes and binary operators.
+priv fn prefix(mut p: Parser, rank: u64, no_in: bool) fails { Error } {
+    assert rank >= 1
+    assert rank <= 19
+    let t = token(p, p.i)
+    let op = here(p)
+    let next = p.i + 1
+
+    let async_head = op == .KAsync && !t.escaped && !token(p, next).newline
+    p.jobs.push(.More { rank, no_in })
+    if op == .Div || op == .DivAssign {
+        rescan(mut p, .RegExp)?
+        return leaf(mut p, .Literal)?
+    }
+    if t.kind is .Number | .BigInt | .RegExp | .String { return leaf(mut p, .Literal)? }
+    if t.kind is .Head | .Tail {
+        wrap(mut p, .Template, false, 0)
+        return template(mut p, false)?
+    }
+    if t.kind == .Private {
+        if word(p, next) != .KIn || rank > 10 { fail error(p, "private in") }
+        return leaf(mut p, .Private)?
+    }
+    if async_head && word(p, next) == .KFunction {
+        return function(mut p, false, false, true, false)?
+    }
+    if rank <= 2 && t.kind == .Word && word(p, next) == .Arrow && !token(p, next).newline {
+        return function(mut p, false, true, false, false)?
+    }
+    if rank <= 2 && async_head && token(p, next).kind == .Word
+        && word(p, next) != .KIn && word(p, next) != .KInstanceof {
+        let start = stamp(p)
+        let mark = p.values.len()
+        advance(mut p)
+        if word(p, p.i + 1) != .Arrow {
+            reduce(mut p, .Identifier, mark, start, t.at, 0)
+            return
+        }
+        p.jobs.push(.Wrap { kind: .Arrow, mark, token: start, begin: t.at, flags: ASYNC })
+        return parameters(mut p, ASYNC, true)?
+    }
+    if rank <= 2 && async_head && word(p, next) == .LParen { return cover(mut p, true, true)? }
+    if t.escaped { return name(mut p, false)? }
+    match op {
+        .LParen => cover(mut p, false, rank <= 2)?
+        .LBracket | .LBrace => {
+            let kind: Kind = if op == .LBracket { .Array } else { .Object }
+            wrap(mut p, kind, false, 0)
+            advance(mut p)
+            p.jobs.push(.Items { kind, after: false })
+        }
+        .KFunction => function(mut p, false, false, false, false)?
+        .KClass => class_start(mut p, false, false)?
+        .KNull | .KTrue | .KFalse => leaf(mut p, .Literal)?
+        .KThis => leaf(mut p, .This)?
+        .KNew | .KImport | .KSuper => special(mut p, op, rank)?
+        .KAwait | .KYield | .Not | .Tilde | .Sub | .Add | .KTypeof | .KVoid | .KDelete | .Inc
+        | .Dec => unary(mut p, op, rank, no_in)?
+        _ => name(mut p, false)?
+    }
+}
+
+/// Distinguish contextual suspension expressions from ordinary prefix operators.
+priv fn unary(mut p: Parser, op: Code, rank: u64, no_in: bool) fails { Error } {
+    assert op == here(p)
+    assert !token(p, p.i).escaped
+    if (op == .KAwait && !p.ctx.async_fn) || (op == .KYield && !p.ctx.generator) {
+        return name(mut p, false)?
+    }
+    let kind: Kind = match op {
+        .KAwait => .Await
+        .KYield => .Yield
+        .Inc | .Dec => .Update
+        _ => .Unary
+    }
+    if p.ctx.params && (kind is .Await | .Yield) { fail error(p, "parameter suspension") }
+    if rank > 16 || (kind == .Yield && rank > 2) { fail error(p, "unary position") }
+    wrap(mut p, kind, false, 0)
+    advance(mut p)
+    if kind == .Yield {
+        if token(p, p.i).newline || here(p) == .RBrace { return }
+        match here(p) { .Semi | .RBrace | .RParen | .RBracket | .Comma | .Colon => return, _ => {} }
+        let _ = eat(mut p, .Mul)
+    }
+    p.jobs.push(.Expr { rank: if kind == .Yield { 2 } else { 15 }, no_in })
+}
+
+/// Parse super, new and import according to the current lexical context.
+priv fn special(mut p: Parser, op: Code, rank: u64) fails { Error } {
+    assert op == here(p)
+    assert token(p, p.i).kind == .Word
+    let next = word(p, p.i + 1)
+    if op == .KSuper {
+        let allowed = if next == .LParen { p.ctx.super_call } else {
+            (next == .Dot || next == .LBracket) && p.ctx.method
+        }
+        if !allowed { fail error(p, "super context") }
+        return leaf(mut p, .Super)?
+    }
+    if next == .Dot && op == .KImport {
+        let start = stamp(p)
+        advance(mut p)
+        advance(mut p)
+        let phase = here(p)
+        let kind: Kind = if phase == .KMeta { .Meta } else { .DynamicImport }
+        let begin = start.at.to_u64()
+        p.jobs.push(.Wrap { kind, mark: p.values.len(), token: start, begin, flags: 0 })
+        if phase == .KMeta && p.mode == .Module { return need(mut p, .KMeta)? }
+        if rank == 19 { fail error(p, "new import") }
+        if (phase != .KSource && phase != .KDefer) || token(p, p.i).escaped {
+            fail error(p, "import phase")
+        }
+        advance(mut p)
+        need(mut p, .LParen)?
+        p.jobs.push(.Items { kind: .DynamicImport, after: false })
+        return
+    }
+    if next == .Dot {
+        let allowed = if op == .KNew { p.ctx.new_target } else { p.mode == .Module }
+        if !allowed { fail error(p, "meta context") }
+        wrap(mut p, .Meta, false, 0)
+        advance(mut p)
+        advance(mut p)
+        return need(mut p, if op == .KNew { .KTarget } else { .KMeta })?
+    }
+    if op == .KImport {
+        if next != .LParen || rank == 19 { fail error(p, "import call") }
+        wrap(mut p, .DynamicImport, false, 0)
+        advance(mut p)
+        advance(mut p)
+        p.jobs.push(.Items { kind: .DynamicImport, after: false })
+    } else {
+        wrap(mut p, .New, false, 0)
+        advance(mut p)
+        p.jobs.push(.NewArgs)
+        p.jobs.push(.Expr { rank: 19, no_in: false })
+    }
+}
+
+/// Extend the reduced operand while the next operator binds tightly enough.
+priv fn more(mut p: Parser, rank: u64, no_in: bool) fails { Error } {
+    assert !p.values.is_empty()
+    assert top(p).past.to_u64() <= p.i
+    assert rank >= 1
+    assert rank <= 19
+    let t = token(p, p.i)
+    let op = here(p)
+    if t.resume { return }
+    let tagged = t.kind is .Head | .Tail
+    let n = if tagged { 19u64 } else { power(op) }
+    if n < rank || (no_in && op == .KIn) || (n == 17 && t.newline) { return }
+    let left = top(p)
+    if left.kind is .Arrow | .Yield {
+        if n != 1 { return }
+    }
+    if t.escaped && !tagged { fail error(p, "escaped operator") }
+    p.jobs.push(.More { rank, no_in })
+    if tagged {
+        if left.flags & OPTIONAL != 0 { fail error(p, "optional tag") }
+        wrap(mut p, .Template, true, 0)
+        return template(mut p, true)?
+    }
+    if n >= 18 { return member(mut p, op, rank, left)? }
+    if n == 14 && (left.kind is .Unary | .Await) { fail error(p, "unary power") }
+    if n == 17 {
+        wrap(mut p, .Update, true, POSTFIX)
+        advance(mut p)
+        return
+    }
+    let kind: Kind = if n == 2 { .Assign } else if n == 3 { .Conditional } else { .Binary }
+    wrap(mut p, kind, true, 0)
+    advance(mut p)
+    if n == 3 {
+        p.jobs.push(.Expr { rank: 2, no_in })
+        p.jobs.push(.Colon)
+        p.jobs.push(.Expr { rank: 2, no_in: false })
+    } else {
+        let right = if n == 2 || n == 14 { n } else { n + 1 }
+        p.jobs.push(.Expr { rank: right, no_in })
+    }
+}
+
+/// Parse a call or member access and propagate optional-chain state.
+priv fn member(mut p: Parser, op: Code, rank: u64, left: Node) fails { Error } {
+    assert left.end.to_u64() <= token(p, p.i).at
+    assert op == .LParen || op == .LBracket || op == .Dot || op == .Optional
+    let optional = op == .Optional
+    let flags = if optional { OPTIONAL } else { left.flags & OPTIONAL }
+    if optional && rank == 19 { fail error(p, "optional construct") }
+    let call = op == .LParen || (optional && word(p, p.i + 1) == .LParen)
+    wrap(mut p, if call { .Call } else { .Member }, true, flags)
+    if optional { advance(mut p) }
+    if eat(mut p, .LParen) { p.jobs.push(.Items { kind: .Call, after: false }) }
+    else if eat(mut p, .LBracket) {
+        p.jobs.push(.Square)
+        p.jobs.push(.Expr { rank: 1, no_in: false })
+    } else {
+        if !optional { need(mut p, .Dot)? }
+        let k = token(p, p.i).kind
+        if k == .Private && left.kind != .Super { leaf(mut p, .Private)? }
+        else if k == .Word { leaf(mut p, .Key)? }
+        else { fail error(p, "member name") }
+    }
+}
+
+/// Consume one template segment and schedule the next interpolated expression.
+priv fn template(mut p: Parser, tagged: bool) fails { Error } {
+    assert p.i <= p.source.len()
+    let t = token(p, p.i)
+    if !(t.kind is .Head | .Tail) || (t.legacy && !tagged) { fail error(p, "template") }
+    leaf(mut p, .Segment)?
+    if t.kind == .Head {
+        p.jobs.push(.TemplateMore { tagged })
+        p.jobs.push(.Expr { rank: 1, no_in: false })
+    }
+}

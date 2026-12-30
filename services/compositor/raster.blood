@@ -1,0 +1,212 @@
+/// Pure software compositor. Packed pixels are 0xRRGGBBAA, with opaque alpha.
+namespace compositor
+
+@derive(Eq)
+pub struct Surface {
+    pub width: u64
+    pub height: u64
+    pub pixels: Vec<u32>
+}
+
+/// Validate the whole list at the service boundary before touching any output.
+pub fn raster(frame: display.Frame) -> Surface fails { display.Invalid } {
+    let cache = FontCache {}
+    render(frame,mut cache,false)?
+}
+
+/// Both presentation paths reject unresolved faces before allocating pixels.
+priv fn render(frame: display.Frame,mut cache: FontCache,double: bool)
+    -> Surface fails { display.Invalid } {
+    display.validate(frame)?
+    for r in frame.text_runs {
+        if r.face_id != 0 && !cache.book.ids.contains(r.face_id) {
+            fail display.Invalid { reason: "unknown font" }
+        }
+    }
+    let scale: u64 = if double { 2 } else { 1 }
+    let width = frame.width*scale
+    let height = frame.height*scale
+    let count = width * height
+    let pixels: Vec<u32> = Vec.filled(count, (frame.background << 8) | 255)
+    for fill in frame.fills {
+        if fill.x >= frame.width || fill.y >= frame.height { continue }
+        let end_x = std.num.min(frame.width, fill.x + fill.width)*scale
+        let end_y = std.num.min(frame.height, fill.y + fill.height)*scale
+        let rgba = (fill.color << 8) | 255
+        for y in fill.y*scale..end_y {
+            let offset = y * width
+            assert offset + end_x <= pixels.len()
+            for x in fill.x*scale..end_x {
+                if fill.marker == 0 { pixels[offset + x] = rgba }
+                else {
+                    let dx = x-fill.x*scale+fill.dx*scale
+                    let dy = y-fill.y*scale+fill.dy*scale
+                    pixels[offset+x] = bullet(fill,dx,dy,scale,pixels[offset+x])
+                }
+            }
+        }
+    }
+    for b in frame.images { blit(mut pixels, width, height, b,scale) }
+    if double { return retina(frame,move pixels,mut cache)? }
+    for r in frame.text_runs {
+        if r.face_id == 0 { lettering(mut pixels,frame.width,frame.height,r,1) }
+        else { installed_text(mut pixels,frame.width,frame.height,r,mut cache)? }
+    }
+    assert pixels.len() == count
+    Surface { width: frame.width, height: frame.height, pixels }
+}
+
+/// One device pixel of edge coverage around the signed distance to the outline.
+/// Sample the clipped shape in its original coordinate system, including the hole.
+priv fn bullet(f: display.Fill,x: u64,y: u64,scale: u64,behind: u32) -> u32 {
+    let radius = (f.diameter*scale).to_f64()*0.5
+    let u = (x.to_f64()+0.5-radius).abs()
+    let v = (y.to_f64()+0.5-radius).abs()
+    let edge = radius-0.25
+    let a = if f.marker == 3 {
+        (edge-u+0.5).min(1.0)*(edge-v+0.5).min(1.0)
+    } else {
+        let d = (u*u+v*v).sqrt()
+        let outer = (edge-d+0.5).max(0.0).min(1.0)
+        let stroke = (radius*0.4).max(scale.to_f64())
+        if f.marker == 2 && edge > stroke { outer-(edge-stroke-d+0.5).max(0.0).min(1.0) }
+        else { outer }
+    }
+    assert a >= 0.0
+    assert a <= 1.0
+    let ink: [u8;4] = [(f.color>>16).to_u8(),(f.color>>8).to_u8(),f.color.to_u8(),
+        (a*255.0).round().to_u64().to_u8()]
+    over(ink,behind)
+}
+
+/// Rerasterize glyphs at twice their CSS em.
+/// Validation bounds the new texture to four times the display pixel budget.
+priv fn retina(frame: display.Frame,move pixels: Vec<u32>,mut cache: FontCache)
+    -> Surface fails { display.Invalid } {
+    let width = frame.width*2
+    let height = frame.height*2
+    assert width*height <= display.PIXELS_MAX*4
+    assert pixels.len() == width*height
+    for r in frame.text_runs {
+        let scaled = r.clone()
+        scaled.x *= 2
+        scaled.y *= 2
+        scaled.width *= 2
+        scaled.height *= 2
+        scaled.font_size *= 2
+        if r.face_id == 0 {
+            scaled.offset_x *= 2
+            scaled.offset_y *= 2
+            lettering(mut pixels,width,height,scaled,2)
+            continue
+        }
+        scaled.origin = 2*r.origin+(r.fraction/32768).to_i64()
+        scaled.fraction = r.fraction*2%65536
+        scaled.baseline *= 2
+        installed_text(mut pixels,width,height,scaled,mut cache)?
+    }
+    Surface { width,height,pixels }
+}
+
+/// Straight sRGB source over an opaque pixel with one rounding per channel.
+priv fn over(src: [u8], dst: u32) -> u32 {
+    assert src.len == 4
+    assert (dst & 255) == 255
+    let alpha = src[3].to_u32()
+    let result: u32 = 255
+    for i in 0..3 {
+        let shift = 24 - i.to_u32() * 8
+        let behind = (dst >> shift) & 255
+        let out = (src[i].to_u32() * alpha + behind * (255 - alpha) + 127) / 255
+        assert out <= 255
+        result |= out << shift
+    }
+    result
+}
+
+/// Map clipped destination coordinates through the original scale to avoid edge stretching.
+priv fn blit(mut pixels: Vec<u32>, width: u64, height: u64, b: display.ImageBlit, scale: u64) {
+    let w = std.num.min(width.saturating_sub(b.x*scale), b.width*scale)
+    let h = std.num.min(height.saturating_sub(b.y*scale), b.height*scale)
+    if w == 0 || h == 0 { return }
+    let full_w = if b.full_width == 0 { b.width } else { b.full_width }
+    let full_h = if b.full_height == 0 { b.height } else { b.full_height }
+    for y in 0..h {
+        let row = (b.y*scale + y) * width + b.x*scale
+        let sy = (y + b.offset_y*scale) * b.src_height / (full_h*scale)
+        assert sy < b.src_height
+        assert row + w <= pixels.len()
+        for x in 0..w {
+            let sx = (x + b.offset_x*scale) * b.src_width / (full_w*scale)
+            let at = 4 * (sy * b.src_width + sx)
+            assert at + 4 <= b.rgba.len()
+            pixels[row + x] = over(b.rgba[at..at + 4], pixels[row + x])
+        }
+    }
+}
+
+/// Intersect the source-space clip with each glyph before scaling its five ink columns.
+priv fn lettering(mut pixels: Vec<u32>, width: u64, height: u64, r: display.TextRun, scale: u64) {
+    let w = std.num.min(width.saturating_sub(r.x), r.width)
+    let h = std.num.min(height.saturating_sub(r.y), r.height)
+    if w == 0 || h == 0 || r.offset_y >= r.font_size { return }
+    let step = (r.font_size/scale * 6 + 7) / 8 * scale
+    let end = r.offset_x + w
+    let bottom = std.num.min(r.font_size, r.offset_y + h)
+    let x: u64 = 0
+    let at: u64 = 0
+    // Ends: one UTF-8 scalar per cell until the right clip edge or end of run.
+    while at < r.text.len() && x < end {
+        let d = std.text.decode_char(r.text, at)
+        at += d.len
+        let bits = glyph(d.c)
+        let left = std.num.max(x, r.offset_x)
+        let right = std.num.min(x + step, end)
+        if (bits != 0 || r.underline) && left < right {
+            for y in r.offset_y..bottom {
+                let row = (r.y + y - r.offset_y) * width
+                let bit = y * 8 / r.font_size
+                assert bit < 8
+                assert row + r.x + right - r.offset_x <= pixels.len()
+                for u in left..right {
+                    let column = (u - x) * 6 / step
+                    assert column < 6
+                    let ink = column < 5 && ((bits >> ((4 - column) * 8 + bit)) & 1) != 0
+                    if ink || (r.underline && y >= r.font_size - scale) {
+                        pixels[row + r.x + u - r.offset_x] = (r.color << 8) | 255
+                    }
+                }
+            }
+        }
+        x += step
+    }
+}
+
+/// Pack host-independent RGBA bytes in row order for the window upload API.
+pub fn rgba_bytes(surface: Surface) -> Vec<u8> {
+    assert surface.pixels.len() == surface.width * surface.height
+    let out: Vec<u8> = []
+    for pixel in surface.pixels { out.push_u32_be(pixel) }
+    assert out.len() == surface.pixels.len() * 4
+    out
+}
+
+/// The small golden alphabet represents exact colors; other colors retain every channel.
+pub fn rows(surface: Surface) -> str {
+    assert surface.width * surface.height == surface.pixels.len()
+    let out = ""
+    for y in 0..surface.height {
+        for x in 0..surface.width {
+            let color = surface.pixels[y * surface.width + x]
+            match color {
+                0xffffffff => out.push(".")
+                0xff0000ff => out.push("R")
+                0x00ff00ff => out.push("G")
+                0x0000ffff => out.push("B")
+                _ => out.push("[${std.text.fmt_hex_u64(color.to_u64(), 8)}]")
+            }
+        }
+        out.push("\n")
+    }
+    out
+}

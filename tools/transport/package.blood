@@ -1,0 +1,13 @@
+/// Offline transport contract tests.
+Package {
+    name: "transport_tests"
+    version: "0.0.1"
+    entry: "transport_tests.main"
+    caps: [.Clock, .Fs, .Net, .Process, .Stdio]
+    deps: [
+        Dep { name: "address", caps: [] }
+        Dep { name: "network", caps: [] }
+        Dep { name: "transport", caps: [] }
+        Dep { name: "transport_macos", caps: [], allow_ffi: true }
+    ]
+}

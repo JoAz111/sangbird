@@ -1,0 +1,58 @@
+/// Exercise the comparator with small synthetic data. CI never needs a WPT checkout.
+namespace refs
+
+test "an unchanged count cannot conceal a new failing hostname" {
+    let data = Dataset { name: "example", cases: 2, hosts: true, accepted: [1] }
+    let good = r#"{"input":"example.test","output":null}"#
+    let bad = r#"{"input":"a b","output":null}"#
+    assert differences(data, "[\"comment\",$good,$bad]")?.is_empty()
+    let delta = "example[2]: new acceptance\nexample[1]: no longer accepted\n"
+    assert differences(data, "[\"comment\",$bad,$good]")? == delta
+    assert differences(data, "[\"comment\",$good]")?.contains("coverage changed")
+    assert differences(data, "[false]")? == "example[0]: missing input\n"
+    assert (try differences(data, "[{}")) is .Err(std.json.Bad { .. })
+}
+
+test "the empty IDNA case is skipped only where WPT skips it" {
+    let data = Dataset { name: "IdnaTestV2.json", cases: 1, hosts: true }
+    let rows = r#"[{"input":"","output":null},{"input":"EXAMPLE","output":"example"}]"#
+    assert differences(data, rows)?.is_empty()
+    data.name = "toascii.json"
+    assert differences(data, rows)?.contains("coverage changed")
+    data.cases = 2
+    // An empty input builds https:///x, whose host becomes x. It cannot test an empty host.
+    assert differences(data, rows)? == "toascii.json[0]: new acceptance\n"
+    data.accepted = [0]
+    assert differences(data, rows)?.is_empty()
+    assert differences(data, rows.replace("example", "other"))? == "toascii.json[1]: host\n"
+}
+
+test "constructor regressions identify the changed getter" {
+    let data = Dataset { name: "urls", cases: 1, origins: 1, queries: 1 }
+    let row = r#"[
+        {"input":"/\uD800?a=b","base":"https://example.test/","origin":"https://example.test",
+         "href":"https://example.test/%EF%BF%BD?a=b","protocol":"https:","host":"example.test",
+         "username":"","password":"","hostname":"example.test","port":"","pathname":"/%EF%BF%BD",
+         "search":"?a=b","searchParams":"a=b","hash":""}
+    ]"#
+    assert differences(data, row)?.is_empty()
+    let query = row.replace("\"a=b\"", "\"a=c\"")
+    assert differences(data, query)? == "urls[0]: searchParams\n"
+    let host = row.replace("\"hostname\":\"example.test\"", "\"hostname\":\"other.test\"")
+    assert differences(data, host)? == "urls[0]: hostname\n"
+    let origin = row.replace("\"https://example.test\"", "\"null\"")
+    assert differences(data, origin)? == "urls[0]: origin\n"
+}
+
+test "a constructor failure must be explicit and match a rejected input" {
+    let data = Dataset { name: "urls", cases: 1 }
+    let row = r#"[{"input":"relative","base":null,"failure":true}]"#
+    assert differences(data, row)?.is_empty()
+    let absolute = row.replace("relative", "https://example.test/")
+    assert differences(data, absolute)? == "urls[0]: new acceptance\n"
+    assert differences(data, row.replace("true", "false"))? == "urls[0]: failure\n"
+    assert differences(data, row.replace("null", "7"))? == "urls[0]: base\n"
+    let missing = r#"[{"input":"relative","base":null}]"#
+    assert differences(data, missing)? == "urls[0]: rejected\n"
+    assert differences(data, missing.replace("base", "other"))? == "urls[0]: base\n"
+}

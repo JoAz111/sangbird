@@ -1,0 +1,135 @@
+/// Cra d0fc6914 SidebarTones.swift, SidebarRowLook.swift, SidebarRowShadow.swift,
+/// NewTabRowLook.swift, SpaceHeaderLook.swift and ToggleRowClick.swift (MIT, see NOTICE.md).
+namespace shell
+
+pub const TAB_TITLE_GAP: f64 = 10.0
+pub const NEW_TAB_TITLE_GAP: f64 = 10.0
+pub const BLANK_FAVICON_SIDE: f64 = 14.0
+pub const BLANK_FAVICON_CORNER: f64 = 3.0
+
+/// Fraction of the row's title ink in the empty favicon square.
+pub fn favicon_ink_opacity(dark: bool) -> f64 {
+    if dark { 0.28 } else { 0.18 }
+}
+
+/// Lift a centered title by one physical pixel below Retina scale.
+pub fn title_top(y: f64, scale: f64) -> f64 {
+    if scale > 0.0 && scale < 2.0 && y.is_finite() { y - 1.0 / scale } else { y }
+}
+
+@derive(Copy)
+pub struct Tone { pub white: bool, pub alpha: f64 }
+
+/// A missing address override lets light spaces keep their primary ink.
+pub struct SidebarTones {
+    pub section_title: Tone
+    pub pill: Tone
+    pub pill_hover: Tone
+    pub close: Tone
+    pub speaker: Tone
+    pub today_clear: Tone
+    pub address: Option<Tone>
+    pub address_placeholder: Tone
+}
+
+/// Resolve all measured inks together so a theme change also updates hover states.
+pub fn sidebar_tones(dark: bool) -> SidebarTones {
+    let tones = SidebarTones {
+        section_title: Tone { white: dark, alpha: if dark { 0.45 } else { 0.46 } }
+        pill: Tone { white: dark, alpha: if dark { 0.095 } else { 0.045 } }
+        pill_hover: Tone { white: dark, alpha: if dark { 0.145 } else { 0.09 } }
+        close: Tone { white: dark, alpha: if dark { 0.60 } else { 0.59 } }
+        speaker: Tone { white: dark, alpha: if dark { 0.55 } else { 0.59 } }
+        today_clear: Tone { white: dark, alpha: if dark { 0.30 } else { 0.38 } }
+        address: if dark { .Some(Tone { white: true, alpha: 0.65 }) } else { .None }
+        address_placeholder: Tone { white: dark, alpha: if dark { 0.30 } else { 0.38 } }
+    }
+    assert tones.pill_hover.alpha > tones.pill.alpha
+    assert tones.section_title.alpha > tones.today_clear.alpha
+    assert tones.speaker.alpha <= tones.close.alpha
+    assert tones.speaker.alpha > tones.section_title.alpha
+    tones
+}
+
+pub const SHADOW_OPACITY: f64 = 0.16
+pub const SHADOW_SIGMA: f64 = 0.8
+pub const SHADOW_DROP: f64 = 1.0
+pub const LAYER_OPACITY: f64 = 0.2
+pub const LAYER_RADIUS: f64 = SHADOW_SIGMA
+pub const LAYER_DROP: f64 = SHADOW_DROP
+pub const SHADOW_REACH: f64 = SHADOW_DROP + 4.0 * SHADOW_SIGMA
+
+/// Positive layer offsets point down only in flipped views.
+pub fn layer_offset_height(flipped: bool) -> f64 {
+    if flipped { LAYER_DROP } else { -LAYER_DROP }
+}
+
+@derive(Copy, Eq)
+pub enum ShadowEdge { Above, Beside, Below }
+
+/// Gaussian coverage at a distance in points outside a straight edge, away from corners.
+pub fn darkness(outside: f64, edge: ShadowEdge) -> f64 {
+    let shift = match edge {
+        .Above => SHADOW_DROP
+        .Beside => 0.0
+        .Below => -SHADOW_DROP
+    }
+    let z = (outside + shift) / (SHADOW_SIGMA * std.f64.sqrt(2.0))
+    let value = SHADOW_OPACITY * 0.5 * std.f64.erfc(z)
+    assert value >= 0.0
+    assert value <= SHADOW_OPACITY
+    assert edge == .Below || outside < 0.0 || value <= SHADOW_OPACITY / 2.0
+    value
+}
+
+@derive(Copy, Eq)
+pub enum RowFill { None, Hover, Selected }
+@derive(Copy, Eq)
+pub enum RowInk { Primary, Secondary }
+@derive(Copy, Eq)
+pub struct NewTabRowLook { pub fill: RowFill, pub ink: RowInk, pub lifted: bool }
+@derive(Copy)
+pub struct NewTabState { pub hovered: bool, pub bar_open: bool }
+
+/// Opening the command bar takes precedence over hover until it closes.
+pub fn new_tab_row_look(row: NewTabState) -> NewTabRowLook {
+    let fill: RowFill = if row.bar_open { .Selected } else if row.hovered { .Hover } else { .None }
+    let ink: RowInk = if row.bar_open { .Primary } else { .Secondary }
+    assert fill != .Hover || ink == .Secondary
+    assert fill != .Selected || ink == .Primary
+    NewTabRowLook { fill, ink, lifted: row.bar_open }
+}
+
+@derive(Copy)
+pub struct HeaderState { pub icon: bool, pub pinned: bool, pub collapsed: bool, pub lit: bool }
+
+@derive(Copy)
+pub struct SpaceHeaderLook {
+    pub has_pinned: bool
+    pub shows_fill: bool
+    pub shows_chevron: bool
+    pub shows_icon_box: bool
+}
+
+/// A collapsed header keeps its chevron at rest only when it has no icon.
+pub fn space_header_look(row: HeaderState) -> SpaceHeaderLook {
+    let shows_fill = row.pinned && row.lit
+    let shows_chevron = row.pinned && (row.lit || (row.collapsed && !row.icon))
+    let shows_icon_box = row.icon || shows_chevron
+    assert !shows_fill || shows_chevron
+    assert row.pinned || shows_icon_box == row.icon
+    assert !row.collapsed || !row.pinned || shows_icon_box
+    SpaceHeaderLook { has_pinned: row.pinned, shows_fill, shows_chevron, shows_icon_box }
+}
+
+@derive(Copy, Eq)
+pub enum HeaderClick { Toggle, Rename { undo_toggle: bool } }
+@derive(Copy)
+pub struct HeaderRelease { pub count: u64, pub on_name: bool, pub first_toggled: bool }
+
+/// The second name click undoes the first toggle; an empty space renames immediately.
+pub fn header_click(look: SpaceHeaderLook, click: HeaderRelease) -> HeaderClick {
+    if !look.has_pinned { return .Rename { undo_toggle: false } }
+    if click.count == 2 && click.on_name { return .Rename { undo_toggle: click.first_toggled } }
+    .Toggle
+}

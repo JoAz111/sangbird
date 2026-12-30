@@ -1,0 +1,117 @@
+/// Selectors 4 matching on the preorder DOM, excluding text nodes from sibling positions.
+namespace style
+
+/// Compare a present attribute using the selector's ASCII case flag.
+priv fn compare(value: str, probe: css.Test) -> bool {
+    let a = if probe.fold { std.text.ascii_lower_str(value) } else { value.clone() }
+    let b = if probe.fold { std.text.ascii_lower_str(probe.value) } else { probe.value.clone() }
+    let op = probe.kind
+    if op == "exists" { return true }
+    if op == "=" || op == "id" { return a == b }
+    if op == "|" { return a == b || a.starts_with("$b-") }
+    if b.is_empty() { return false }
+    if op == "^" { return a.starts_with(b) }
+    if op == "$" { return a.ends_with(b) }
+    if op == "*" { return a.contains(b) }
+    let start: u64 = 0
+    for i in 0..a.len() + 1 {
+        if i != a.len() {
+            let c = a.byte(i)
+            if c != 32 && c != 9 && c != 10 && c != 12 && c != 13 { continue }
+        }
+        if a[start..i] == b { return true }
+        start = i + 1
+    }
+    false
+}
+
+/// Evaluate a single probe, including signed An+B with n nonnegative.
+priv fn satisfies(doc: dom.Document, id: u64, probe: css.Test) -> bool {
+    let node = doc.nodes[id]
+    let kind = probe.kind
+    if kind == "any" { return true }
+    if kind == "tag" { return node.tag == probe.name }
+    if kind == "root" { return node.parent.is_none() }
+    if !probe.name.is_empty() {
+        for attr in dom.attributes(doc, id) {
+            if attr.name == probe.name {
+                return compare(std.utf16.utf16_to_utf8_lossy(attr.value), probe)
+            }
+        }
+        return false
+    }
+    let position: i64 = 1
+    let last = true
+    for j in 0..doc.nodes.len() {
+        let other = doc.nodes[j]
+        if kind == "empty" && other.parent == .Some(id)
+            && (other.tag != "#text" || !dom.empty_data(doc, j)) { return false }
+        if other.parent != node.parent || other.tag == "#text" { continue }
+        if j < id { position += 1 }
+        if j > id { last = false }
+    }
+    if kind == "empty" { return true }
+    if kind == "first-child" { return position == 1 }
+    if kind == "last-child" { return last }
+    if kind == "only-child" { return last && position == 1 }
+    let delta = position - probe.b
+    if probe.a == 0 { return delta == 0 }
+    delta % probe.a == 0 && delta / probe.a >= 0
+}
+
+/// A negated group rejects the node only when every probe in that group succeeds.
+priv fn matches(doc: dom.Document, id: u64, part: css.Compound) -> bool {
+    let group: u64 = 0
+    let all = true
+    for probe in part.tests {
+        if group != probe.group {
+            if group != 0 && all { return false }
+            group = probe.group
+            all = true
+        }
+        if !satisfies(doc, id, probe) {
+            if group == 0 { return false }
+            all = false
+        }
+    }
+    group == 0 || !all
+}
+
+/// Carry a deduplicated frontier so failed nearest ancestors cannot hide a valid farther match.
+priv fn applies(doc: dom.Document, id: u64, selector: css.Selector) -> bool {
+    if selector.chain.len() == 1 { return matches(doc, id, selector.chain[0]) }
+    let candidates: Vec<u64> = [id]
+    for part in selector.chain {
+        let next: Vec<u64> = []
+        let seen: Vec<bool> = Vec.filled(id + 1, false)
+        for i in candidates {
+            if !matches(doc, i, part) { continue }
+            if part.relation == "" { return true }
+            let parent = doc.nodes[i].parent
+            if part.relation == ">" || part.relation == " " {
+                // Ends: parents precede children, and each node enters the next set once.
+                while parent is .Some(p) {
+                    assert p < i
+                    if seen[p] { break }
+                    seen[p] = true
+                    next.push(p)
+                    if part.relation == ">" { break }
+                    parent = doc.nodes[p].parent
+                }
+            } else {
+                for k in 0..i {
+                    let j = i - k - 1
+                    if doc.nodes[j].parent != parent || doc.nodes[j].tag == "#text" { continue }
+                    if seen[j] { break }
+                    seen[j] = true
+                    next.push(j)
+                    if part.relation == "+" { break }
+                }
+            }
+        }
+        if next.is_empty() { return false }
+        assert next.len() <= id
+        candidates = next
+    }
+    false
+}

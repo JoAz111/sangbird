@@ -1,0 +1,41 @@
+/// Independent premultiplied source-over and stop checks.
+namespace graphics
+
+test "source over blue and duplicate stop" {
+    let red: [u8; 4] = [128, 0, 0, 128]
+    let blue: [u8; 4] = [0, 0, 255, 255]
+    let expected: [u8; 4] = [128, 0, 127, 255]
+    assert compose(red, blue, .Normal, .Over, 255) == expected
+    let stops = fix([Stop { color: red }, Stop { color: blue, pos: .Some(0.0) }])
+    assert lookup(stops, 0.0) == blue
+}
+
+test "premultiplied bilinear and mip averages, transparent blur exterior" {
+    let s = surface(2,1,[0,0,0,0])
+    s.pixels[0] = [255,0,0,255]
+    let tex = texture(move s)
+    for f in [Filter.Linear, Filter.Mipmap] {
+        let p = sample(tex,Point { x: 0.5, y: 0.5 },f,1.0)
+        assert p[0] == 128
+        assert p[3] == 128
+    }
+    let impulse = surface(3,3,[0,0,0,0])
+    impulse.pixels[4] = [255,255,255,255]
+    assert blur(mut impulse,1.0)
+    assert impulse.pixels[4][3] == 41
+    assert impulse.pixels[3][3] == 25
+}
+
+test "rounded corners and dashed centerline" {
+    let rect = rounded(Point {},Point { x: 10.0, y: 10.0 },Point { x: 4.0, y: 4.0 })
+    let m = raster(rect,10,10,.Nonzero)
+    assert m.alpha[0] == 0
+    assert m.alpha[55] == 255
+    let line = Path {}
+    line.begin(Point { y: 0.5 })
+    line.line(Point { x: 10.0, y: 0.5 })
+    let result = raster(stroke(line,Pen { dash: [2.0,2.0] }),10,1,.Nonzero)
+    assert result.alpha[0] == 255
+    assert result.alpha[2] == 0
+    assert result.alpha[5] == 255
+}

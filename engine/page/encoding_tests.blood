@@ -1,0 +1,64 @@
+/// WPT encoding/remove-only-one-bom.html, encoding/resources/encodings.js and encoding.bs.
+namespace page
+
+/// Feed independent network partitions and compare the full stable arena at EOF.
+priv fn partitioned(bytes: [u8], width: u64) -> dom.Document fails { Problem } {
+    assert width > 0
+    let state = begin(Options {})?
+    let at: u64 = 0
+    // Ends: advance at least one byte per network read.
+    while at < bytes.len {
+        let end = std.num.min(at + width, bytes.len)
+        feed(mut state, bytes[at..end])?
+        at = end
+    }
+    close(mut state)?
+    assert state.bytes == bytes.len || state.truncated
+    parsed(move state)
+}
+
+test "one BOM is consumed even across UTF-16 byte boundaries" {
+    let vectors: Vec<Vec<u8>> = [
+        [239,187,191,239,187,191], [254,255,254,255], [255,254,255,254],
+    ]
+    for bytes in vectors {
+        let d = partitioned(bytes, 1)?
+        assert dom.data(d, 3) == "﻿"
+        assert d == partitioned(bytes, bytes.len())?
+    }
+    let le: Vec<u8> = [255,254,0,216,65,0,42]
+    assert dom.data(partitioned(le, 1)?, 3) == "�A�"
+}
+
+test "charset prescan skips comments and quoted pseudo tags and respects pragma" {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str("<!--<meta charset=utf8>--><div title='<meta charset=utf8>'>")
+    bytes.push_str("<meta content='text/html; charset=latin1' http-equiv=CONTENT-TYPE>")
+    bytes.push_str("<title>")
+    bytes.push_byte(128)
+    bytes.push_str("</title>")
+    assert title(load(bytes, Options {})?) == "€"
+    assert web_html.sniff("<meta content='charset=latin1'>") == .Utf8
+    assert web_html.sniff("<meta charset=utf-16>") == .Utf8
+    assert web_html.sniff("<META charset=windows-1252>") == .Western
+}
+
+test "random bytes with arbitrary partitions produce the same arena" (seed: u64, mut t: std.Tape) {
+    let bytes = std.bytes.Bytes.new()
+    for _ in 0..t.pick(2100) { bytes.push_byte(t.pick(256).to_u8()) }
+    let doc = partitioned(bytes, 1 + t.pick(1025))?
+    assert dom.check_tree_invariants(doc)
+    assert doc == partitioned(bytes, bytes.len() + 1)?
+}
+
+test "random tag soup survives arbitrary network reads" (seed: u64, mut t: std.Tape) {
+    let tags = ["<table>", "<col>", "<td>", "</tr>", "<p>", "</p>", "<b>", "</b>",
+        "<template>", "</template>", "<svg>", "</svg>", "<foreignObject>", "<math>", "<mi>",
+        "<select>", "</select>", "<form>", "</form>", "<frameset>", "</frameset>", "<frame>",
+        "<a>", "</a>", "<!--x-->", "</body>", "<head>", "<caption>", "</table>", "é", "\0"]
+    let s = ""
+    for _ in 0..240 { s.push(tags[t.pick(tags.len())]) }
+    let doc = partitioned(s, 1 + t.pick(1200))?
+    assert dom.check_tree_invariants(doc)
+    assert doc == partitioned(s, s.len() + 1)?
+}

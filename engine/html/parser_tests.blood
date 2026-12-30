@@ -1,0 +1,316 @@
+/// Script data may contain tag-like text. A closing tag suspends before any later markup.
+namespace web_html
+
+/// Feed an arbitrary byte range, permitting a chunk boundary inside a scalar.
+priv fn chunk(mut p: Parser, mut d: dom.Document, s: str, start: u64, end: u64) fails {
+    Invalid, dom.Invalid
+} {
+    for i in start..end { let _ = push(mut p, mut d, s.byte(i))? }
+}
+
+/// Parse a document with one caller-selected suspension.
+priv fn split_document(s: str, cut: u64) -> dom.Document fails { Invalid, dom.Invalid } {
+    let p = parser()
+    let d = dom.document()
+    chunk(mut p, mut d, s, 0, cut)?
+    chunk(mut p, mut d, s, cut, s.len())?
+    finish(mut p, mut d)?
+    d
+}
+
+test "one byte at a time preserves quoted delimiters and raw text" {
+    let p = Parser {}
+    let doc = dom.document()
+    let source = "<DIV id='a>b'>é<ScRiPt>f('<x>');</sCrIpT ><span></span></div>"
+    let count: u64 = 0
+    for b in std.bytes.of_str(source) {
+        if push(mut p, mut doc, b)? is .Script { source: script } {
+            assert script == "f('<x>');"
+            assert doc.nodes.len() == 7
+            count += 1
+        }
+    }
+    finish(mut p, mut doc)?
+    assert count == 1
+    assert doc.nodes.len() == 8
+    assert dom.data(doc, 4) == "é"
+    assert doc.nodes[7].parent == .Some(3)
+    assert dom.by_id(doc, std.utf16.utf8_to_utf16("a>b")) == .Some(3)
+}
+
+test "WPT ambiguous ampersands and two-scalar replacements" {
+    let s = "&notit;|&not=1|&notin;|&CounterClockwiseContourIntegral;|&nGt;|&NotSubset;"
+    assert references(s, false)? == "¬it;|¬=1|∉|∳|≫⃒|⊂⃒"
+    assert references(s, true)? == "&notit;|&not=1|∉|∳|≫⃒|⊂⃒"
+    let a = "<a HREF='&copy=1&noti=n&not=in&notin=&notin;&not;&;& &' href=ignored>"
+    let d = split_document(a, 0)?
+    let expected = "&copy=1&noti=n&not=in&notin=∉¬&;& &"
+    assert dom.attribute(d, 3, "href") == .Some(std.utf16.utf8_to_utf16(expected))
+    assert dom.attributes(d, 3).len() == 1
+}
+
+test "numeric recovery includes C1 remapping and overflow saturation" {
+    let s = "&#65;&#x41;&#X41&#65!&#128;&#x9f;&#0;&#xD800;&#1114112;&#999999999999999999999;"
+    assert references(s, false)? == "AAAA!€Ÿ����"
+    assert references("&#x;&#;&amp;lt;&#x1f600;", false)? == "&#x;&#;&lt;😀"
+}
+
+test "script double escaping suspends exactly at the outer closing delimiter" {
+    let p = parser()
+    let d = dom.document()
+    let body = "<!-- var s = '<script></script>'; -->"
+    let s = "<script>$body</script><style>&amp;<b></style><p id=z>"
+    let events: u64 = 0
+    for i in 0..s.len() {
+        let e = push(mut p, mut d, s.byte(i))?
+        if e is .Script { source } {
+            assert source == body
+            assert i + 1 == body.len() + 17
+            events += 1
+        }
+        if e is .Style { source } {
+            assert source == "&amp;<b>"
+            assert s.byte(i) == '>'
+            events += 1
+        }
+        if e is .Inserted { id } {
+            if d.nodes[id].tag == "p" {
+                assert dom.by_id(d, std.utf16.utf8_to_utf16("z")) == .Some(id)
+                events += 1
+            }
+        }
+    }
+    finish(mut p, mut d)?
+    assert events == 3
+}
+
+test "implied roots optional closures and void elements" {
+    let d = split_document("<p>hi<p><br><div><ul><li>a<li>b</ul><dl><dt>x<dd>y<dt>z", 1)?
+    assert d.nodes[0].tag == "html"
+    assert d.nodes[1].tag == "head"
+    assert d.nodes[2].tag == "body"
+    assert d.nodes[3].parent == .Some(2)
+    assert dom.data(d, 4) == "hi"
+    assert d.nodes[5].parent == .Some(2)
+    assert d.nodes[6].parent == .Some(5)
+    assert d.nodes[7].parent == .Some(2)
+    assert d.nodes[9].parent == .Some(8)
+    assert d.nodes[11].parent == .Some(8)
+    for i in [14u64, 16u64, 18u64] { assert d.nodes[i].parent == .Some(13) }
+}
+
+test "implied table sections and row and cell closures" {
+    let d = split_document("<table><td>a<th>b<tr><td>c</table><p>", 3)?
+    assert d.nodes[4].tag == "tbody"
+    assert d.nodes[5].tag == "tr"
+    assert d.nodes[6].parent == .Some(5)
+    assert d.nodes[8].parent == .Some(5)
+    assert d.nodes[10].parent == .Some(4)
+    assert d.nodes[11].parent == .Some(10)
+    assert d.nodes[13].parent == .Some(2)
+}
+
+test "document comments and doctype remain ordered outside the element tree" {
+    let d = split_document("<!--a--><!doctype html><p>x<!--b-->y</body><!--c--></html><!--d-->", 4)?
+    assert d.nodes[0].tag == "#comment"
+    assert d.nodes[1].tag == "#doctype"
+    assert dom.data(d, 1) == "html"
+    assert d.nodes[7].parent == .Some(5)
+    assert dom.text_content(d, 5) == std.utf16.utf8_to_utf16("xy")
+    assert d.nodes[9].parent == .Some(2)
+    assert d.nodes[10].parent.is_none()
+}
+
+test "comments truncated declarations and malformed tag EOF recover" {
+    for s in ["<div>", "<div x='", "<!D", "<!-", "</oops>", "<!--unfinished"] {
+        let d = split_document(s, 0)?
+        if s.starts_with("<!") {
+            assert d.nodes[0].tag == "#comment"
+            assert d.nodes[3].tag == "body"
+            assert d.nodes.len() == 4
+        } else {
+            assert d.nodes[2].tag == "body"
+            if s == "<div>" { assert d.nodes.len() == 4 }
+            else { assert d.nodes.len() == 3 }
+        }
+    }
+    let d = split_document("<!--><!---><!-\0><!----!><?bogus><p>a\0b</oops>c", 5)?
+    assert dom.data(d, 9) == "abc"
+}
+
+test "only classic inline script types emit a runnable event" {
+    for (attributes, runs) in [
+        ("", true), ("type=''", true), ("type=' Text/JavaScript '", true),
+        ("type=module", false), ("type='text/javascript;x=1'", false), ("src=''", false),
+        ("language=JavaScript1.5", true), ("language=vbscript", false),
+        ("type=text/plain language=javascript", false),
+    ] {
+        let p = parser()
+        let doc = dom.document()
+        let seen = false
+        for b in std.bytes.of_str("<script $attributes>x</script>") {
+            if push(mut p, mut doc, b)? is .Script { .. } { seen = true }
+        }
+        assert seen == runs
+    }
+}
+
+test "HTML 4.01 Transitional and Frameset require a nonempty system ID for limited quirks" {
+    for kind in ["Transitional", "Frameset"] {
+        let prefix = "<!DOCTYPE html PUBLIC \"-//W3C//DTD HTML 4.01 $kind//\""
+        for suffix in [">", " \"\">", " \"example.dtd\">"] {
+            let s = "$prefix$suffix"
+            let p = parser()
+            let d = dom.document()
+            chunk(mut p, mut d, s, 0, s.len())?
+            finish(mut p, mut d)?
+            if suffix == ">" {
+                assert p.doctype.system_id.is_none()
+                assert p.quirks == .Quirks
+            } else if suffix == " \"\">" {
+                assert p.doctype.system_id == .Some("")
+                assert p.quirks == .Quirks
+            } else {
+                assert p.doctype.system_id == .Some("example.dtd")
+                assert p.quirks == .LimitedQuirks
+            }
+        }
+    }
+}
+
+test "WPT no doctype name and compatibility modes" {
+    for s in ["<!doctype>", "<!DOCTYPE html>", "<!doctype html SYSTEM 'x'>",
+        "<!doctype html PUBLIC \"\" \"\">",
+        "<!doctype html PUBLIC '-//W3C//DTD XHTML 1.0 Transitional//EN'>", "<!doctype html"] {
+        let p = parser()
+        let d = dom.document()
+        chunk(mut p, mut d, s, 0, s.len())?
+        finish(mut p, mut d)?
+        if s == "<!doctype>" { assert p.doctype.name == "" }
+        if s.contains("XHTML") { assert p.quirks == .LimitedQuirks }
+        else if s == "<!doctype>" || !s.ends_with(">") {
+            assert p.quirks == .Quirks
+            assert p.doctype.force_quirks
+        } else { assert p.quirks == .NoQuirks }
+        if s.contains("SYSTEM") { assert p.doctype.system_id == .Some("x") }
+    }
+}
+
+test "invalid maximal UTF-8 sequences and incomplete EOF become replacements" {
+    let p = parser()
+    let d = dom.document()
+    for b in [0xe2u8, 0x82u8, 65u8, 0x80u8, 0xf0u8, 0x9fu8] {
+        let _ = push(mut p, mut d, b)?
+    }
+    finish(mut p, mut d)?
+    assert dom.data(d, 3) == "�A��"
+}
+
+test "whole every split and single byte chunks produce identical complete documents" {
+    let s = "<title>£€😀&amp;<x></title>\r\n<textarea>\r\nx\ry\n&amp;\0</textarea>"
+    s.push("<script><!--<script></script>--></script><p id='a&amp;b'>終")
+    let expected = split_document(s, s.len())?
+    assert dom.data(expected, 3) == "£€😀&<x>"
+    assert dom.data(expected, 7) == "x\ny\n&�"
+    for cut in 0..s.len() + 1 { assert split_document(s, cut)? == expected }
+    let p = parser()
+    let d = dom.document()
+    for i in 0..s.len() { chunk(mut p, mut d, s, i, i + 1)? }
+    finish(mut p, mut d)?
+    assert d == expected
+}
+
+test "WPT zero and truncated declarations preserve comment token data" {
+    for s in ["<!-\0>", "<!D", "<!--a\0b-->", "<!-->", "<!--->", "<!--abc--!>"] {
+        let p = parser()
+        let d = dom.document()
+        chunk(mut p, mut d, s, 0, s.len())?
+        finish(mut p, mut d)?
+        if s == "<!-\0>" { assert p.last_comment == .Some("-�") }
+        else if s == "<!D" { assert p.last_comment == .Some("D") }
+        else if s == "<!--a\0b-->" { assert p.last_comment == .Some("a�b") }
+        else if s == "<!--abc--!>" { assert p.last_comment == .Some("abc") }
+        else { assert p.last_comment == .Some("") }
+    }
+    let s = "<span title='&a\0uml;'>&\0auml;|&a\0uml;|&auml\0;|&notin\0;"
+    let d = split_document(s, 0)?
+    assert dom.attribute(d, 3, "title") == .Some(std.utf16.utf8_to_utf16("&a�uml;"))
+    assert dom.data(d, 4) == "&auml;|&auml;|ä;|¬in;"
+}
+
+test "quoted meta values and unquoted slash recover at the right delimiter" {
+    let s = "<meta content='charset=\"windows-1251'><meta charset=windows-1250>"
+    let d = split_document(s, 19)?
+    assert d.nodes[2].parent == .Some(1)
+    let value = std.utf16.utf8_to_utf16("charset=\"windows-1251")
+    assert dom.attribute(d, 2, "content") == .Some(value)
+    assert d.nodes[3].parent == .Some(1)
+    let u = split_document("<img src=/a/><br/><hr/><input disabled><p/>text", 9)?
+    assert dom.attribute(u, 3, "src") == .Some(std.utf16.utf8_to_utf16("/a/"))
+    for i in 3..8 { assert u.nodes[i].parent == .Some(2) }
+    assert u.nodes[8].parent == .Some(7)
+}
+
+test "raw end tag probes preserve mismatched case and plaintext consumes EOF" {
+    let s = "<xmp>A</XMPx>&amp;</xmp><textarea></textarea>\n<plaintext><b>&amp;</plaintext>"
+    let d = split_document(s, 8)?
+    assert dom.data(d, 4) == "A</XMPx>&amp;"
+    assert dom.data(d, 6) == "\n"
+    assert dom.data(d, 8) == "<b>&amp;</plaintext>"
+}
+
+test "heading and option scopes close only their applicable siblings" {
+    let s = "<h1>a<h3>b</h2><select><optgroup><option>A<option>B<optgroup><option>C"
+    let d = split_document(s, 10)?
+    assert d.nodes[3].parent == .Some(2)
+    assert d.nodes[5].parent == .Some(2)
+    assert d.nodes[8].parent == .Some(7)
+    assert d.nodes[9].parent == .Some(8)
+    assert d.nodes[11].parent == .Some(8)
+    assert d.nodes[13].parent == .Some(7)
+    assert d.nodes[14].parent == .Some(13)
+}
+
+test "parser names retain replacement characters and cannot collide with storage keys" {
+    let s = "<A\0b attribute-1=x a\0B=y A�b=z id=foo><é></a\0b>"
+    let d = split_document(s, 2)?
+    assert d.nodes[3].tag == "a�b"
+    assert dom.attributes(d, 3).len() == 3
+    assert dom.attribute(d, 3, "attribute-1") == .Some(std.utf16.utf8_to_utf16("x"))
+    assert dom.attribute(d, 3, "a�b") == .Some(std.utf16.utf8_to_utf16("y"))
+    assert dom.by_id(d, std.utf16.utf8_to_utf16("foo")) == .Some(3)
+    assert dom.data(d, 4) == "<é>"
+}
+
+/// Check the exact exhausted resource, keeping unexpected DOM errors visible.
+priv fn limit_reason(s: str) -> str fails { dom.Invalid } {
+    try {
+        let _ = split_document(s, 0)?
+    } catch {
+        Invalid { reason } => return reason
+        _ => ?
+    }
+    ""
+}
+
+test "limits identify the exhausted buffer or stack" {
+    let deep = ""
+    for i in 0..DEPTH_MAX + 8 { deep.push("<div>") }
+    let d = split_document(deep, 0)?
+    let last = d.nodes.len() - 1
+    assert dom.event_path(d, last).len() == DEPTH_MAX
+    assert d.nodes[last].parent == d.nodes[last - 1].parent
+    let text = "x"
+    for i in 0..20 {
+        let extra = text.clone()
+        text.push(extra)
+    }
+    assert limit_reason("$text$text$text$text!")? == "HTML input limit"
+    assert limit_reason("<!--$text")? == "comment bytes"
+    assert limit_reason("<a x='$text")? == "tag bytes"
+    let long = text[..524289].clone()
+    assert limit_reason("<a x='$long'>")? == "attribute capacity"
+    let many = "<a"
+    for i in 0..dom.ATTRIBUTES_MAX + 1 { many.push(" a$i") }
+    assert limit_reason("$many>")? == "attribute count"
+}

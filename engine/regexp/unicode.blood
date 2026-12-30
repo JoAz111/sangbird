@@ -1,0 +1,157 @@
+/// ECMA-262 Canonicalize and Unicode property matching. The same range pages hold both
+/// orientations of the fold relation so classes need no scan across Unicode space.
+namespace regexp
+
+/// Locate the first pair whose key is at least c; upper bound is exclusive.
+priv fn lower_bound(start: u64, end: u64, c: u32) -> u64 {
+    assert start <= end
+    assert end <= WORDS
+    let lo = start
+    let hi = end
+    // Ends: binary search halves the number of remaining pairs.
+    while lo < hi {
+        let mid = lo + ((hi - lo) / 4) * 2
+        if lookup(mid) < c { lo = mid + 2 } else { hi = mid }
+    }
+    lo
+}
+
+/// Test membership in a sorted, disjoint list of inclusive ranges.
+priv fn contains_point(a: u64, b: u64, c: u32) -> bool {
+    let i = lower_bound(a, b, c)
+    (i < b && lookup(i) == c) || (i > a && lookup(i - 1) >= c)
+}
+
+/// Preserve lone surrogates; non-Unicode mode uses one-unit full uppercase.
+priv fn canonical(c: u32, unicode: bool) -> u32 {
+    if c < 128 {
+        if unicode && c >= 65 && c <= 90 { return c + 32 }
+        if !unicode && c >= 97 && c <= 122 { return c - 32 }
+        return c
+    }
+    let (a, b, _, _, _) = span0(if unicode { "FoldMap" } else { "LegacyMap" })
+    assert a < b
+    let i = lower_bound(a, b, c)
+    assert i <= b
+    if i < b && lookup(i) == c { lookup(i + 1) } else { c }
+}
+
+/// Script_Extensions defaults to Script only where no extension list is present.
+priv fn property_point(key: str, c: u32) -> bool {
+    let pair = key.splitn("=", 2)
+    let name = pair[pair.len() - 1]
+    if name == "ASCII" { return c < 128 }
+    if name == "Any" { return true }
+    if name == "Assigned" {
+        let (a, b, _, _, _) = span0("Cn")
+        return !contains_point(a, b, c)
+    }
+    let (a, b, _, x, y) = span0(name)
+    if pair[0] == "scx" || pair[0] == "Script_Extensions" {
+        let (lo, hi, _, _, _) = span0("Override")
+        if contains_point(lo, hi, c) { return contains_point(x, y, c) }
+    }
+    if name == "Zzzz" || name == "Unknown" {
+        let (lo, hi, _, _, _) = span0("Known")
+        return !contains_point(lo, hi, c)
+    }
+    contains_point(a, b, c)
+}
+
+/// ECMAScript word characters also include Unicode folds into the ASCII word set under iu.
+priv fn word_char(c: u32, fold: bool) -> bool {
+    let x = if fold { canonical(c, true) } else { c }
+    x == 95 || (x >= 48 && x <= 57) || (x >= 65 && x <= 90) || (x >= 97 && x <= 122)
+}
+
+/// ECMA-262 line terminators are independent of Unicode line breaking classes.
+priv fn line(c: u32) -> bool { c == 10 || c == 13 || c == 8232 || c == 8233 }
+
+/// Match a raw class operand before the surrounding set operations.
+priv fn raw(program: Program, n: Node, c: u32) -> bool {
+    match n.kind {
+        .Range => c >= n.value && c <= n.high
+        .Property => property_point(program.text[n.value], c)
+        .StringSet => {
+            for i in n.value.to_u64()..n.high.to_u64() {
+                if program.words[i].len() == 1 && program.words[i][0] == c { return true }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+/// In u mode complement a negative property before closure; in v mode complement after.
+priv fn matches_point(program: Program, n: Node, c: u32) -> bool {
+    let insensitive = n.modes & I != 0
+    let u = program.flags.unicode
+    if n.kind == .Dot { return n.modes & S != 0 || !line(c) }
+    if n.kind == .Char {
+        return n.value == c || (insensitive && canonical(c, u) == canonical(n.value, u))
+    }
+    if n.kind == .Builtin {
+        let hit = match n.value {
+            100 => c >= 48 && c <= 57
+            119 => word_char(c, insensitive && u)
+            _ => (c >= 9 && c <= 13) || c == 32 || c == 160 || c == 65279 || c == 5760
+                || (c >= 8192 && c <= 8202) || c == 8232 || c == 8233 || c == 8239
+                || c == 8287 || c == 12288
+        }
+        return hit != n.negative
+    }
+    if !insensitive { return raw(program, n, c) != n.negative }
+    let pre = n.negative && !program.flags.sets
+    let post = n.negative && !pre
+    let key = canonical(c, u)
+    if raw(program, n, key) != pre { return !post }
+    let (a, b, _, _, _) = span0(if u { "FoldReverse" } else { "LegacyReverse" })
+    let j = lower_bound(a, b, key)
+    // Ends: only the equivalence class for this canonical value is inspected.
+    while j < b && lookup(j) == key {
+        if raw(program, n, lookup(j + 1)) != pre { return !post }
+        j += 2
+    }
+    post
+}
+
+test "case closure including non-ASCII and complement order" {
+    assert canonical(0x212a, true) == 107
+    assert canonical(0x212a, false) == 0x212a
+    assert canonical(0x017f, false) == 0x017f
+    assert canonical(0x03c2, true) == 0x03c3
+    assert canonical(0xdf, false) == 0xdf
+    assert property_point("scx=Hira", 0x30fc)
+    assert !property_point("sc=Hira", 0x30fc)
+    assert property_point("Letter", 0x03c2)
+    let a = compile(std.utf16.utf8_to_utf16("\\P{Lowercase_Letter}"), "iu")?
+    let b = compile(std.utf16.utf8_to_utf16("\\P{Lowercase_Letter}"), "iv")?
+    assert matches_point(a, a.nodes[0], 97)
+    assert !matches_point(b, b.nodes[0], 97)
+}
+
+/// Index the data for a positive string property. The RGI aggregate contains every record.
+priv fn sequence_member(name: str, word: [u32]) -> bool {
+    let (_, _, group, _, _) = span0(name)
+    let i = WORDS
+    // Ends: each generated record has a two-word header and a positive length.
+    while i < SIZE {
+        let id = lookup(i).to_u64()
+        let count = lookup(i + 1).to_u64()
+        i += 2
+        if count == word.len() && (id == group || name == "RGI_Emoji") {
+            for k in 0..count {
+                if lookup(i + k) != word[k] { break }
+            } else { return true }
+        }
+        i += count
+    }
+    false
+}
+
+test "emoji properties distinguish sequences and singleton members" {
+    assert sequence_member("Emoji_Keycap_Sequence", [49, 65039, 8419])
+    assert sequence_member("RGI_Emoji", [49, 65039, 8419])
+    assert !sequence_member("Basic_Emoji", [49, 65039, 8419])
+    assert property_point("Basic_Emoji", 128512)
+}

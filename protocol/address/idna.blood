@@ -1,0 +1,118 @@
+/// UTS #46 validation after nontransitional mapping, NFC and A-label decoding.
+namespace address
+
+/// The Unicode 18 tables store inclusive starts, with identical adjacent classes merged.
+priv fn property(table: [u32], scalar: u32) -> u32 {
+    assert table.len > 0
+    assert table[0] >> 4 == 0
+    let low: u64 = 0
+    let high = table.len
+    // Ends: each step reduces the half-open search interval by at least one entry.
+    while high - low > 1 {
+        let mid = low + (high - low) / 2
+        if table[mid] >> 4 <= scalar { low = mid } else { high = mid }
+    }
+    assert table[low] >> 4 <= scalar
+    assert high == table.len || table[high] >> 4 > scalar
+    table[low] & 15
+}
+
+/// Joining types: 0 other, 1 left, 2 dual, 3 right, 4 transparent.
+/// Remember only the last nontransparent type and an outstanding right-side requirement.
+priv fn joiners_valid(label: str) -> bool {
+    let left: u32 = 0
+    let virama = false
+    let pending = false
+    for ch in std.text.chars(label) {
+        let scalar: u32 = ch
+        let joining = property(JOIN, scalar)
+        if pending && joining != 4 {
+            if joining != 2 && joining != 3 { return false }
+            pending = false
+        }
+        if scalar == 0x200d && !virama { return false }
+        if scalar == 0x200c && !virama {
+            if left != 1 && left != 2 { return false }
+            pending = true
+        }
+        if joining != 4 { left = joining }
+        virama = property(VIRAMA, scalar) == 1
+    }
+    !pending
+}
+
+/// Bidi classes: 0 L, 1 R/AL, 2 AN, 3 EN, 4 NSM, 5 ES/CS/ET/ON/BN, 6 forbidden.
+/// Return both the trigger and validity: even a late RTL label activates earlier checks.
+priv fn bidi_label(label: str) -> (bool, bool) {
+    assert !label.is_empty()
+    let first = true
+    let rtl = false
+    let valid = true
+    let trigger = false
+    let european = false
+    let arabic = false
+    let last: u32 = 6
+    for ch in std.text.chars(label) {
+        let kind = property(BIDI, ch)
+        assert kind <= 6
+        if first {
+            valid = kind <= 1
+            rtl = kind == 1
+            first = false
+        }
+        if kind == 1 || kind == 2 { trigger = true }
+        if kind == 2 { arabic = true }
+        if kind == 3 { european = true }
+        if kind != 4 { last = kind }
+        if kind == 6 || (rtl && kind == 0) { valid = false }
+        if !rtl && (kind == 1 || kind == 2) { valid = false }
+    }
+    assert !first
+    if rtl {
+        valid = valid && last >= 1 && last <= 3 && !(arabic && european)
+    } else {
+        valid = valid && (last == 0 || last == 3)
+    }
+    (trigger, valid)
+}
+
+/// Empty labels have no code points. VerifyDnsLength controls their acceptance separately.
+priv fn valid_labels(unicode: str) -> bool {
+    let bidi = false
+    let valid = true
+    for label in unicode.split(".") {
+        if label.is_empty() { continue }
+        if !joiners_valid(label) { return false }
+        let (trigger, allowed) = bidi_label(label)
+        bidi = bidi || trigger
+        valid = valid && allowed
+    }
+    !bidi || valid
+}
+
+/// WHATWG url.bs a08ef586, domain parser: non-strict all-ASCII input bypasses ToASCII,
+/// including its Punycode checks. Forbidden domain characters still cause failure.
+pub fn domain_to_ascii(domain: str, be_strict: bool) -> str fails { std.Malformed } {
+    if domain.is_empty() || domain.len() > URL_BYTES_MAX { fail std.Malformed { at: 0 } }
+    if !be_strict && std.text.is_ascii(domain) {
+        for b in std.bytes.of_str(domain) {
+            if b <= 32 || b == 127 || std.bytes.of_str("#%/:<>?@[\\]^|").contains(b) {
+                fail std.Malformed { at: 0 }
+            }
+        }
+        let lower = std.text.ascii_lower_str(domain)
+        assert lower.len() == domain.len()
+        assert std.text.is_ascii(lower)
+        return lower
+    }
+    let options = std.url.IdnaOptions {
+        verify_dns_length: be_strict, use_std3_ascii_rules: be_strict, check_hyphens: be_strict
+    }
+    let ascii = std.url.domain_to_ascii_with(domain, options)?
+    if ascii.is_empty() || ascii.len() > URL_BYTES_MAX { fail std.Malformed { at: 0 } }
+    let unicode = std.url.domain_to_unicode_with(ascii, options)?
+    if !valid_labels(unicode) { fail std.Malformed { at: 0 } }
+    assert std.text.is_ascii(ascii)
+    assert !unicode.is_empty()
+    ascii
+}

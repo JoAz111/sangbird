@@ -1,0 +1,146 @@
+/// Device-space strokes. Union consistently wound segment boxes and corner wedges.
+namespace graphics
+
+@derive(Copy, Eq)
+pub enum Cap { Butt, Round, Square }
+
+@derive(Copy, Eq)
+pub enum Join { Bevel, Round, Miter }
+
+pub struct Pen {
+    pub width: f64 = 1.0
+    pub cap: Cap = .Butt
+    pub join: Join = .Miter
+    pub limit: f64 = 4.0
+    pub dash: Vec<f64> = []
+}
+
+pub fn rounded(p: Point, size: Point, radius: Point) -> Path {
+    if !valid(p) || !valid(size) || !valid(radius) || size.x <= 0.0 || size.y <= 0.0 {
+        return Path { bad: true }
+    }
+    let scale = (size.x/(2.0*radius.x.max(1e-12))).min(size.y/(2.0*radius.y.max(1e-12)))
+    let r = Point { x: radius.x.max(0.0)*scale.min(1.0), y: radius.y.max(0.0)*scale.min(1.0) }
+    assert r.x >= 0.0
+    assert r.y >= 0.0
+    let path = Path {}
+    let turn = std.f64.PI/2.0
+    let x = p.x+size.x-r.x
+    let y = p.y+size.y-r.y
+    path.arc(Point { x, y: p.y+r.y }, r, -turn, turn, true)
+    path.arc(Point { x, y }, r, 0.0, turn, false)
+    path.arc(Point { x: p.x+r.x, y }, r, turn, turn, false)
+    path.arc(Point { x: p.x+r.x, y: p.y+r.y }, r, 2.0*turn, turn, false)
+    path.close()
+    path
+}
+
+priv fn offset(p: Point, v: Point, scale: f64) -> Point {
+    Point { x: p.x+v.x*scale, y: p.y+v.y*scale }
+}
+
+priv fn disk(mut path: Path, p: Point, r: f64) {
+    assert r > 0.0
+    assert r <= 8192.0
+    path.arc(p, Point { x: r, y: r }, 0.0, 2.0*std.f64.PI, true)
+}
+
+priv fn corner(mut path: Path, p: Point, a: Point, b: Point, pen: Pen) {
+    let r = pen.width*0.5
+    if pen.join == .Round {
+        disk(mut path, p, r)
+        return
+    }
+    let cross = a.x*b.y-a.y*b.x
+    if cross.abs() < 1e-12 { return }
+    let u = if cross > 0.0 { a } else { Point { x: -b.x, y: -b.y } }
+    let v = if cross > 0.0 { b } else { Point { x: -a.x, y: -a.y } }
+    let den = 1.0+u.x*v.x+u.y*v.y
+    assert den >= -0.00001
+    assert den <= 2.00001
+    path.begin(p)
+    path.line(offset(p,u,r))
+    if pen.join == .Miter && den > 1e-12 && 2.0 <= pen.limit*pen.limit*den {
+        path.line(offset(p,Point { x: u.x+v.x, y: u.y+v.y },r/den))
+    }
+    path.line(offset(p,v,r))
+}
+
+priv fn strip(mut path: Path, a: Point, b: Point, dir: Point, pen: Pen, start: bool, end: bool) {
+    let r = pen.width*0.5
+    let n = Point { x: dir.y, y: -dir.x }
+    let p = if start && pen.cap == .Square { offset(a,dir,-r) } else { a }
+    let q = if end && pen.cap == .Square { offset(b,dir,r) } else { b }
+    assert r > 0.0
+    assert r <= 8192.0
+    path.begin(offset(p,n,r))
+    path.line(offset(q,n,r))
+    path.line(offset(q,n,-r))
+    path.line(offset(p,n,-r))
+    if start && pen.cap == .Round { disk(mut path,a,r) }
+    if end && pen.cap == .Round { disk(mut path,b,r) }
+}
+
+pub fn stroke(src: Path, pen: Pen) -> Path {
+    if src.bad || !(pen.width >= 1e-6 && pen.width <= 16384.0) { return Path { bad: true } }
+    if pen.dash.len() > 256 || !(pen.limit >= 1.0 && pen.limit <= 1e4) {
+        return Path { bad: true }
+    }
+    for d in pen.dash { if !(d >= 1e-5 && d <= 1e7) { return Path { bad: true } } }
+    let out = Path {}
+    let prev = Point {}
+    let first = Point {}
+    let idx = 0u64
+    let left: f64 = 0.0
+    let initial = Point {}
+    let work = 524288u64
+    let joined = false
+    for i in 1..src.nodes.len() {
+        if src.nodes[i].start {
+            joined = false
+            left = 0.0
+            idx = 0
+            continue
+        }
+        let a = src.nodes[i-1].at
+        let b = src.nodes[i].at
+        let length = (b.x-a.x).hypot(b.y-a.y)
+        if length < 1e-9 { continue }
+        let dir = Point { x: (b.x-a.x)/length, y: (b.y-a.y)/length }
+        let n = Point { x: dir.y, y: -dir.x }
+        let end = i+1 == src.nodes.len() || src.nodes[i+1].start
+        let pos = 0.0
+        // Ends: charge each dash fragment even when floating point addition stalls.
+        while pos < length {
+            if work == 0 || out.bad { return Path { bad: true } }
+            work -= 1
+            if left <= 0.0 && !pen.dash.is_empty() { left = pen.dash[idx%pen.dash.len()] }
+            let next = if pen.dash.is_empty() { length } else { (pos+left).min(length) }
+            let split = !pen.dash.is_empty() && pos+left <= length
+            if idx%2 == 0 {
+                if joined { corner(mut out,a,prev,n,pen) } else {
+                    first = a
+                    initial = n
+                }
+                if end && pen.dash.is_empty() && b.x == first.x && b.y == first.y {
+                    corner(mut out,b,n,initial,pen)
+                }
+                let p = offset(a,dir,pos)
+                let q = offset(a,dir,next)
+                strip(mut out,p,q,dir,pen,!joined,end || split)
+                joined = !split
+                prev = n
+            } else { joined = false }
+            left -= next-pos
+            if split {
+                idx += 1
+                left = 0.0
+            }
+            pos = next
+        }
+        if out.bad { return out }
+    }
+    assert work <= 524288
+    assert idx <= 524288
+    out
+}

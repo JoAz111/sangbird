@@ -1,0 +1,65 @@
+/// Array stringification uses one continuation per nested receiver and one step per element.
+namespace js
+
+priv struct Join {
+    receiver: Value
+    separator: Vec<u16>
+    destination: Option<u64>
+    size: u64
+    next: u64 = 0
+    waiting: bool = false
+    units: Vec<u16> = []
+}
+
+/// Circular array references contribute empty text. Snapshot length before iteration.
+priv fn begin_join(mut vm: Realm, receiver: Value, sep: Value, destination: Option<u64>)
+    fails { Fault } {
+    let top = vm.frames.len() - 1
+    if vm.frames[top].joins.len() == FRAMES_MAX { fail Fault { reason: "array nesting" } }
+    let size = array_size(vm, receiver)?
+    for frame in vm.frames {
+        for active in frame.joins { if active.receiver == receiver { size = 0 } }
+    }
+    let separator = if sep is .Undefined { std.utf16.utf8_to_utf16(",") } else { stringify(sep)? }
+    assert size <= ITEMS_MAX
+    assert separator.len() <= STRING_UNITS_MAX
+    if destination.is_some() && vm.frames[top].joins.is_empty() { vm.frames[top].replay = true }
+    vm.frames[top].joins.push(Join { receiver: receiver.clone(), separator, destination, size })
+}
+
+/// Implicit joins replace the original operand; explicit calls push a fresh result.
+priv fn join_step(mut vm: Realm) fails { Fault } {
+    if resume_conversion(mut vm)? { return }
+    let top = vm.frames.len() - 1
+    let bad = Fault { reason: "array continuation" }
+    let state = vm.frames[top].joins.pop() ?? fail bad
+    assert state.next <= state.size
+    if state.waiting {
+        let item = pop_value(mut vm)?
+        assert !object_like(item)
+        state.units.append_move(stringify(item)?)
+        state.waiting = false
+    }
+    if state.units.len() > STRING_UNITS_MAX { fail Fault { reason: "string units" } }
+    if state.next == state.size {
+        let result = Value.Text { units: state.units }
+        let stored = pack(mut vm, result)?
+        if state.destination is .Some(index) {
+            assert index < vm.stack.len()
+            vm.stack[index] = stored
+        } else { vm.stack.push(stored) }
+        return
+    }
+    if state.next != 0 { state.units.append_move(state.separator.clone()) }
+    let item = get(vm, state.receiver, "${state.next}")
+    state.next += 1
+    if item is .Null || item is .Undefined {
+        vm.frames[top].joins.push(state)
+        return
+    }
+    state.waiting = true
+    vm.frames[top].joins.push(state)
+    let index = vm.stack.len()
+    push_value(mut vm, item)?
+    let _ = convert(mut vm, index, true, 0)?
+}

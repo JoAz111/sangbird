@@ -1,0 +1,137 @@
+/// CSSWG a4b5689780f8 css-images-3 #color-stop-fixup; resolved lengths in gradient units.
+namespace graphics
+
+@derive(Copy)
+pub struct Stop { pub pos: Option<f64> = .None, pub color: [u8; 4] }
+
+pub struct Ramp { priv stops: Vec<Stop> = [] }
+
+pub fn fix(input: Vec<Stop>) -> Ramp {
+    if input.is_empty() || input.len() > 4096 { return Ramp {} }
+    let stops = input.clone()
+    let last = stops.len()-1
+    let low = stops[0].pos ?? 0.0
+    if !(low.abs() <= 1e9) { return Ramp {} }
+    stops[0].pos = .Some(low)
+    let prev = 0u64
+    for i in 1..stops.len() {
+        if stops[i].pos.is_none() && i != last { continue }
+        let high = stops[i].pos ?? 1.0
+        if !(high.abs() <= 1e9) { return Ramp {} }
+        high = high.max(low)
+        assert i > prev
+        assert high >= low
+        for j in (prev+1)..i {
+            stops[j].pos = .Some(low+(high-low)*(j-prev).to_f64()/(i-prev).to_f64())
+        }
+        stops[i].pos = .Some(high)
+        low = high
+        prev = i
+    }
+    assert prev == last
+    Ramp { stops }
+}
+
+pub fn lookup(ramp: Ramp, t: f64) -> [u8; 4] {
+    let lo = 0u64
+    let hi = ramp.stops.len()
+    if hi == 0 { return [0,0,0,0] }
+    // Ends: halve the candidate range of at most 4096 stops.
+    while lo < hi {
+        let mid = (lo+hi)/2
+        if (ramp.stops[mid].pos ?? 0.0) <= t { lo = mid+1 } else { hi = mid }
+    }
+    if lo == 0 { return ramp.stops[0].color }
+    let left = ramp.stops[lo-1]
+    if lo == ramp.stops.len() { return left.color }
+    let right = ramp.stops[lo]
+    let a = left.pos ?? 0.0
+    let b = right.pos ?? 0.0
+    assert a <= t
+    assert b > t
+    let u = (t-a)/(b-a)
+    let out = left.color
+    for i in 0..4 { out[i] = byte(left.color[i].to_f64()*(1.0-u)+right.color[i].to_f64()*u) }
+    out
+}
+
+@derive(Copy, Eq)
+pub enum Kind { Solid, Linear, Radial, Conic }
+
+pub struct Paint {
+    pub kind: Kind = .Solid
+    pub color: [u8; 4] = [0,0,0,255]
+    pub ramp: Ramp = Ramp {}
+    pub origin: Point = Point {}
+    pub axis: Point = Point { x: 1.0, y: 1.0 }
+    pub angle: f64 = 0.0
+    pub repeat: bool = false
+}
+
+/// Linear uses an end vector, radial two radii, conic a clockwise rotation from north.
+priv fn shade(p: Paint, x: f64, y: f64) -> [u8; 4] {
+    let u = x-p.origin.x
+    let v = y-p.origin.y
+    let a = p.axis.x
+    let b = p.axis.y
+    let t = match p.kind {
+        .Solid => { return p.color }
+        .Linear => (u*a+v*b)/(a*a+b*b).max(1e-20)
+        .Radial => ((u/a.abs().max(1e-10)).hypot(v/b.abs().max(1e-10)))
+        .Conic => {
+            let f = (u.atan2(-v)-p.angle)/(2.0*std.f64.PI)
+            f-f.floor()
+        }
+    }
+    let n = p.ramp.stops.len()
+    if p.repeat && n > 0 {
+        let start = p.ramp.stops[0].pos ?? 0.0
+        let period = (p.ramp.stops[n-1].pos ?? 1.0)-start
+        assert period >= 0.0
+        assert period <= 2e9
+        if period > 1e-12 { t -= ((t-start)/period).floor()*period }
+    }
+    lookup(p.ramp, t)
+}
+
+pub struct Surface {
+    pub width: u64 = 0, pub height: u64 = 0
+    pub pixels: Vec<[u8; 4]> = []
+}
+
+pub fn surface(w: u64, h: u64, color: [u8; 4]) -> Surface {
+    if w == 0 || h == 0 || w > 16384 || h > 16384 || w*h > 16777216 { return Surface {} }
+    let pixels = Vec.filled<[u8; 4]>(w*h, color)
+    assert pixels.len() >= w
+    assert pixels.len() >= h
+    Surface { width: w, height: h, pixels }
+}
+
+priv fn ready(s: Surface) -> bool {
+    s.width > 0 && s.height > 0 && s.width <= 16384 && s.height <= 16384 &&
+        s.width*s.height <= 16777216 && s.width*s.height == s.pixels.len()
+}
+
+pub fn draw(mut dst: Surface, paint: Paint, mask: Mask, mode: Blend, op: Op) -> bool {
+    if !ready(dst) || dst.width != mask.width || dst.height != mask.height { return false }
+    if mask.alpha.len() != dst.pixels.len() || !(paint.angle.abs() <= 1e6) { return false }
+    if !valid(paint.origin) || !valid(paint.axis) { return false }
+    for i in 0..dst.pixels.len() {
+        if mask.alpha[i] == 0 { continue }
+        let x = (i%dst.width).to_f64()+0.5
+        let y = (i/dst.width).to_f64()+0.5
+        let color = shade(paint, x, y)
+        dst.pixels[i] = compose(color, dst.pixels[i], mode, op, mask.alpha[i])
+    }
+    true
+}
+
+pub fn layer(mut dst: Surface, src: Surface, opacity: u8, mode: Blend) -> bool {
+    if !ready(dst) || !ready(src) || src.width != dst.width || src.height != dst.height {
+        return false
+    }
+    for i in 0..dst.pixels.len() {
+        dst.pixels[i] = compose(src.pixels[i], dst.pixels[i], mode, .Over, opacity)
+    }
+    true
+}

@@ -1,0 +1,124 @@
+/// CSSWG a4b5689780f8 compositing-1 §§9–10. Premultiplied device RGBA8 throughout.
+namespace graphics
+
+@derive(Copy, Eq)
+pub enum Blend {
+    Normal, Multiply, Screen, Overlay, Darken, Lighten, Dodge, Burn, Hard, Soft,
+    Difference, Exclusion, Hue, Saturation, Color, Luminosity,
+}
+
+@derive(Copy, Eq)
+pub enum Op {
+    Clear, Copy, Dest, Over, Behind, In, DestIn, Out, DestOut, Atop, DestAtop, Xor, Plus,
+}
+
+priv fn factors(op: Op, s: f64, d: f64) -> [f64; 2] {
+    assert s >= 0.0
+    assert s <= 1.0
+    assert d >= 0.0
+    assert d <= 1.0
+    match op {
+        .Clear => [0.0,0.0]
+        .Copy => [1.0,0.0]
+        .Dest => [0.0,1.0]
+        .Over => [1.0,1.0-s]
+        .Behind => [1.0-d,1.0]
+        .In => [d,0.0]
+        .DestIn => [0.0,s]
+        .Out => [1.0-d,0.0]
+        .DestOut => [0.0,1.0-s]
+        .Atop => [d,1.0-s]
+        .DestAtop => [1.0-d,s]
+        .Xor => [1.0-d,1.0-s]
+        .Plus => [1.0,1.0]
+    }
+}
+
+priv fn channel(b: f64, s: f64, mode: Blend) -> f64 {
+    assert b >= 0.0
+    assert b <= 1.0
+    assert s >= 0.0
+    assert s <= 1.0
+    match mode {
+        .Multiply => b*s
+        .Screen => b+s-b*s
+        .Overlay => if b <= 0.5 { 2.0*b*s } else { 1.0-2.0*(1.0-b)*(1.0-s) }
+        .Darken => b.min(s)
+        .Lighten => b.max(s)
+        .Dodge => if b == 0.0 { 0.0 } else if s == 1.0 { 1.0 } else { (b/(1.0-s)).min(1.0) }
+        .Burn => if b == 1.0 { 1.0 } else if s == 0.0 { 0.0 } else { 1.0-((1.0-b)/s).min(1.0) }
+        .Hard => if s <= 0.5 { 2.0*b*s } else { 1.0-2.0*(1.0-b)*(1.0-s) }
+        .Soft => {
+            let d = if b <= 0.25 { ((16.0*b-12.0)*b+4.0)*b } else { b.sqrt() }
+            if s <= 0.5 { b-(1.0-2.0*s)*b*(1.0-b) } else { b+(2.0*s-1.0)*(d-b) }
+        }
+        .Difference => (b-s).abs()
+        .Exclusion => b+s-2.0*b*s
+        _ => s
+    }
+}
+
+priv fn lum(v: [f64; 3]) -> f64 {
+    let value = 0.30*v[0]+0.59*v[1]+0.11*v[2]
+    assert value >= 0.0
+    assert value <= 1.000001
+    value
+}
+
+priv fn mix_rgb(b: [f64; 3], s: [f64; 3], mode: Blend) -> [f64; 3] {
+    let c = if mode == .Saturation || mode == .Luminosity { b } else { s }
+    if mode == .Hue || mode == .Saturation {
+        let other = if mode == .Hue { b } else { s }
+        let hi = other[0].max(other[1]).max(other[2])
+        let sat = hi-other[0].min(other[1]).min(other[2])
+        let low = c[0].min(c[1]).min(c[2])
+        let range = c[0].max(c[1]).max(c[2])-low
+        assert sat >= 0.0
+        assert range >= 0.0
+        for i in 0..3 { c[i] = if range > 0.0 { (c[i]-low)/range*sat } else { 0.0 } }
+    } else if mode != .Color && mode != .Luminosity {
+        for i in 0..3 { c[i] = channel(b[i], s[i], mode) }
+        return c
+    }
+    let target = if mode == .Luminosity { lum(s) } else { lum(b) }
+    let offset = target-lum(c)
+    for i in 0..3 { c[i] += offset }
+    let lo = c[0].min(c[1]).min(c[2])
+    let hi = c[0].max(c[1]).max(c[2])
+    for i in 0..3 {
+        if lo < 0.0 { c[i] = target+(c[i]-target)*target/(target-lo) }
+        if hi > 1.0 && hi > target { c[i] = target+(c[i]-target)*(1.0-target)/(hi-target) }
+    }
+    c
+}
+
+priv fn byte(value: f64) -> u8 {
+    let v = value.max(0.0).min(255.0)+0.5
+    assert v >= 0.5
+    assert v < 256.0
+    v.to_u64().to_u8()
+}
+
+/// Coverage interpolates the operator result with the original destination, even for clear.
+pub fn compose(src: [u8; 4], dst: [u8; 4], mode: Blend, op: Op, coverage: u8) -> [u8; 4] {
+    let out = dst
+    let sa = src[3].to_f64()/255.0
+    let da = dst[3].to_f64()/255.0
+    let f = factors(op, sa, da)
+    let t = coverage.to_f64()/255.0
+    let b: [f64; 3] = [0.0,0.0,0.0]
+    let s = b
+    for i in 0..3 {
+        b[i] = (dst[i].to_f64()/dst[3].to_f64().max(1.0)).min(1.0)
+        s[i] = (src[i].to_f64()/src[3].to_f64().max(1.0)).min(1.0)
+    }
+    let rgb = mix_rgb(b, s, mode)
+    assert f[0] >= 0.0
+    assert f[1] >= 0.0
+    for i in 0..4 {
+        let v = if i == 3 { 1.0 } else { (1.0-da)*s[i]+da*rgb[i] }
+        let result = (v*sa*255.0*f[0]+dst[i].to_f64()*f[1]).min(255.0)
+        out[i] = byte(dst[i].to_f64()*(1.0-t)+result*t)
+    }
+    out
+}

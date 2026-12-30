@@ -1,0 +1,51 @@
+/// Compare the full tree, geometry, events and pixels under different delivery schedules.
+namespace goldens
+
+/// The reference image comes from the independent .golden file. Replay compares intermediate
+/// results as well, so differences hidden by clipping or later mutations fail the suite.
+priv fn same(answer: page.Output, image: compositor.Surface, other: page.Output) -> bool fails {
+    display.Invalid
+} {
+    answer == other && compositor.raster(other.frame)? == image
+}
+
+/// Run all two-chunk partitions, including empty chunks, and then single-byte delivery.
+priv fn replay(bytes: [u8], answer: page.Output, image: compositor.Surface, stress: bool) -> bool
+    fails { page.Problem, display.Invalid } {
+    let options = page.Options { stress }
+    for cut in 0..bytes.len + 1 {
+        let state = page.begin(options)?
+        page.feed(mut state, bytes[..cut])?
+        page.feed(mut state, bytes[cut..])?
+        if !same(answer, image, page.finish(move state)?)? { return false }
+    }
+    let state = page.begin(options)?
+    for i in 0..bytes.len { page.feed(mut state, bytes[i..i + 1])? }
+    same(answer, image, page.finish(move state)?)?
+}
+
+/// Small fixtures keep exhaustive split replay bounded in the normal offline gate.
+priv fn render_page(path: str, text: str) -> str needs { std.sys.Stdio } fails { std.Malformed } {
+    if text.len() > 4096 { fail std.Malformed { at: 4096 } }
+    try {
+        let answer = page.render(text, page.Options {})?
+        let image = compositor.raster(answer.frame)?
+        for stress in [false, true] {
+            if !replay(text, answer, image, stress)? {
+                std.sys.Stdio.eprintln("$path: page changed during replay")
+                fail std.Malformed { at: 0 }
+            }
+        }
+        "${answer.trace}${display.describe(answer.frame)?}${compositor.rows(image)}"
+    } catch {
+        page.Problem { reason, at } => {
+            std.sys.Stdio.eprintln("$path: $reason at $at")
+            fail std.Malformed { at }
+        }
+        display.Invalid { reason } => {
+            std.sys.Stdio.eprintln("$path: $reason")
+            fail std.Malformed { at: 0 }
+        }
+        _ => ?
+    }
+}

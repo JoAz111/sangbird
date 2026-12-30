@@ -1,0 +1,141 @@
+/// Simple horizontal runs. Face ownership keeps cache identity tied to immutable font bytes.
+namespace fonts
+
+priv struct Entry {
+    id: u64 = 0, phase: u64 = 0, size: f64 = 0.0
+    bold: bool = false, angle: f64 = 0.0
+    image: Bitmap = Bitmap {}
+}
+
+@derive(Copy)
+pub struct Drawn {
+    pub width: f64 = 0.0
+    pub hits: u64 = 0, pub skipped: u64 = 0, pub glyphs: u64 = 0
+}
+
+@derive(Copy)
+priv struct Position { id: u64, x: f64 }
+
+priv fn layout(face: Face, text: str, size: f64, mut positions: Vec<Position>) -> f64
+    fails { Invalid } {
+    if text.len() > 4096 || !(size > 0.0 && size <= 512.0) { fail Invalid {} }
+    let at = 0u64
+    let units = 0i64
+    let prev: Option<u64> = .None
+    let scale = size/face.metrics.units.to_f64()
+    // Ends: decode at least one UTF-8 byte, at most 4096 per run.
+    while at < text.len() {
+        let decoded = std.text.decode_char(text,at)
+        let id = glyph(face,decoded.c)
+        if prev is .Some(left) { units += kerning(face,left,id) }
+        positions.push(Position { id, x: units.to_f64()*scale })
+        units += advance(face,id).to_i64()
+        prev = .Some(id)
+        at += decoded.len
+    }
+    assert at == text.len()
+    assert positions.len() <= text.len()
+    assert positions.len() <= 4096
+    units.to_f64()*scale
+}
+
+pub fn measure(face: Face, text: str, size: f64) -> f64 fails { Invalid } {
+    let positions: Vec<Position> = []
+    let width = layout(face,text,size,mut positions)?
+    assert width.abs() <= 1.5e11
+    assert positions.len() <= 4096
+    width
+}
+
+pub fn clear_cache(mut face: Face) {
+    face.cache = []
+    face.bytes = 0
+}
+
+pub fn cache_bytes(face: Face) -> u64 {
+    assert face.bytes <= 4194304
+    assert face.cache.len() <= 1024
+    face.bytes
+}
+
+/// Direct mapped, 1024 slots with separate phases. Charge retained alpha capacity.
+priv fn store(mut face: Face, slot: u64, move item: Entry) {
+    let cost = item.image.coverage.alpha.cap()
+    assert slot < 1024
+    assert cost <= 4194304
+    if face.bytes+cost > 4194304 { clear_cache(mut face) }
+    if face.cache.is_empty() { face.cache = Vec.filled<Entry>(1024,Entry {}) }
+    face.bytes -= face.cache[slot].image.coverage.alpha.cap()
+    face.bytes += cost
+    face.cache[slot] = move item
+    assert face.bytes <= 4194304
+}
+
+priv fn stamp(mut dst: graphics.Surface, img: Bitmap, x: i64, y: i64, color: [u8; 4]) {
+    let w = img.coverage.width
+    assert w <= 1024
+    assert img.coverage.height <= 1024
+    for i in 0..img.coverage.alpha.len() {
+        let a = img.coverage.alpha[i]
+        if a == 0 { continue }
+        let px = x+img.left+(i%w).to_i64()
+        let py = y+img.top+(i/w).to_i64()
+        if px < 0 || py < 0 || px >= dst.width.to_i64() || py >= dst.height.to_i64() { continue }
+        let at = py.to_u64()*dst.width+px.to_u64()
+        if color == [255u8,255u8,255u8,255u8] && dst.pixels[at][3] == 0 {
+            dst.pixels[at] = [a,a,a,a]
+        } else {
+            dst.pixels[at] = graphics.compose(color,dst.pixels[at],.Normal,.Over,a)
+        }
+    }
+}
+
+/// Skip damaged glyphs without losing their advance or clearing earlier output.
+pub fn draw(mut face: Face, mut dst: graphics.Surface, text: str, size: f64,
+    x: f64, baseline: i64, color: [u8; 4]) -> Drawn fails { Invalid } {
+    draw_choice(mut face,mut dst,text,size,x,baseline,color,Choice { id: 0, index: 0 })?
+}
+
+pub fn draw_choice(mut face: Face, mut dst: graphics.Surface, text: str, size: f64,
+    x: f64, baseline: i64, color: [u8; 4], choice: Choice) -> Drawn fails { Invalid } {
+    let bold = choice.synthetic_bold
+    let angle = choice.synthetic_angle
+    if !(angle.abs() <= 89.0) { fail Invalid {} }
+    if !(x.abs() <= 1e7) || baseline < -10000000 || baseline > 10000000 { fail Invalid {} }
+    if dst.width > 16384 || dst.height > 16384 || dst.width*dst.height != dst.pixels.len() {
+        fail Invalid {}
+    }
+    let positions: Vec<Position> = []
+    let width = layout(face,text,size,mut positions)?
+    let result = Drawn { width, glyphs: positions.len() }
+    let budget = 16777216u64
+    for pos in positions {
+        let snapped = ((x+pos.x)*4.0+0.5).floor()*0.25
+        let origin = snapped.floor()
+        let phase = ((snapped-origin)*4.0).to_u64()
+        assert phase <= 3
+        let slot = (pos.id%256)*4+phase
+        if !face.cache.is_empty() && face.cache[slot].id == pos.id &&
+            face.cache[slot].angle == angle && face.cache[slot].bold == bold &&
+            face.cache[slot].size == size && face.cache[slot].phase == phase {
+            result.hits += 1
+        } else {
+            let image = try styled_mask(face,pos.id,size,phase,bold,angle)
+            let .Ok(bitmap) = image else {
+                result.skipped += 1
+                continue
+            }
+            store(mut face,slot,Entry { id: pos.id, phase, size, bold, angle, image: bitmap })
+        }
+        let cost = face.cache[slot].image.coverage.alpha.len()
+        if cost > budget {
+            result.skipped += 1
+            continue
+        }
+        budget -= cost
+        stamp(mut dst,face.cache[slot].image,origin.to_i64(),baseline,color)
+    }
+    assert result.skipped <= positions.len()
+    assert result.hits <= positions.len()
+    result
+}

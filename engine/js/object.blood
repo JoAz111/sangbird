@@ -1,0 +1,117 @@
+/// OrdinaryOwnPropertyKeys and Object constructor methods for string-keyed data properties.
+namespace js
+
+/// Separate numeric sorting from creation order to avoid depending on sort stability.
+priv fn own_keys(vm: Realm, value: Value) -> Vec<str> {
+    let indices: Vec<u64> = []
+    let names: Vec<str> = []
+    if value is .Text { units } {
+        for i in 0..units.len() { names.push("$i") }
+        return names
+    }
+    let raw = handle_of(vm, value) ?? return []
+    let i = locate(vm, raw) ?? return []
+    for entry in vm.heap.values_view()[i].names {
+        if !entry.enumerable { continue }
+        if array_index(entry.name) is .Some(index) { indices.push(index) }
+        else { names.push(entry.name.clone()) }
+    }
+    indices.sort()
+    let keys: Vec<str> = []
+    for index in indices { keys.push("$index") }
+    assert keys.len() == indices.len()
+    keys.append_move(names)
+    assert keys.len() <= vm.heap.values_view()[i].names.len()
+    keys
+}
+
+/// Recover exact UTF-16 keys including encoded lone surrogates.
+priv fn key_value(key: str) -> Value fails { Fault } {
+    if !key.starts_with("\0") { return .Text { units: std.utf16.utf8_to_utf16(key) } }
+    let units: Vec<u16> = []
+    assert key.len() % 4 == 1
+    for i in 0..key.len() / 4 {
+        let start = i * 4 + 1
+        let n = std.num.parse_u64_radix(key[start..start + 4], 16) ??
+            fail Fault { reason: "key encoding" }
+        assert n <= 65535
+        units.push(n.to_u16())
+    }
+    .Text { units }
+}
+
+/// A descriptor can omit fields on redefinition; absent flags default to false on creation.
+priv fn define(mut vm: Realm, base: Value, key: str, descriptor: Value) fails { Fault } {
+    let exists = property(vm, base, key, true).is_some()
+    let v = get(vm, descriptor, "value")
+    if !exists || property(vm, descriptor, "value", false).is_some() {
+        put(mut vm, base, key, v)?
+    }
+    let .Some((i, j)) = property(vm, base, key, true) else {
+        fail Fault { reason: "descriptor target" }
+    }
+    assert vm.heap.values_view()[i].names[j].name == key
+    if exists && !vm.heap.values_view()[i].names[j].configurable { return }
+    for field in ["writable", "enumerable", "configurable"] {
+        if exists && property(vm, descriptor, field, false).is_none() { continue }
+        let enabled = truthy(get(vm, descriptor, field))
+        let cells = vm.heap.values_mut()
+        assert j < cells[i].names.len()
+        if field == "writable" { cells[i].names[j].writable = enabled }
+        else if field == "enumerable" { cells[i].names[j].enumerable = enabled }
+        else { cells[i].names[j].configurable = enabled }
+    }
+}
+
+/// Methods use ordinary property lookup for values and own enumerable keys for traversal.
+priv fn object_method(mut vm: Realm, name: str, receiver: Value, args: Vec<Value>)
+    -> Value fails { Fault } {
+    let a = args.get(0) ?? Value.Undefined
+    let b = args.get(1) ?? Value.Undefined
+    assert name.starts_with("Object.")
+    assert args.len() <= ARGS_MAX
+    if name == "Object.hasOwnProperty" {
+        let key = property_key(a)?
+        return .Boolean { value: property(vm, receiver, key, true).is_some() }
+    }
+    if name == "Object.create" {
+        let prototype = handle_of(vm, a)
+        return .Object { handle: allocate(mut vm, Cell { prototype })? }
+    }
+    if name == "Object.getPrototypeOf" {
+        let raw = handle_of(vm, a) ?? return .Null
+        let i = slot(vm, raw)?
+        let handle = vm.heap.values_view()[i].prototype ?? return .Null
+        return .Object { handle }
+    }
+    if name == "Object.defineProperty" {
+        define(mut vm, a, property_key(b)?, args.get(2) ?? .Undefined)?
+        return a
+    }
+    if name == "Object.assign" {
+        for i in 1..args.len() {
+            let source = args[i]
+            for key in own_keys(vm, source) {
+                let value = get(vm, source, key)
+                put(mut vm, a, key, value)?
+            }
+        }
+        return a
+    }
+    let result = create(mut vm, true)?
+    let keys = own_keys(vm, a)
+    for i in 0..keys.len() {
+        let key = keys[i]
+        let value = if name == "Object.keys" { key_value(key)? }
+        else if name == "Object.values" { get(vm, a, key) }
+        else {
+            let pair = create(mut vm, true)?
+            let item = get(vm, a, key)
+            put(mut vm, pair, "0", key_value(key)?)?
+            put(mut vm, pair, "1", item)?
+            pair
+        }
+        put(mut vm, result, "$i", value)?
+    }
+    result
+}

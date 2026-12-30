@@ -1,0 +1,136 @@
+/// Selector matching, priority and inherited style equivalence.
+namespace style
+
+test "absolute units resolve at 96 CSS pixels per inch" {
+    let doc = dom.document()
+    let _ = dom.insert(mut doc, .None, "div", "")?
+    for length in ["1in", "72pt", "6pc", "2.54cm", "25.4mm", "101.6q"] {
+        let styles = from_sheet(doc, "div{height:$length}")?
+        assert styles[0].height == .Some(96)
+    }
+}
+
+test "subject buckets preserve full cascade and source order" (seed: u64, mut t: std.Tape) {
+    let doc = dom.document()
+    let root = dom.insert(mut doc, .None, "section", "")?
+    let tags = ["p", "div", "span"]
+    let classes = ["", "a", "b a", "a\tb a", "B", "b\nb"]
+    let probes = ["*", "#x", ".a", "section > .b", "p", ".b", ":not(.b)", "div.a",
+        "[class~=b i]", "span:not(#x)", ".a + div", "p ~ .b", "[id]"]
+    let source = ""
+    for i in 0..18 {
+        let tag = tags[t.uint_span(0, tags.len() - 1)]
+        let id = dom.insert(mut doc, .Some(root), tag, "")?
+        let c = classes[t.uint_span(0, classes.len() - 1)]
+        dom.set_attribute(mut doc, id, "class", std.utf16.utf8_to_utf16(c))?
+        if t.uint_span(0, 1) == 1 {
+            dom.set_attribute(mut doc, id, "id", std.utf16.utf8_to_utf16("x"))?
+        }
+        let key = probes[t.uint_span(0, probes.len() - 1)]
+        source.push("$key{width:${i}px}")
+    }
+    let rules = css.parse(source)?
+    assert rules.len() == 18
+    let fast = rebuild(doc, rules)
+    for i in 0..fast.len() { assert fast[i] == compute(doc, i, rules) }
+}
+
+test "HTML defaults inherit through links, nest lists and yield to author rules" {
+    let doc = dom.document()
+    let h = dom.insert(mut doc, .None, "h1", "")?
+    let a = dom.insert(mut doc, .Some(h), "a", "")?
+    dom.set_attribute(mut doc, a, "href", [])?
+    let em = dom.insert(mut doc, .Some(a), "em", "")?
+    let ul = dom.insert(mut doc, .None, "ul", "")?
+    let nested = dom.insert(mut doc, .Some(ul), "ul", "")?
+    let li = dom.insert(mut doc, .Some(nested), "li", "")?
+    let s = from_sheet(doc, "h1{margin-bottom:7px}")?
+    assert s[h].font_size == 32
+    assert get(s[h], "margin-bottom").amount == 7000
+    assert s[em].color == 0x0000ee
+    assert get(s[em], "font-weight").amount == 700000
+    assert get(s[em], "text-decoration-line").unit == "underline"
+    assert get(s[li], "list-style-type").unit == "circle"
+}
+
+test "long unknown keys and color identifiers leave the cascade intact" {
+    let doc = dom.document()
+    let _ = dom.insert(mut doc, .None, "p", "")?
+    let source = "p{color:blue;--very-long-custom-property-name:1;border-bottom-left-radius:4px;"
+    source.push("color:definitelynotarealcolorname;height:3px}")
+    let s = from_sheet(doc, source)?
+    assert s[0].color == 0x0000ff
+    assert s[0].height == .Some(3)
+    assert get(s[0], "border-bottom-left-radius").amount == 0
+    assert get(s[0], "--very-long-custom-property-name").amount == 0
+}
+
+test "specificity is per property and changing a class invalidates its earlier matches" {
+    let doc = dom.document()
+    let id = dom.insert(mut doc, .None, "div", "")?
+    let rules = css.parse(".on{width:12px} div{width:2px;height:4px} div{height:6px}")?
+    let old = compute(doc, id, rules)
+    dom.set_attribute(mut doc, id, "class", std.utf16.utf8_to_utf16("first on"))?
+    let changed = compute(doc, id, rules)
+    assert old.width == .Some(2)
+    assert changed.width == .Some(12)
+    assert changed.height == .Some(6)
+}
+
+test "compound selectors and all attribute comparisons retain case unless flagged" {
+    let doc = dom.document()
+    let id = dom.insert(mut doc, .None, "div", "")?
+    dom.set_attribute(mut doc, id, "class", std.utf16.utf8_to_utf16("card active"))?
+    dom.set_attribute(mut doc, id, "id", std.utf16.utf8_to_utf16("hero"))?
+    dom.set_attribute(mut doc, id, "lang", std.utf16.utf8_to_utf16("en-US"))?
+    dom.set_attribute(mut doc, id, "data-x", [49])?
+    let source = "div.card.active#hero[data-x='1'][lang][class~=active][lang|=en]"
+    source.push("[lang^='EN' i][lang$=US][lang*='-U']{width:9px}[lang$=us]{height:1px}")
+    let s = from_sheet(doc, source)?
+    assert s[id].width == .Some(9)
+    assert s[id].height.is_none()
+}
+
+test "four combinators and structural pseudo classes skip text siblings" {
+    let doc = dom.document()
+    let root = dom.insert(mut doc, .None, "main", "")?
+    let section = dom.insert(mut doc, .Some(root), "section", "")?
+    let a = dom.insert(mut doc, .Some(section), "a", "")?
+    let _ = dom.insert(mut doc, .Some(section), "#text", "x")?
+    let b = dom.insert(mut doc, .Some(section), "b", "")?
+    let c = dom.insert(mut doc, .Some(section), "i", "")?
+    let source = ":root section:only-child > a:first-child + b:nth-child(even){width:1px}"
+    source.push("a ~ i:nth-child(2n+1):last-child:empty:not(i.bad){height:4px}")
+    source.push("a:nth-child(-n+3):nth-child(odd){width:2px}i:nth-child(3){width:3px}")
+    let s = from_sheet(doc, source)?
+    assert s[a].width == .Some(2)
+    assert s[b].width == .Some(1)
+    assert s[c].height == .Some(4)
+    assert s[c].width == .Some(3)
+}
+
+test "specificity, important, inheritance and global keywords agree in both paths" {
+    let doc = dom.document()
+    let root = dom.insert(mut doc, .None, "html", "")?
+    let child = dom.insert(mut doc, .Some(root), "div", "")?
+    let leaf = dom.insert(mut doc, .Some(child), "span", "")?
+    dom.set_attribute(mut doc, child, "id", std.utf16.utf8_to_utf16("hero"))?
+    dom.set_attribute(mut doc, child, "class", std.utf16.utf8_to_utf16("a"))?
+    let source = "html{font-size:20px;color:green;line-height:2;visibility:hidden}"
+    source.push("#hero{width:2em;height:2rem;color:blue;font-size:1.5em}")
+    source.push(".a.a.a.a.a.a.a.a.a.a{width:1px;color:red!important}")
+    source.push("span{width:inherit;height:initial;visibility:initial;background:currentcolor}")
+    let rules = css.parse(source)?
+    let s = rebuild(doc, rules)
+    for i in 0..s.len() { assert compute(doc, i, rules) == s[i] }
+    assert s[child].font_size == 30
+    assert s[child].width == .Some(60)
+    assert s[child].height == .Some(40)
+    assert !s[child].visible
+    assert s[leaf].visible
+    assert s[leaf].width == .Some(60)
+    assert s[leaf].height.is_none()
+    assert s[leaf].color == 0xff0000
+    assert s[leaf].background == .Some(0xff0000)
+    assert get(s[leaf], "line-height").amount == 2000
+}

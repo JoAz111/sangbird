@@ -1,0 +1,70 @@
+/// Exercise both flag bits, arbitrary nonzero generations and variable URL lengths.
+namespace navigation
+
+test "request round trip" (seed: u64, mut t: std.Tape) {
+    let raw = t.pick(1000000) + 1
+    let frame = identity.FrameId.from_raw(raw) ?? fail identity.WireError.Kind
+    let nav_id = identity.NavigationId.from_raw(raw + 1) ?? fail identity.WireError.Kind
+    let url = address.parse("https://example.org/$seed?$raw#test")?
+    let request = Request {
+        frame, nav_id, url, user_initiated: t.pick(2) == 1, replace: t.pick(2) == 1
+    }
+    let bytes = encode(.NavigationRequest(request))?
+    let value = decode(bytes)?
+    assert encode(value)? == bytes
+    assert (try decode(bytes[..t.pick(bytes.len())])) is .Err(_)
+}
+
+test "route payloads reject trailing bytes and truncation even with corrected outer length" {
+    let (route, sender) = bind(1, 2)?
+    let frame = route.id
+    let nav_id = identity.NavigationId.from_raw(3) ?? fail Exhausted {}
+    let doc_id = document(4)?.id
+    let request_id = identity.RequestId.from_raw(5) ?? fail Exhausted {}
+    let url = address.parse("data:,ok")?
+    let ack = ReadyAck { sender, frame, nav_id, doc_id, final_url: url.clone() }
+    let commit = CommitEvent {
+        ready: ack.clone(), opaque_id: identity.OriginId.from_raw(6), origin_serialized: "null"
+    }
+    let messages: Vec<Message> = [
+        .Ready(ack), .Commit(commit),
+        .Redirect(RedirectHop { frame, nav_id, request_id, next_url: url.clone() }),
+        .History(HistoryEntry { doc_id, url, origin_serialized: "null", title: "é" }),
+        .Cancel { nav_id, reason: .FrameClosed },
+    ]
+    for message in messages {
+        let bytes = encode(message)?
+        assert encode(decode(bytes)?)? == bytes
+        let full = bytes.len()
+        for end in 8..full {
+            bytes.put_u32_be(4, (end - 8).to_u32())
+            assert (try decode(bytes[..end])) is .Err(_)
+        }
+        bytes.push(0)
+        bytes.put_u32_be(4, (full - 7).to_u32())
+        assert (try decode(bytes)) is .Err(identity.WireError.Trailing)
+    }
+}
+
+test "unknown tags, invalid flags, zero routes and oversized URL declarations" {
+    let (frame, _) = bind(1, 2)?
+    let nav_id = identity.NavigationId.from_raw(3) ?? fail Exhausted {}
+    let bytes = encode(.Cancel { nav_id, reason: .NetworkFailed })?
+    bytes[16] = 6
+    assert (try decode(bytes)) is .Err(identity.WireError.Kind)
+    bytes[3] = 7
+    assert (try decode(bytes)) is .Err(identity.WireError.Kind)
+    let request = Request {
+        frame: frame.id, nav_id, url: address.parse("https://a.test/")?,
+        user_initiated: true, replace: false
+    }
+    let data = encode(.NavigationRequest(request))?
+    data[24] = 2
+    assert (try decode(data)) is .Err(identity.WireError.Kind)
+    data[24] = 1
+    data.put_u64_be(8, 0)
+    assert (try decode(data)) is .Err(identity.WireError.Kind)
+    data.put_u64_be(8, 1)
+    data.put_u32_be(26, std.u32.MAX)
+    assert (try decode(data)) is .Err(identity.WireError.Limit)
+}

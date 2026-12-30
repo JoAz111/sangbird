@@ -1,0 +1,6 @@
+/// RFC 7932 content decoder with no host access.
+Package {
+    name: "web_brotli"
+    version: "0.0.1"
+    caps: []
+}

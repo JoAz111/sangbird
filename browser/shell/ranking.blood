@@ -1,0 +1,141 @@
+/// Cra d0fc6914 CommandBarRanking, CommandBarRowWindow and SuggestionEngine (MIT, see NOTICE.md).
+namespace shell
+
+@derive(Copy)
+priv struct Pick { index: u64, score: f64 }
+
+/// Keep at most fifteen indices. Strict comparison preserves input order for ties.
+priv fn consider(mut top: Vec<Pick>, pick: Pick, limit: u64) {
+    assert limit > 0
+    assert limit <= 15
+    assert top.len() <= limit
+    assert pick.score.is_finite()
+    if top.len() == limit && top[limit-1].score >= pick.score { return }
+    let i = 0u64
+    for other in top {
+        if other.score < pick.score { break }
+        i += 1
+    }
+    top.insert(i, pick) ?? return
+    assert i == 0 || top[i-1].score >= top[i].score
+    assert i+1 == top.len() || top[i+1].score < top[i].score
+    if top.len() > limit { let _ = top.pop() ?? return }
+}
+
+/// A trailing space requires a complete leading word, rejecting a partial completion.
+priv fn names_space(q: str, name: str, whole: bool) -> bool {
+    if !whole && name.starts_with(q) { return true }
+    let words = name.split_whitespace()
+    let tokens = q.split_whitespace()
+    if tokens.len() > words.len() { return false }
+    for i in 0..tokens.len() {
+        if !words[i].starts_with(tokens[i]) || (whole && words[i] != tokens[i]) { return false }
+    }
+    !tokens.is_empty()
+}
+
+/// Preserve the per-source cutoffs before adding recency and visit counts.
+priv fn weight(x: Candidate, q: str, now: u64) -> f64 {
+    if x.row.kind == .Command { return name_score(q, x.title, x.trigger) }
+    if x.row.kind == .Space {
+        let name = std.text.ascii_lower_str(x.row.subtitle)
+        let score = name_score(q, x.title, name)
+        assert score <= 80.0
+        assert score == 0.0 || score >= 50.0
+        return if names_space(q, name, false) { score.max(68.0) } else { score }
+    }
+    let score = match_score(q, x)
+    if x.row.kind == .Archive { score *= 0.85 }
+    if x.row.kind == .History { score *= 0.8 }
+    if score < 30.0 { return 0.0 }
+    let bonus = if x.stamp == 0 { 0.0 } else { recency((now - std.num.min(now, x.stamp)) / 1000) }
+    assert bonus >= 0.0
+    assert bonus <= 30.0
+    if x.row.kind == .History { return score + x.visits.to_f64().min(20.0) * 1.5 + bonus * 0.6 }
+    if x.row.kind == .Archive { return score + bonus * 0.5 }
+    score + bonus
+}
+
+/// The empty field shows recent tabs, then at most two closed tabs.
+priv fn recent(c: Catalog) -> Vec<ResultRow> {
+    let tabs: Vec<Pick> = []
+    let closed: Vec<Pick> = []
+    for i in 0..c.rows.len() {
+        let pick = Pick { index: i, score: c.rows[i].stamp.to_f64() }
+        match c.rows[i].row.kind {
+            .Tab | .Pin => consider(mut tabs, pick, 5)
+            .Archive => consider(mut closed, pick, 2)
+            _ => {}
+        }
+    }
+    for x in closed { if tabs.len() < 5 { tabs.push(x) } }
+    assert tabs.len() <= 5
+    assert tabs.len() <= c.rows.len()
+    [c.rows[x.index].row.clone() for x in tabs]
+}
+
+/// Lift the best matching space, completing host or named command before the typed row.
+pub fn rank(c: Catalog, raw: str) -> Vec<ResultRow> {
+    let text = raw.trim()
+    if text.is_empty() { return recent(c) }
+    let q = std.text.ascii_lower_str(text)
+    let site = typed_address(text)
+    let top: Vec<Pick> = []
+    let space: Option<u64> = .None
+    let length = std.u64.MAX
+    let command: Option<u64> = .None
+    let completion: Option<u64> = .None
+    let best = 0.0
+    for i in 0..c.rows.len() {
+        let x = c.rows[i]
+        let score = weight(x, q, c.now)
+        assert score >= 0.0
+        assert score <= 130.0
+        if score == 0.0 { continue }
+        consider(mut top, Pick { index: i, score }, 15)
+        if x.row.kind == .Space && q.len() >= 2 && site.is_none() {
+            let name = std.text.ascii_lower_str(x.row.subtitle)
+            if name.len() < length && names_space(q, name, raw.ends_with(" ")) {
+                space = .Some(i)
+                length = name.len()
+            }
+        }
+        if x.row.kind == .Command && score >= 80.0 && q.len() >= 3 && command.is_none() {
+            command = .Some(i)
+        }
+        let bare = x.host.starts_with("www.") && x.host[4..].starts_with(q)
+        let completes = x.address.starts_with(q) || bare
+        if score >= 90.0 && score > best && !raw.ends_with(" ") && completes {
+            completion = .Some(i)
+            best = score
+        }
+    }
+    if !top.is_empty() && top[0].score >= 68.0 && c.rows[top[0].index].row.kind == .Command {
+        command = .Some(top[0].index)
+    }
+    if command.is_some() && completion.is_none() && !raw.ends_with(" ") { space = .None }
+    assert space.is_none() || site.is_none()
+    assert completion.is_none() || best >= 90.0
+    let rows: Vec<ResultRow> = []
+    if space is .Some(i) { rows.push(c.rows[i].row.clone()) }
+    if completion is .Some(i) { rows.push(c.rows[i].row.clone()) }
+    if space.is_some() { command = .None }
+    if command is .Some(i) && rows.is_empty() { rows.push(c.rows[i].row.clone()) }
+    rows.push(ResultRow {
+        kind: if site.is_some() { .Site } else { .Search }, title: text.clone(),
+        icon: if site.is_some() { "globe" } else { "magnifyingglass" },
+        choice: .Address { url: site ?? text.clone() }
+    })
+    if command is .Some(i) && completion.is_some() { rows.push(c.rows[i].row.clone()) }
+    for pick in top {
+        let id = Option<u64>.Some(pick.index)
+        if id == command || id == space || id == completion { continue }
+        if rows.len() >= 15 { break }
+        rows.push(c.rows[pick.index].row.clone())
+    }
+    assert !rows.is_empty()
+    assert rows.len() <= 15
+    assert rows.len() <= c.rows.len() + 1
+    assert rows[0].kind != .History || completion.is_some()
+    rows
+}

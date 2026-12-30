@@ -1,0 +1,9 @@
+/// Read-only installed TrueType catalog.
+Package {
+    name: "fonts_macos"
+    version: "0.0.1"
+    caps: [.Fs]
+    deps: [
+        Dep { name: "font_store", caps: [] }
+    ]
+}

@@ -1,0 +1,184 @@
+/// AAPCS64 outer call. Private calls preserve x1 (remaining fuel), x11 (depth credit),
+/// x12 (exit) and x13 (status pointer) as shared state; d0 and d1 are temporary.
+namespace jit
+
+/// Fixed register allocation: eight typed slots occupy x2..x9, doubles as raw bits.
+priv fn reg(slot: u64) -> u32 {
+    assert slot < 8
+    let r = slot.to_u32() + 2
+    assert r < 10
+    r
+}
+
+priv fn copy_reg(mut b: Buffer, d: u32, a: u32) {
+    assert d <= 9
+    assert a <= 9
+    assert d != 1
+    assert a != 1
+    emit(mut b, three(0xaa000000, d, 31, a))
+}
+
+priv fn operands(mut b: Buffer, op: Op) {
+    assert op.a >= 4
+    assert op.b >= 4
+    assert op.a < 8
+    assert op.b < 8
+    emit(mut b, 0x9e670000 | (reg(op.a) << 5))
+    emit(mut b, 0x9e670001 | (reg(op.b) << 5))
+}
+
+priv fn arithmetic(mut b: Buffer, op: Op) {
+    assert op.a / 4 == op.d / 4
+    assert op.b / 4 == op.d / 4
+    if op.d < 4 {
+        assert op.kind is .Add | .Sub | .Mul
+        let base: u32 = match op.kind {
+            .Add => 0x8b000000
+            .Sub => 0xcb000000
+            _ => 0x9b007c00
+        }
+        emit(mut b, three(base, reg(op.d), reg(op.a), reg(op.b)))
+    } else {
+        operands(mut b, op)
+        let word: u32 = match op.kind {
+            .Add => 0x1e612800
+            .Sub => 0x1e613800
+            .Mul => 0x1e610800
+            _ => 0x1e611800
+        }
+        emit(mut b, word)
+        emit(mut b, 0x9e660000 | reg(op.d))
+    }
+}
+
+/// Signed LT for integers, MI for FP (unordered has V=1, N=0, so LT would be wrong).
+priv fn compare(mut b: Buffer, op: Op, pc: u64, done: u64) {
+    assert op.a / 4 == op.b / 4
+    assert pc < 4096
+    let cond: u32 = if op.a < 4 {
+        emit(mut b, three(0xeb000000, 31, reg(op.a), reg(op.b)))
+        11
+    } else {
+        operands(mut b, op)
+        emit(mut b, 0x1e612000)
+        4
+    }
+    if op.kind is .Less {
+        branch(mut b, 0x54000000 | cond, op.imm, true)
+        return
+    }
+    emit(mut b, 0x54000060 | cond) // Skip the exit pair on success.
+    emit(mut b, 0xd280000c | ((pc + 3).to_u32() << 5))
+    branch(mut b, 0x14000000, done, false)
+}
+
+/// Save all slots across recursion, including any value live on just one successor.
+priv fn call(mut b: Buffer, op: Op, n: u64) {
+    assert op.a < 4
+    assert op.d < 4
+    assert op.kind is .SelfCall | .Square
+    copy_reg(mut b, 0, reg(op.a))
+    if op.kind is .Square {
+        branch(mut b, 0x94000000, n + 4, false)
+    } else {
+        branch(mut b, 0xb400000b, n + 2, true) // cbz x11, depth exit
+        for word in [0xa9bf0fe2u32, 0xa9bf17e4, 0xa9bf1fe6, 0xa9bf27e8] {
+            emit(mut b, word)
+        }
+        branch(mut b, 0x94000000, n, false)
+        for word in [0xa8c127e8u32, 0xa8c11fe6, 0xa8c117e4, 0xa8c10fe2] {
+            emit(mut b, word)
+        }
+        branch(mut b, 0xb500000c, n + 3, true) // propagate exit through every frame
+    }
+    copy_reg(mut b, reg(op.d), 0)
+}
+
+/// Entry wrapper records status once. Internal recursion bypasses it.
+priv fn prologue(mut b: Buffer, n: u64) {
+    assert b.code.is_empty()
+    assert b.labels.len() == n + 5
+    emit(mut b, 0xa9bf7bfd)
+    emit(mut b, 0x910003fd)
+    emit(mut b, 0xaa0203ed) // mov x13,x2: preserve the output pointer
+    emit(mut b, 0xd280100b) // mov x11,#128
+    emit(mut b, 0xd280000c) // mov x12,#0
+    branch(mut b, 0x94000000, n, false)
+    emit(mut b, 0xf90001ac) // str x12,[x13]
+    emit(mut b, 0xa8c17bfd)
+    emit(mut b, 0xd65f03c0)
+    bind(mut b, n)
+    emit(mut b, 0xa9bf7bfd)
+    emit(mut b, 0x910003fd)
+    emit(mut b, 0xd100056b) // sub x11,x11,#1
+    copy_reg(mut b, 2, 0)
+    for slot in 1..8 { emit(mut b, 0xd2800000 | reg(slot)) }
+}
+
+/// Common return, two resource exits and a leaf runtime helper with no external targets.
+priv fn epilogue(mut b: Buffer, n: u64) {
+    assert b.labels.len() == n + 5
+    assert b.labels[n] < b.code.len()
+    bind(mut b, n + 1)
+    emit(mut b, 0xd280002c)
+    branch(mut b, 0x14000000, n + 3, false)
+    bind(mut b, n + 2)
+    emit(mut b, 0xd280004c)
+    bind(mut b, n + 3)
+    emit(mut b, 0x9100056b) // add x11,x11,#1
+    emit(mut b, 0xa8c17bfd)
+    emit(mut b, 0xd65f03c0)
+    bind(mut b, n + 4)
+    emit(mut b, 0x9b007c00)
+    emit(mut b, 0xd65f03c0)
+}
+
+/// Validate before allocating. The last return prevents fallthrough into the pool.
+priv fn assemble(ops: [Op]) -> Option<Vec<u32>> {
+    if !valid(ops) { return .None }
+    let n = ops.len()
+    let b = Buffer {}
+    for _ in 0..(n + 5) { b.labels.push(UNBOUND) }
+    prologue(mut b, n)
+    for pc in 0..n {
+        bind(mut b, pc)
+        let op = ops[pc]
+        if op.kind is .SelfCall || ((op.kind is .Less | .Jump) && op.imm <= pc) {
+            emit(mut b, 0xf1000421) // subs x1,x1,#1
+            branch(mut b, 0x54000003, n + 1, true)
+        }
+        match op.kind {
+            .Const => literal(mut b, reg(op.d), op.imm)
+            .Add | .Sub | .Mul | .Div => arithmetic(mut b, op)
+            .Less | .GuardLess => compare(mut b, op, pc, n + 3)
+            .Jump => branch(mut b, 0x14000000, op.imm, false)
+            .SelfCall | .Square => call(mut b, op, n)
+            .Return => {
+                copy_reg(mut b, 0, reg(op.a))
+                branch(mut b, 0x14000000, n + 3, false)
+            }
+        }
+        if b.overflow { return .None }
+    }
+    assert b.labels[n - 1] < b.code.len()
+    epilogue(mut b, n)
+    if !finish(mut b) { return .None }
+    assert b.code.len() % 2 == 0
+    assert b.code.len() <= WORDS_MAX
+    .Some(b.code)
+}
+
+/// Current A64 calling convention. This is the only public entry into the emitter.
+@derive(Copy)
+pub enum Arm64 { Darwin }
+
+impl Backend for Arm64 {
+    fn lower(_target: Self, ops: [Op]) -> Option<Vec<u8>> {
+        let words = assemble(ops) ?? return .None
+        let bytes: Vec<u8> = []
+        for word in words { bytes.push_u32_le(word) }
+        assert bytes.len() == words.len() * 4
+        assert bytes.len() <= WORDS_MAX * 4
+        .Some(bytes)
+    }
+}

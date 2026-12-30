@@ -1,0 +1,224 @@
+/// Offline WPT adapter. Only local, regular files under the fixed checkout are readable.
+namespace csstests
+
+priv struct Link { href: str, mismatch: bool }
+priv struct Input {
+    ahem: bool = false
+    doc: dom.Document
+    links: Vec<Link> = []
+    fuzzy: Vec<str> = []
+    skip: str = ""
+    unsupported: Vec<str> = []
+    sheets: str = ""
+    sizes: Vec<layout.Natural> = []
+    sources: Vec<display.ImageBlit> = []
+}
+
+/// Resolve relative and origin-relative URLs without granting filesystem absolute paths.
+priv fn local(base: str, url: str) -> Option<str> {
+    if url.len() > 4096 || url.contains(":") || url.contains("\\") || url.starts_with("//")
+        || url.contains("\x00") || url.contains("%") { return .None }
+    let path = url.split("#")[0].split("?")[0]
+    if path.is_empty() { return .None }
+    let stack: Vec<str> = []
+    if !path.starts_with("/") {
+        stack = base.split("/")
+        let _ = stack.pop() ?? return .None
+    }
+    for part in path.split("/") {
+        if part.is_empty() || part == "." { continue }
+        if part == ".." { let _ = stack.pop() ?? return .None }
+        else { stack.push(part.clone()) }
+    }
+    if stack.is_empty() || stack.len() > 64 { return .None }
+    .Some(std.text.join(stack, "/"))
+}
+
+/// Refuse symlinked ancestors on a stable checkout; bound reads on the opened descriptor.
+priv fn bytes(root: str, path: str) -> Option<std.bytes.Bytes> needs { std.sys.Fs } {
+    let parts = path.split("/")
+    let parent = root.clone()
+    for i in 0..parts.len() {
+        if parts[i] == ".." || parts[i] == "." || parts[i].is_empty() { return .None }
+        parent.push("/${parts[i]}")
+        if i + 1 < parts.len() {
+            let stat = std.sys.Fs.lstat(parent) ?? return .None
+            if stat.kind != .Dir { return .None }
+        }
+    }
+    .Some(std.sys.Fs.read_regular_bounded_nofollow(parent, 2097152) ?? return .None)
+}
+
+/// Read HTML attributes after character-reference decoding.
+priv fn attr(doc: dom.Document, i: u64, name: str) -> str {
+    let units = dom.attribute(doc, i, name) ?? return ""
+    std.utf16.utf16_to_utf8_lossy(units)
+}
+
+/// Collect prerequisites before attempting to score a page.
+priv fn metadata(mut input: Input, i: u64) {
+    let tag = input.doc.nodes[i].tag
+    if tag == "link" {
+        let rel = std.text.ascii_lower_str(attr(input.doc, i, "rel")).split_whitespace()
+        if rel.contains("match") || rel.contains("mismatch") {
+            input.links.push(Link {
+                href: attr(input.doc, i, "href"), mismatch: rel.contains("mismatch"),
+            })
+        }
+    }
+    if tag == "meta" {
+        let name = std.text.ascii_lower_str(attr(input.doc, i, "name"))
+        let value = attr(input.doc, i, "content")
+        if name == "fuzzy" { input.fuzzy.push(value.clone()) }
+        if name != "flags" { return }
+        for flag in value.split_whitespace() {
+            if flag == "interact" || flag == "animated" { input.skip = "interaction" }
+            if flag == "paged" || flag == "print" { input.skip = "print" }
+            if flag == "ahem" { input.ahem = true }
+            if flag == "font" { input.skip = "font" }
+        }
+    }
+    if tag == "script" && input.skip.is_empty() { input.skip = "script" }
+    if tag == "iframe" || tag == "object" { input.skip = "embedded-document" }
+}
+
+/// Parse static HTML-compatible XHTML through the same preorder snapshot used by page.
+priv fn document(root: str, path: str) -> Option<Input> needs { std.sys.Fs } {
+    let data = bytes(root, path) ?? return .None
+    let source = std.text.from_utf8_lossy(data.view_of())
+    let parser = web_html.parser()
+    let doc = dom.document()
+    for b in std.bytes.of_str(source) {
+        let _ = web_html.push(mut parser, mut doc, b) ?? return .None
+    }
+    web_html.finish(mut parser, mut doc) ?? return .None
+    let (tree, _) = dom.snapshot_preorder(doc)
+    let input = Input { doc: tree }
+    for i in 0..input.doc.nodes.len() { metadata(mut input, i) }
+    let lower = std.text.ascii_lower_str(source)
+    if lower.contains("ahem") { input.ahem = true }
+    if lower.contains("testharness.js") { input.skip = "testharness" }
+    else if path.contains("-manual.") { input.skip = "interaction" }
+    else if path.contains("-print.") || lower.contains("@page ") { input.skip = "print" }
+    else if lower.contains("@font-face") { input.skip = "font" }
+    else if lower.contains("�") { input.skip = "encoding" }
+    .Some(input)
+}
+
+/// Decode bitmap resources within the same retained pixel budget as the application.
+priv fn bitmap(root: str, base: str, url: str, left: u64) -> Option<display.ImageBlit>
+    needs { std.sys.Fs } {
+    if url.starts_with("data:") { return images.embedded(url, left) }
+    let path = local(base, url) ?? return .None
+    let data = bytes(root, path) ?? return .None
+    let image = images.decode_bytes(data.view_of(), left / 4, left) ?? return .None
+    .Some(images.to_blit(image, 0, 0, image.width, image.height) ?? return .None)
+}
+
+/// Report discarded syntax even if the resulting pictures happen to be identical.
+priv fn sheet(mut input: Input, source: str, inline: bool) {
+    if source.len() > 1048576 - input.sheets.len() {
+        input.skip = "style-limit"
+        return
+    }
+    let lower = std.text.ascii_lower_str(source)
+    if lower.contains("ahem") { input.ahem = true }
+    if lower.contains("@font-face") { input.skip = "font" }
+    for key in css.ignored(source, inline) {
+        if input.unsupported.len() >= 128 { break }
+        if !input.unsupported.contains(key) { input.unsupported.push(key.clone()) }
+    }
+    if !inline { input.sheets.push(source) }
+}
+
+/// Install author sheets in tree order and pass decoded image slots directly to layout.
+priv fn resources(root: str, path: str, mut input: Input) needs { std.sys.Fs } {
+    let left = display.IMAGE_BYTES_MAX
+    input.sizes = Vec.filled(input.doc.nodes.len(), layout.Natural {})
+    let requests: u64 = 0
+    for i in 0..input.doc.nodes.len() {
+        if !input.skip.is_empty() { return }
+        let tag = input.doc.nodes[i].tag
+        if (tag == "table" || tag == "svg" || tag == "canvas" || tag == "input") &&
+            !input.unsupported.contains(tag) { input.unsupported.push(tag.clone()) }
+        let inline = attr(input.doc, i, "style")
+        if !inline.is_empty() { sheet(mut input, inline, true) }
+        if tag == "style" {
+            let text = std.utf16.utf16_to_utf8_lossy(dom.text_content(input.doc, i))
+            sheet(mut input, text.replace("<![CDATA[", "").replace("]]>", ""), false)
+        }
+        if tag == "link" && std.text.ascii_lower_str(attr(input.doc, i, "rel")) == "stylesheet" {
+            requests += 1
+            if requests > 64 {
+                input.skip = "resource-limit"
+                return
+            }
+            let url = attr(input.doc, i, "href")
+            let .Some(file) = local(path, url) else {
+                input.skip = "sheet-url"
+                return
+            }
+            let .Some(data) = bytes(root, file) else {
+                input.skip = "missing-sheet"
+                return
+            }
+            if file == "fonts/ahem.css" { input.ahem = true }
+            else { sheet(mut input, std.text.from_utf8_lossy(data.view_of()), false) }
+        }
+        if tag != "img" { continue }
+        let src = attr(input.doc, i, "src")
+        if src.is_empty() { continue }
+        let slot = input.sources.len()
+        if slot >= display.IMAGES_MAX {
+            input.skip = "image-limit"
+            return
+        }
+        let .Some(blit) = bitmap(root, path, src, left) else {
+            input.skip = "image"
+            return
+        }
+        left -= blit.rgba.len()
+        input.sizes[i] = layout.Natural { slot, width: blit.src_width, height: blit.src_height }
+        input.sources.push(blit)
+    }
+}
+
+/// A truncated display list cannot establish a pass.
+priv fn render(root: str,input: Input) -> Option<Vec<u32>> needs { std.sys.Fs } {
+    let styles = style.from_sheet(input.doc, input.sheets) ?? return .None
+    if input.ahem { return render_ahem(root,input,styles) }
+    let scene = layout.flow_resources(input.doc, styles, 800, 600, input.sizes) ?? return .None
+    let frame = paint.resources(scene, 800, 600, 0, input.sources) ?? return .None
+    if frame.truncated { return .None }
+    let surface = compositor.raster(frame) ?? return .None
+    .Some(surface.pixels)
+}
+
+/// Install only the pinned local fixture, and only under its own family. Generic text
+/// stays on bitmap metrics on both sides of a comparison. Never follow a CSS font URL.
+priv fn render_ahem(root: str,input: Input,styles: Vec<style.Computed>) -> Option<Vec<u32>>
+    needs { std.sys.Fs } {
+    let data = bytes(root,"fonts/Ahem.ttf") ?? return .None
+    let d = fonts.describe(data.view_of(),0,1) ?? return .None
+    if !std.text.eq_ignore_ascii_case(d.family,"Ahem") { return .None }
+    let book = fonts.Book { list: [d] }
+    if !fonts.supply(mut book,1,data.view_of()) { return .None }
+    let scene = layout.flow_fonts(input.doc,styles,800,600,input.sizes,mut book) ?? return .None
+    let frame = paint.resources(scene,800,600,0,input.sources) ?? return .None
+    if frame.truncated { return .None }
+    let fixtures: Vec<font_store.Fixture> = [font_store.Fixture {
+        record: font_store.Record { id: 1 },bytes: std.bytes.Bytes.into_vec(move data)
+    }]
+    provide { font_store.Memory(move fixtures) } {
+        let cache = compositor.font_cache(font_store.Installed.list() ?? return .None)
+        let surface = compositor.raster_installed(frame,mut cache) ?? return .None
+        .Some(surface.pixels)
+    }
+}
+
+test "a reference may ascend to the suite root but cannot escape it" {
+    assert local("css/a/test.xht", "../ref.xht") == .Some("css/ref.xht")
+    assert local("css/a/test.xht", "../../../outside").is_none()
+    assert local("css/a/test.xht", "//other.test/x").is_none()
+    assert local("css/a/test.xht", "/images/red.png") == .Some("images/red.png")
+}

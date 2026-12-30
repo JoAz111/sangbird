@@ -1,0 +1,206 @@
+/// HTML token dispatch and body rules.
+namespace web_html
+
+/// Recover stray end tags, retaining the body on the stack after its end tag.
+priv fn end_tag(mut p: Parser, mut doc: dom.Document, name: str) -> Event fails {
+    Invalid, dom.Invalid
+} {
+    assert !p.open.is_empty()
+    if name == "head" {
+        if p.mode == .InHead {
+            pop(mut p)
+            p.mode = .AfterHead
+        }
+        return .More
+    }
+    if name == "body" {
+        if !scoped(p, doc, "body") { return .More }
+        p.mode = .AfterBody
+        return .More
+    }
+    if name == "html" {
+        if !scoped(p, doc, "body") { return .More }
+        if !p.context.is_empty() {
+            p.mode = .AfterBody
+            return .More
+        }
+        p.mode = .AfterAfterBody
+        return .More
+    }
+    if name == "br" { reconstruct(mut p, mut doc)? }
+    if name == "br" || (name == "p" && !close(mut p, doc, "p", "button $SCOPE")) {
+        let id = insert(mut p, mut doc, name)?
+        if name == "p" { pop(mut p) }
+        return .Inserted { id }
+    }
+    if name == "p" { return .More }
+    if formatting(name) {
+        adopt(mut p, mut doc, name)?
+        return .More
+    }
+    let headings = "h1 h2 h3 h4 h5 h6"
+    let target = if among(name, headings) { headings } else { name }
+    if name == "form" && p.templates.is_empty() {
+        let form = p.form
+        p.form = .None
+        if form is .Some(id) && scoped(p, doc, "form") {
+            implied(mut p, doc, "")
+            let i = p.open.index_of(id) ?? return .More
+            let _ = p.open.remove(i) ?? return .More
+        }
+        return .More
+    }
+    if !among(name, headings) && !among(name, "applet object marquee li dd dt form") &&
+        !among(name, "address article aside blockquote button center details dialog dir div dl") &&
+        !among(name, "fieldset figcaption figure footer header hgroup listing main menu nav") &&
+        !among(name, "ol pre search section summary ul select") {
+        ordinary_end(mut p, doc, name)
+        return .More
+    }
+    let barrier = if name == "li" { "ol ul $SCOPE" } else { SCOPE }
+    if close(mut p, doc, target, barrier) {
+        if among(name, "td th applet object marquee template caption") ||
+            (p.mode == .InCell && among(name, "table tr tbody tfoot thead")) {
+            clear_marker(mut p)
+        }
+    }
+    assert !p.open.is_empty()
+    .More
+}
+
+/// Enter the tokenizer's text submachine only after publishing the start tag.
+priv fn switch_text(mut p: Parser, name: str) {
+    assert p.state == .Data
+    assert !p.open.is_empty()
+    if name == "script" { p.state = .ScriptData }
+    else if name == "textarea" || name == "title" { p.state = .Rcdata }
+    else if among(name, "style xmp iframe noembed noframes noscript") { p.state = .Rawtext }
+    else if name == "plaintext" { p.state = .Plaintext }
+    else { return }
+    p.raw = name.clone()
+    p.original = p.mode
+    p.mode = .Text
+}
+
+/// Emit only the authored insertion when multiple implied elements share a byte.
+priv fn tree(mut p: Parser, mut doc: dom.Document, name: str) -> Event fails {
+    Invalid, dom.Invalid
+} {
+    let closing = p.token.closing
+    assert !name.is_empty()
+    if closing && name == "template" {
+        let _ = end_template(mut p, doc)
+        return .More
+    }
+    if p.mode == .InTemplate {
+        if closing { return .More }
+        template_mode(mut p, name)
+    }
+    if p.mode == .InFrameset || p.mode == .AfterFrameset || p.mode == .AfterAfterFrameset {
+        if closing && name == "frameset" && p.mode == .InFrameset && p.open.len() > 1 {
+            pop(mut p)
+            if p.context.is_empty() && doc.nodes[p.open[p.open.len() - 1]].tag != "frameset" {
+                p.mode = .AfterFrameset
+            }
+            return .More
+        }
+        if closing && name == "html" && p.mode == .AfterFrameset { p.mode = .AfterAfterFrameset }
+        if closing || (!among(name, "html noframes") &&
+            (p.mode != .InFrameset || !among(name, "frame frameset"))) { return .More }
+    }
+    if p.mode == .InHeadNoscript {
+        if closing && name == "noscript" {
+            pop(mut p)
+            p.mode = .InHead
+            return .More
+        }
+        if (closing && name != "br") || (!closing && among(name, "head noscript")) {
+            return .More
+        }
+    }
+    if closing && !among(name, "head html body br") &&
+        (p.mode == .Initial || p.mode == .BeforeHtml || p.mode == .BeforeHead ||
+        p.mode == .InHead || p.mode == .AfterHead) { return .More }
+    if !closing && name == "html" && !p.open.is_empty() {
+        if p.templates.is_empty() { merge_attributes(mut doc, p.open[0], p.token)? }
+        return .More
+    }
+    if !closing && name == "head" && p.mode != .Initial && p.mode != .BeforeHtml &&
+        p.mode != .BeforeHead { return .More }
+    prepare(mut p, mut doc, name, closing)?
+    if !table_token(mut p, mut doc, name, closing)? { return .More }
+    if closing { return end_tag(mut p, mut doc, name)? }
+    start_tag(mut p, mut doc, name)?
+}
+
+/// Dispatch an accepted start token after mode-specific reprocessing.
+priv fn start_tag(mut p: Parser, mut doc: dom.Document, name: str) -> Event fails {
+    Invalid, dom.Invalid
+} {
+    assert !p.token.closing
+    assert !name.is_empty()
+    if name == "body" && p.mode != .AfterHead {
+        if p.templates.is_empty() && p.open.len() > 1 && doc.nodes[p.open[1]].tag == "body" {
+            merge_attributes(mut doc, p.open[1], p.token)?
+            p.frameset_ok = false
+        }
+        return .More
+    }
+    if name == "frameset" && !frameset(mut p, mut doc)? { return .More }
+    if name == "frame" && p.mode != .InFrameset { return .More }
+    if name == "form" && p.form.is_some() && p.templates.is_empty() { return .More }
+    if among(name, "input select") {
+        if p.context == "select" { return .More }
+        if close(mut p, doc, "select", SCOPE) && name == "select" { return .More }
+    }
+    if among(name, "body pre listing li dd dt button applet marquee object table area br") ||
+        among(name, "embed img keygen wbr hr textarea xmp iframe select template") ||
+        (name == "input" && !hidden(p.token)) { p.frameset_ok = false }
+    if p.mode == .AfterBody || p.mode == .AfterAfterBody { p.mode = .InBody }
+    if p.mode == .InBody || p.mode == .InCell || p.mode == .InCaption || table_mode(p) {
+        optional(mut p, doc, name)
+        start_formatting(mut p, mut doc, name)?
+    }
+    let late = p.mode == .AfterHead && metadata(name)
+    if late {
+        let head = p.head ?? fail Invalid { reason: "missing head" }
+        assert doc.nodes[head].tag == "head"
+        p.open.push(head)
+    }
+    let id = insert(mut p, mut doc, name)?
+    if among(name, "svg math") {
+        let ns: dom.Namespace = if name == "svg" { .Svg } else { .Math }
+        adjust(mut doc, id, ns, p.token)?
+        if p.token.self_closing { pop(mut p) }
+        return .Inserted { id }
+    }
+    install_attributes(mut doc, id, p.token)?
+    remember(mut p, doc, id)
+    if late {
+        if !void_element(name) { pop(mut p) }
+        pop(mut p)
+        if !void_element(name) { p.open.push(id) }
+    }
+    if name == "html" { p.mode = .BeforeHead }
+    if name == "head" { p.mode = .InHead }
+    if name == "body" { p.mode = .InBody }
+    if name == "table" { p.mode = .InTable }
+    if name == "form" {
+        if p.templates.is_empty() { p.form = .Some(id) }
+        if table_mode(p) { pop(mut p) }
+    }
+    if name == "frameset" { p.mode = .InFrameset }
+    if name == "template" {
+        if p.templates.len() == DEPTH_MAX { fail Invalid { reason: "template depth" } }
+        let root = dom.fragment(mut doc)?
+        doc.contents.insert(id, root)
+        p.mode = .InTemplate
+        p.templates.push(p.mode)
+    }
+    p.skip_lf = among(name, "textarea pre listing")
+    if name == "noscript" && !p.scripting {
+        if p.mode == .InHead { p.mode = .InHeadNoscript }
+    } else { switch_text(mut p, name) }
+    assert id < doc.nodes.len()
+    .Inserted { id }
+}

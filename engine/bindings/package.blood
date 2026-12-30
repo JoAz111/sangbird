@@ -1,0 +1,10 @@
+/// Web-facing calls on document and element handles.
+Package {
+    name: "bindings"
+    version: "0.0.1"
+    caps: []
+    deps: [
+        Dep { name: "dom", caps: [] }
+        Dep { name: "js", caps: [] }
+    ]
+}

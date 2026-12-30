@@ -1,0 +1,98 @@
+/// ECMA-262 §15.7 AllPrivateIdentifiersValid, PrivateBoundIdentifiers and class early errors.
+namespace syntax
+
+priv struct PrivateNames {
+    active: Vec<u64>
+    saved: Vec<(u64, u64)> = []
+}
+
+/// The sole permitted duplicate is a getter/setter pair of the same staticness.
+priv fn private_key(mut names: PrivateNames, mut seen: std.BTreeMap<u64, u64>, name: u64,
+    element: Node, id: u64) fails { Error } {
+    let accessor = element.flags & (GETTER | SETTER)
+    if seen.get_cloned(name) is .Some(previous) {
+        if accessor == 0 || (previous ^ (element.flags & (GETTER | SETTER | STATIC)))
+            != (GETTER | SETTER) { fail issue(element, "duplicate private name") }
+        seen.insert(name, GETTER | SETTER)
+        return
+    }
+    seen.insert(name, element.flags & (GETTER | SETTER | STATIC))
+    assert name < names.active.len()
+    names.saved.push((name, names.active[name]))
+    names.active[name] = id
+}
+
+/// Predeclare all private names and enforce constructor uniqueness.
+priv fn class_names(t: Tree, n: Node, mut names: PrivateNames) fails { Error } {
+    assert n.kind == .Class
+    let ctor = false
+    let seen: std.BTreeMap<u64, u64> = std.BTreeMap.new()
+    assert n.count >= 2
+    for i in 2..n.count.to_u64() {
+        let item = part(t, n, i)
+        if item.kind == .StaticBlock { continue }
+        let key = part(t, item, 0)
+        if key.kind == .Computed { continue }
+        let id = key.name.to_u64()
+        let text = t.names[id]
+        if key.kind == .Private {
+            if text == "constructor" { fail issue(key, "private constructor") }
+            private_key(mut names, mut seen, id, item, child(t, item, 0))?
+        } else if text == "constructor" {
+            if item.kind == .Field { fail issue(key, "constructor field") }
+            if item.flags & STATIC == 0 {
+                if ctor || item.flags & (ASYNC | GENERATOR | GETTER | SETTER) != 0 {
+                    fail issue(key, "constructor")
+                }
+                ctor = true
+            }
+        } else if text == "prototype" && item.flags & STATIC != 0 {
+            fail issue(key, "static prototype")
+        }
+    }
+}
+
+@derive(Copy)
+priv enum Visit { Node { id: u64 }, Enter { id: u64 }, Leave { mark: u64 } }
+
+/// Resolve nested private names with explicit environment entry and undo events. Schedule
+/// heritage before entering, and all elements after predeclaring even later private fields.
+priv fn private_names(mut t: Tree) fails { Error } {
+    let names = PrivateNames { active: Vec.filled(t.names.len(), NONE) }
+    let stack: Vec<Visit> = [.Node { id: t.root }]
+    // One visit per node plus two events per class.
+    for _ in 0..(3 * t.nodes.len()) {
+        let event = stack.pop() ?? break
+        match event {
+            .Enter { id } => {
+                stack.push(.Leave { mark: names.saved.len() })
+                let n = t.nodes[id]
+                class_names(t, n, mut names)?
+                for i in 2..n.count.to_u64() { stack.push(.Node { id: child(t, n, i) }) }
+            }
+            .Leave { mark } => {
+                // Ends: pop each private declaration once.
+                while names.saved.len() > mark {
+                    let (name, old) = names.saved.pop() ?? break
+                    names.active[name] = old
+                }
+            }
+            .Node { id } => {
+                let n = t.nodes[id]
+                if n.kind == .Class {
+                    stack.push(.Enter { id })
+                    stack.push(.Node { id: child(t, n, 1) })
+                } else if n.kind == .Private {
+                    let key = n.name.to_u64()
+                    if names.active[key] == NONE { fail issue(n, "missing private name") }
+                    t.nodes[id].extra = t.details.len().to_u32()
+                    t.details.push(Detail { private_key: names.active[key] })
+                } else {
+                    for i in 0..n.count.to_u64() { stack.push(.Node { id: child(t, n, i) }) }
+                }
+            }
+        }
+    }
+    assert stack.is_empty()
+    assert names.saved.is_empty()
+}

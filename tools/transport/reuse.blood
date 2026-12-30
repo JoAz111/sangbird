@@ -1,0 +1,105 @@
+/// A deterministic peer closes after the second GET on a persistent socket.
+namespace transport_tests
+
+test "buffer cap is independent of unlimited stream and connection cap" {
+    let url = address.parse("https://local.test:8443/")?
+    let limits = network.Limits { buffer_bytes: 1, stream_bytes: .None, connections: 1 }
+    provide { std.sys.Clock.Fixed, Race(false) } {
+        assert (try network.fetch_with(url, limits, network.Timeouts {})) is .Err(.Limit)
+    }
+    provide { std.sys.Clock.Fixed, Race(false) } {
+        let p = network.client(limits, network.Timeouts {})?
+        defer network.shutdown(move p)
+        let first = network.enqueue(mut p, url, .Document)?
+        let second = network.enqueue(mut p, url, .Image)?
+        assert network.step(mut p).is_none()
+        let event = network.step(mut p) ?? fail network.Failure.Invalid
+        assert event.id == first
+        assert event.result is .Ok(_)
+        assert network.withdraw(mut p, second)
+    }
+}
+
+test "HTTP/1.1 caller first byte budget permits a three second wait" {
+    let url = address.parse("https://local.test:8443/")?
+    provide { std.sys.Clock.Test, Race(false) } {
+        let p = network.timed_pool(network.Timeouts { first_byte_ns: 4000000000 })
+        defer network.shutdown(move p)
+        let id = network.enqueue(mut p, url, .Document)?
+        assert network.step(mut p).is_none()
+        std.sys.Clock.Test.advance(std.time.nanos(3000000000))
+        let event = network.step(mut p) ?? fail network.Failure.Invalid
+        assert event.id == id
+        assert event.result is .Ok(_)
+    }
+}
+
+@derive(Copy)
+priv struct Counts { opened: u64 = 0, sent: u64 = 0, reads: u64 = 0 }
+
+/// Force the race after submission. Any extra dial, downgrade or replay fails the test.
+priv layer Race(partial: bool): transport.Backend {
+    let state: Shared<Mutex<Counts>> = Shared.new_mutex(Counts {})
+    fn wait(_ns: u64) {}
+    fn resolve(_name: str) -> Vec<std.sys.IpAddr> { [.V4(std.sys.Ipv4Addr.LOCALHOST)] }
+    fn start(target: transport.Target) -> u64 {
+        assert target.secure()
+        state.with_mutex { mut c =>
+            if c.opened != 0 {
+                assert c.sent == 2
+                assert !partial
+                assert c.opened == 1
+            }
+            c.opened += 1
+            c.opened
+        }
+    }
+    fn poll(_id: u64) -> transport.Ready {
+        .Secure(transport.Peer { version: .Tls13, certificate: "local.test", alpn: "http/1.1" })
+    }
+    fn send(_id: u64, _bytes: [u8]) {
+        state.with_mutex { mut c =>
+            c.sent += 1
+            c.reads = 0
+        }
+    }
+    fn receive(_id: u64, _max: u64) -> transport.Input fails { transport.Failure } {
+        let c = state.with_mutex { mut s =>
+            s.reads += 1
+            s
+        }
+        if c.sent == 1 && c.reads > 1 { fail .Busy }
+        if c.sent == 2 {
+            if partial && c.reads == 1 { return .Bytes([72]) }
+            return .End
+        }
+        .Bytes(std.bytes.of_str(PAGE))
+    }
+    fn finish(_id: u64) {}
+    fn abort(_id: u64) {}
+    fn release(_id: u64) {}
+}
+
+test "RFC 9112 sections 9.2 and 9.3.1 retry reused GET only before response bytes" {
+    let url = address.parse("https://local.test:8443/")?
+    for partial in [true, false] {
+        provide { std.sys.Clock.Fixed, Race(partial) } {
+            let p = network.pool()
+            defer network.shutdown(move p)
+            for i in 0..2 {
+                let id = network.enqueue(mut p, url, .Document)?
+                let done = false
+                for _ in 0..12 {
+                    if network.step(mut p) is .Some(event) {
+                        assert event.id == id
+                        if partial && i == 1 { assert event.result is .Err(.Truncated) }
+                        else { assert event.result is .Ok(_) }
+                        done = true
+                        break
+                    }
+                }
+                assert done
+            }
+        }
+    }
+}

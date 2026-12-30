@@ -1,0 +1,55 @@
+/// WPT 268d47fe docs/writing-tests/reftests.md: both inclusive bounds must hold.
+namespace csstests
+
+@derive(Copy)
+priv struct Diff { delta: u64 = 0, pixels: u64 = 0, blank: bool = true }
+
+/// Count changed pixels once, even when several channels differ.
+priv fn difference(a: Vec<u32>, b: Vec<u32>) -> Diff {
+    assert a.len() == b.len()
+    let d = Diff {}
+    for i in 0..a.len() {
+        if a[i] != 0xffffffff || b[i] != 0xffffffff { d.blank = false }
+        if a[i] == b[i] { continue }
+        d.pixels += 1
+        for k in 0..4 {
+            let x = ((a[i] >> (8 * k).to_u32()) & 255).to_u64()
+            let y = ((b[i] >> (8 * k).to_u32()) & 255).to_u64()
+            d.delta = std.num.max(d.delta, std.num.max(x, y) - std.num.min(x, y))
+        }
+    }
+    d
+}
+
+test "fuzzy maxima and counts are exact unless a range is given" {
+    let d = difference([0x000000ff, 0xffffffff], [0x020401ff, 0xffffffff])
+    assert d.pixels == 1
+    assert d.delta == 4
+    assert !d.blank
+    assert equivalent(d, "maxDifference=1-4;totalPixels=1") == .Some(true)
+    assert equivalent(d, "5;1") == .Some(false)
+    assert difference([0xffffffff], [0xffffffff]).blank
+}
+
+/// Single numbers are exact, including nonzero minima.
+priv fn within(value: u64, field: str, name: str) -> Option<bool> {
+    let parts = field.split("=")
+    if parts.len() > 2 || (parts.len() == 2 && parts[0] != name) { return .None }
+    let pair = parts[parts.len() - 1].split("-")
+    if pair.len() > 2 { return .None }
+    let low = std.num.parse_u64(pair[0]) ?? return .None
+    let high = std.num.parse_u64(pair[pair.len() - 1]) ?? return .None
+    if low > high { return .None }
+    .Some(low <= value && value <= high)
+}
+
+/// Reject malformed metadata instead of silently choosing a looser tolerance.
+priv fn equivalent(d: Diff, spec: str) -> Option<bool> {
+    if spec.is_empty() { return .Some(d.pixels == 0) }
+    let fields = std.text.join(spec.split_whitespace(), "").split(";")
+    if fields.len() != 2 { return .None }
+    if fields[0].starts_with("totalPixels=") { fields.reverse() }
+    let a = within(d.delta, fields[0], "maxDifference") ?? return .None
+    let b = within(d.pixels, fields[1], "totalPixels") ?? return .None
+    .Some(a && b)
+}

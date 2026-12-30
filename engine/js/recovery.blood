@@ -1,0 +1,110 @@
+/// Task boundaries: a failed script ends alone while its realm keeps serving the document.
+namespace js
+
+priv const REPORTS_MAX: u64 = 64
+priv const REPORT_UNITS_MAX: u64 = 256
+
+/// Each host task starts with fresh execution credit. Retained storage is charged separately.
+priv fn renew(mut vm: Realm) {
+    assert vm.frames.is_empty()
+    assert !vm.waiting
+    vm.steps = 0
+    vm.copied = 0
+}
+
+/// No activation remains to resume, even if the last instruction was a host call.
+pub fn idle(vm: Realm) -> bool { vm.frames.is_empty() }
+
+/// Collect after allocation outgrows the last live set, which keeps tracing cost amortized.
+pub fn pressed(vm: Realm) -> bool {
+    vm.heap.len() >= vm.live_cells + vm.live_cells / 2 + 4096
+        || vm.bytes >= vm.live_bytes + vm.live_bytes / 2 + 4194304
+}
+
+/// Distinguish the realm's own global object from any other method receiver.
+pub fn is_global(vm: Realm, value: Value) -> bool { value == .Object { handle: vm.root } }
+
+/// Build a plain object whose methods suspend into the host under a common prefix.
+pub fn host_object(mut vm: Realm, prefix: str, names: [str]) -> Value fails { Fault } {
+    assert !prefix.is_empty()
+    assert names.len <= ARGS_MAX
+    let result = create(mut vm, false)?
+    for name in names { put(mut vm, result, name, .Native { name: "$prefix.$name" })? }
+    result
+}
+
+/// Throw a host failure at its suspended call, so ordinary guest handlers can catch it.
+pub fn reject(mut vm: Realm, name: str, message: str) fails { Fault } {
+    if !vm.waiting { fail Fault { reason: "no pending host call" } }
+    assert !vm.frames.is_empty()
+    assert !name.is_empty()
+    vm.waiting = false
+    let native = name == "TypeError" || name == "RangeError"
+    let text = Value.Text { units: std.utf16.utf8_to_utf16(message) }
+    let value = error_value(mut vm, if native { name } else { "Error" }, text)?
+    if !native { put(mut vm, value, "name", .Text { units: std.utf16.utf8_to_utf16(name) })? }
+    complete(mut vm, .Throw { value })?
+    // Only an enclosing dispatch can still be waiting after the throw finds its handler.
+    assert !vm.waiting || !vm.frames.is_empty()
+}
+
+/// Abandon every activation after an uncaught exception or an exhausted budget.
+pub fn abort(mut vm: Realm) {
+    vm.frames.clear()
+    vm.stack.clear()
+    vm.exception = .Undefined
+    vm.waiting = false
+    assert vm.frames.is_empty()
+    assert vm.stack.is_empty()
+}
+
+/// Primitive reports need no guest conversion; an object without text stays anonymous.
+priv fn printed(value: Value) -> str {
+    let units = stringify(value) ?? return "object"
+    if units.len() > REPORT_UNITS_MAX { units.truncate(REPORT_UNITS_MAX) }
+    let text = std.utf16.utf16_to_utf8_lossy(units)
+    assert units.len() <= REPORT_UNITS_MAX
+    assert text.len() <= 3 * REPORT_UNITS_MAX
+    text
+}
+
+/// Read only data properties while describing a thrown value.
+priv fn thrown(vm: Realm, value: Value) -> str {
+    if !(value is .Object { .. }) { return printed(value) }
+    let name = get(vm, value, "name")
+    let message = get(vm, value, "message")
+    if name is .Undefined { return "object" }
+    if message is .Undefined { return printed(name) }
+    let text = "${printed(name)}: ${printed(message)}"
+    assert text.len() <= 6 * REPORT_UNITS_MAX + 2
+    text
+}
+
+/// Listener failures never reach dispatchEvent. Retain a bounded description for the host.
+priv fn report(mut vm: Realm, value: Value) {
+    if vm.reports.len() >= REPORTS_MAX { return }
+    let text = thrown(vm, value)
+    vm.reports.push(text)
+    assert vm.reports.len() <= REPORTS_MAX
+    assert !vm.reports.is_empty()
+}
+
+/// Hand over each listener failure once.
+pub fn take_reports(mut vm: Realm) -> Vec<str> {
+    let result = std.mem.take(mut vm.reports)
+    assert vm.reports.is_empty()
+    assert result.len() <= REPORTS_MAX
+    result
+}
+
+/// Charge current names and string payloads, replacing the incremental estimate after a sweep.
+priv fn measure(cell: Cell) -> u64 {
+    let bytes: u64 = 160
+    if cell.boxed is .Text { units } { bytes += 2 * units.len() }
+    for entry in cell.names {
+        bytes += 128 + entry.name.len()
+    }
+    // Later appends and the capacity check rely on at least the fixed descriptor charge.
+    assert bytes >= 128 * (cell.names.len() + 1)
+    bytes
+}

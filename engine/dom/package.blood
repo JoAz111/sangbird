@@ -1,0 +1,6 @@
+/// Mutable tree in a stable node arena owned by one renderer.
+Package {
+    name: "dom"
+    version: "0.0.1"
+    caps: []
+}

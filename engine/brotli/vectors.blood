@@ -1,0 +1,70 @@
+/// Node v26 zlib.brotliCompressSync vectors, hashed before compression.
+namespace web_brotli
+
+priv const HTML: str = "5b9ff783df911af5d9e39a478c0c4dbdd1b50f5b5b9e064618a00ed34380928a42324f50"
+
+/// Supply single octets, exercising output resumption independently of input splits.
+priv fn vector(encoded: str, expected: str) fails { Error, std.Malformed } {
+    let src = std.enc.hex_decode_vec(encoded)?
+    let d = decoder(300000)
+    let out: Vec<u8> = []
+    for b in src {
+        out.append_move(push(mut d, [b], false)?)
+        for _ in 0..20 {
+            if !draining(d) { break }
+            out.append_move(push(mut d, [], false)?)
+        }
+    }
+    out.append_move(push(mut d, [], true)?)
+    assert finished(d)
+    assert std.enc.hex_32(std.crypto.sha256(out)) == expected
+}
+
+test "RFC 7932 raw, empty and dictionary compressed vectors" {
+    vector("3b", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")?
+    vector("0b058068656c6c6f20776f726c6403",
+        "b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9")?
+    vector("${HTML}734824914dde0700",
+        "fd57cfdb81386fe7ef632721b9ba6b00e750b2583312f0e18da5ac0987d9c465")?
+    let links = "1bf905008c532c4993108e46291392716ff880e04eee7e85965046495294289de072e94373"
+    links.push("08882bdb0233ef9f0573f563e4abf223ace30dd13dfa9de8e7c36ffcc15ff81bffe05ffc87")
+    links.push("ffe938fe0a193264c8902143864700")
+    vector(links, "39ae82f5f6c4b6ddebd81dce1baed7b9ac685c809ec627c9c5f5e656aac593a8")?
+}
+
+test "RFC 7932 truncated units never finish and expansion is reserved before output" {
+    let src = std.enc.hex_decode_vec("${HTML}734824914dde0700")?
+    for end in 0..src.len() {
+        let d = decoder(300000)
+        for i in 0..21 {
+            let part = if i == 0 { src[..end] } else { src[..0] }
+            if (try push(mut d, part, true)) is .Err(.Short) { break }
+            assert draining(d)
+            assert i < 20
+        }
+        assert !finished(d)
+    }
+    let tiny = decoder(100)
+    assert (try push(mut tiny, src, true)) is .Err(.Limit)
+    assert tiny.history.is_empty()
+    assert (try push(mut tiny, [], true)) is .Err(.Invalid)
+}
+
+test "RFC 7932 mutated command streams stay bounded" (seed: u64, mut t: std.Tape) {
+    let src = std.enc.hex_decode_vec("${HTML}734824914dde0700")?
+    src[seed%src.len()] ^= (1 + t.pick(255)).to_u8()
+    let d = decoder(300000)
+    for i in 0..32 {
+        let part = if i == 0 { src[..] } else { src[..0] }
+        match try push(mut d, part, true) {
+            .Err(_) => break
+            .Ok(out) => {
+                assert out.len() <= 16384
+                assert d.total <= 300000
+                if finished(d) { break }
+                assert draining(d)
+            }
+        }
+    }
+    assert d.history.len() <= 300000
+}

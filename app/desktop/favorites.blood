@@ -1,0 +1,60 @@
+/// Cra d0fc6914 SpaceColumnView.swift and FavoriteOutlineColors.swift (MIT, see NOTICE.md).
+namespace desktop
+
+/// The selected tile has no favicon color yet, so use Cra's fallback white rim and fill.
+priv fn favorite_style(theme: session.Theme, selected: bool) -> ui.Style {
+    let tones = shell.sidebar_tones(theme.dark)
+    let style = ui.Style { radius: 12.0, squircle: true }
+    if selected {
+        style.bg = .Some(ui.Color.from_rgb(0xffffff, if theme.dark { 0.51 } else { 0.38 }))
+        style.shadow_blur = 2.0
+        style.shadow_dy = 1.0
+        style.shadow_alpha = 0.10
+    } else {
+        style.bg = .Some(tone_color(tones.pill))
+        style.hover_bg = .Some(tone_color(tones.pill_hover))
+    }
+    style
+}
+
+/// Position from the shared hit rectangles, including the last half-point rounding error.
+priv fn favorite_grid(mut v: ui.View<Msg>, s: State, panel: shell.Rect) {
+    let p = s.snap.space
+    let indices: Vec<u64> = []
+    for i in 0..p.items.len() {
+        let row = p.items[i]
+        if row.kind == .Favorite && row.archived == 0 { indices.push(i) }
+    }
+    let width = panel.width - 16.0
+    let gap: f32 = if indices.is_empty() { 6.0 } else { 12.0 }
+    v.rect("space", ui.Box { h: .Fixed(gap) })
+    let n = shell.columns(width, indices.len())
+    let rows = (indices.len() + n - 1) / n
+    for y in 0..rows {
+        if 96.0 + y.to_f64() * 55.0 + 47.0 > panel.height - 48.0 { break }
+        v.row_ix(y, ui.Box { h: .Fixed(47.0) }) { mut v =>
+            let cursor: f64 = 0.0
+            for i in y*n..std.num.min(indices.len(), (y + 1) * n) {
+                let tile = shell.tile_rect(width, indices.len(), i)
+                if tile.x > cursor {
+                    v.rect("gap$i", ui.Box { w: .Fixed((tile.x - cursor).to_f32()) })
+                }
+                let row = p.items[indices[i]]
+                let item = row.id
+                let tile_style = favorite_style(p.theme, p.selected == .Some(item))
+                let style = v.style(painted_style(p.theme, tile_style))
+                let box = ui.Box {
+                    w: .Fixed(tile.width.to_f32()), h: .Fill,
+                    justify: .Center, align: .Center, style
+                }
+                v.row("tile${item.value}", box) { mut v =>
+                    if !site_icon(mut v, s, row, 20.0) { blank_icon(mut v, p.theme) }
+                }
+                v.on_click(.Act(.Select { item }))
+                v.describe_click_label(if row.title.is_empty() { row.live_url } else { row.title })
+                cursor = tile.x + tile.width
+            }
+        }
+        v.rect("space$y", ui.Box { h: .Fixed(8.0) })
+    }
+}

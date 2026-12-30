@@ -1,0 +1,37 @@
+/// Only immutable metadata and integer face handles cross the browser boundary.
+namespace font_store
+
+pub struct Record {
+    pub id: u64, pub index: u64 = 0
+    pub names: Vec<u8> = [], pub head: Vec<u8> = [], pub os: Vec<u8> = []
+    pub variable: bool = false
+}
+
+pub struct Catalog {
+    pub faces: Vec<Record> = []
+    pub serif: str = "", pub sans: str = "", pub mono: str = "", pub system: str = ""
+    pub fallback: Vec<str> = []
+    pub table_bytes: u64 = 0, pub skipped: u64 = 0
+}
+
+pub service Installed default Refuse {
+    fn list() -> Option<Catalog>
+    fn read(id: u64) -> Option<Vec<u8>>
+}
+
+pub layer Refuse: Installed {
+    fn list() -> Option<Catalog> { .None }
+    fn read(_id: u64) -> Option<Vec<u8>> { .None }
+}
+
+pub struct Fixture { pub record: Record, pub bytes: Vec<u8> }
+
+pub layer Memory(move files: Vec<Fixture>): Installed {
+    fn list() -> Option<Catalog> {
+        .Some(Catalog { faces: [f.record.clone() for f in files] })
+    }
+    fn read(id: u64) -> Option<Vec<u8>> {
+        for f in files { if f.record.id == id { return .Some(f.bytes.clone()) } }
+        .None
+    }
+}

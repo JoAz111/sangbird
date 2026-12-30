@@ -1,0 +1,95 @@
+/// OpenType 1.9.1 name IDs 1, 2, 16, 17 and OS/2 usWeightClass, usWidthClass, fsSelection.
+namespace fonts
+
+@derive(Copy, Eq)
+pub enum Style { Normal, Italic, Oblique }
+
+pub struct Description {
+    pub id: u64, pub index: u64 = 0
+    pub family: str, pub subfamily: str = ""
+    pub typographic: str = "", pub typographic_style: str = ""
+    pub weight: u64 = 400, pub width: u64 = 5
+    pub style: Style = .Normal
+    pub variable: bool = false
+}
+
+/// Prefer Windows English then Unicode names. Accept printable ASCII Mac Roman as fallback.
+priv fn label(data: [u8], id: u64) -> str fails { Invalid } {
+    let count = word(data,2)?
+    let storage = word(data,4)?
+    if count > 4096 || storage < 6+count*12 || storage > data.len { fail Invalid {} }
+    let best = 0u64
+    let name = ""
+    for i in 0..count {
+        let p = 6+12*i
+        if word(data,p+6)? != id { continue }
+        let platform = word(data,p)?
+        let enc = word(data,p+2)?
+        let language = word(data,p+4)?
+        let rank = 0u64
+        if platform == 1 && enc == 0 { rank = 1 }
+        if platform == 3 && (enc == 1 || enc == 10 || enc == 0) {
+            rank = if language == 0x409 { 4u64 } else { 2u64 }
+        }
+        if platform == 0 { rank = 3 }
+        if rank <= best { continue }
+        let size = word(data,p+8)?
+        let start = storage+word(data,p+10)?
+        if size == 0 || size > 512 || start+size > data.len { continue }
+        let units: Vec<u16> = []
+        if platform == 1 {
+            for b in data[start..start+size] {
+                if b < 32 || b >= 127 { break }
+                units.push(b.to_u16())
+            }
+            if units.len() != size { continue }
+        } else {
+            if size%2 != 0 { continue }
+            for j in 0..(size/2) { units.push(word(data,start+j*2)?.to_u16()) }
+        }
+        let text = std.utf16.utf16_to_utf8_strict(units) ?? continue
+        if text.contains("\0") || text.trim().is_empty() { continue }
+        name = text
+        best = rank
+    }
+    assert best <= 4
+    assert name.len() <= 768
+    name
+}
+
+/// The host can read these three ranges without reading outlines or font programs.
+pub fn describe_tables(names: [u8], os: [u8], head: [u8], variable: bool, index: u64,
+    id: u64) -> Description fails { Invalid } {
+    if index >= 256 || names.len > 262144 || word(names,0)? > 1 { fail Invalid {} }
+    let family = label(names,1)?
+    let typographic = label(names,16)?
+    if family.is_empty() && typographic.is_empty() { fail Invalid {} }
+    let flags = word(head,44)?
+    let d = Description {
+        id, index, family, subfamily: label(names,2)?, typographic,
+        typographic_style: label(names,17)?, variable
+    }
+    if (flags & 1) != 0 { d.weight = 700 }
+    if (flags & 2) != 0 { d.style = .Italic }
+    if os.len >= 64 {
+        let w = word(os,4)?
+        let width = word(os,6)?
+        let selection = word(os,62)?
+        if w >= 1 && w <= 1000 { d.weight = w }
+        if width >= 1 && width <= 9 { d.width = width }
+        if (selection & 512) != 0 { d.style = .Oblique }
+        else if (selection & 1) != 0 { d.style = .Italic }
+    }
+    assert d.weight >= 1
+    assert d.weight <= 1000
+    assert d.width >= 1
+    assert d.width <= 9
+    d
+}
+
+pub fn describe(data: [u8], index: u64, id: u64) -> Description fails { Invalid } {
+    let dir = directory(data,index)?
+    let variable = table(data,dir,"fvar")?.len > 0
+    describe_tables(table(data,dir,"name")?,table(data,dir,"OS/2")?,table(data,dir,"head")?,
+        variable,index,id)?
+}

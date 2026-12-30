@@ -1,0 +1,49 @@
+/// Cra d0fc6914 MainWindowController.swift:266, SpaceTheme.swift (MIT, see NOTICE.md).
+namespace desktop
+
+test "frame bounds survive session restore without storing the system theme" {
+    provide { std.sys.MemFs } {
+        let ids = navigation.Routes.open()
+        defer navigation.Routes.dispose(move ids)
+        let s = start(.None)
+        let f = WindowFrame { x: -800.0, y: 120.0, width: 640.0, height: 420.0 }
+        assert checked_frame(.Some(WindowFrame { width: 639.0, ..f })).is_none()
+        assert checked_frame(.Some(WindowFrame { height: 419.0, ..f })).is_none()
+        s.frame = checked_frame(.Some(f))
+        s.system_dark = true
+        project(mut s)
+        assert s.snap.space.theme.dark
+        assert save_window(s, "/frame", false)
+        let restored = reopen("/frame", mut ids) ?? fail navigation.Exhausted {}
+        let frame = restored.frame ?? fail navigation.Exhausted {}
+        assert frame.x == -800.0
+        assert frame.height == 420.0
+        assert !restored.snap.space.theme.dark
+    }
+}
+
+test "window follows appearance and forwards Control Command F to the host" {
+    provide { std.sys.Host, ui.WindowHost, std.Unsafe, sandbox_macos.Host } {
+        let ids = navigation.Routes.open()
+        defer navigation.Routes.dispose(move ids)
+        let pool = Vec.new_linear<renderers.Live>()
+        defer shutdown(move pool)
+        let r = ui.app.Runner.open_headless<ui.app.Main, Msg>(.Retina2x)
+        defer r.close()
+        let s = start(.None)
+        assert settle(mut s, mut r, mut ids, mut pool)
+        for mode in ["light", "dark"] {
+            s.system_dark = mode == "dark"
+            project(mut s)
+            r.invalidate(ui.app.MAIN)
+            assert turn(mut s, mut r, mut ids)
+            assert s.snap.space.theme.dark == s.system_dark
+            evidence(mut r, "window-$mode")
+        }
+        let mods = ui.Mods { cmd: true, ctrl: true }
+        assert press_key(mut r, mut s, mut ids, .Char { ch: 'f' }, mods)
+        assert s.fullscreen
+        assert press_key(mut r, mut s, mut ids, .Char { ch: 'f' }, mods)
+        assert !s.fullscreen
+    }
+}

@@ -1,0 +1,17 @@
+/// No path can be supplied to the broker.
+namespace font_store
+
+test "closed by default, memory provider returns bytes only for listed IDs" {
+    provide { Refuse } {
+        assert Installed.list().is_none()
+        assert Installed.read(7).is_none()
+    }
+    let files: Vec<Fixture> = [Fixture { record: Record { id: 7 }, bytes: [1,2,3] }]
+    provide { Memory(move files) } {
+        let .Some(catalog) = Installed.list() else { fail std.NotFound {} }
+        assert catalog.faces[0].id == 7
+        let .Some(bytes) = Installed.read(7) else { fail std.NotFound {} }
+        assert bytes[2] == 3
+        assert Installed.read(8).is_none()
+    }
+}

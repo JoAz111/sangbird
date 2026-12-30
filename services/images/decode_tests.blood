@@ -1,0 +1,37 @@
+/// Exercise real codec bitstreams through both public entry points.
+namespace images
+
+test "lossless formats reproduce both pixels through bytes and data URLs" {
+    let src = image.Image { w: 2, h: 1, pixels: [255, 0, 0, 255, 0, 0, 255, 255] }
+    let files = [
+        image.png_encode(src)?, image.bmp_encode(src)?, image.gif_encode(src)?,
+        image.qoi_encode(src)?, image.webp_encode(src)?, image.ppm_encode(src)?,
+    ]
+    let kinds = ["png", "bmp", "gif", "qoi", "webp", "x-portable-pixmap"]
+    for i in 0..files.len() {
+        let decoded = decode_bytes(files[i], 2, 4096)?
+        assert decoded.rgba == src.pixels
+        let payload = std.enc.base64_str(files[i], .Standard)
+        let url = "data:image/${kinds[i]};base64,$payload"
+        assert decode_data_url(url, 2, 4096)? == decoded
+        assert to_blit(decoded, 1, 2, 3, 4)?.src_width == 2
+        assert (try decode_bytes(files[i], 1, 4096)) is .Err(DecodeError { .. })
+        assert (try decode_bytes(files[i][..5], 2, 4096)) is .Err(DecodeError { .. })
+        assert (try decode_data_url(url, 2, 4)) is .Err(DecodeError { .. })
+    }
+    let jpeg = decode_bytes(image.jpeg_encode(src, 90)?, 2, 4096)?
+    assert jpeg.rgba.len() == 8
+    assert jpeg.rgba[3] == 255
+}
+
+test "corrupt pixels and malformed media headers fail before presentation" {
+    let src = image.Image { w: 1, h: 1, pixels: [12, 34, 56, 78] }
+    let png = image.png_encode(src)?
+    png[42] = png[42] ^ 1
+    assert (try decode_bytes(png, 1, 4096)) is .Err(DecodeError { .. })
+    for url in ["data:image/png;base64,!", "data:text/plain;base64,AA==", "data:image/png,ab"] {
+        assert (try decode_data_url(url, 1, 4096)) is .Err(DecodeError { .. })
+    }
+    let bad = Decoded { width: 2, height: 1, rgba: src.pixels }
+    assert (try to_blit(bad, 0, 0, 1, 1)) is .Err(display.Invalid { .. })
+}

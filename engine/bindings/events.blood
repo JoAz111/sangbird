@@ -1,0 +1,246 @@
+/// Host event records remain addressable after dispatch. Registrations own JS callback roots.
+namespace bindings
+
+pub const EVENT_BASE: u64 = 4 * dom.HANDLE_MAX + 1
+pub const DOCUMENT: u64 = dom.NODES_MAX
+pub const WINDOW: u64 = DOCUMENT + 1
+priv const EVENTS_MAX: u64 = 1024
+pub struct Event {
+    pub kind: str
+    pub bubbles: bool
+    pub cancelable: bool
+    pub target: Option<u64> = .None
+    pub current: Option<u64> = .None
+    pub phase: u64 = 0
+    pub stopped: bool = false
+    pub immediate: bool = false
+    pub canceled: bool = false
+    pub active: bool = false
+}
+
+pub struct Registration {
+    pub node: u64
+    pub entry: dom.Listener
+    pub job: js.Value
+}
+
+pub struct Platform {
+    pub ready: str = "loading"
+    pub events: Vec<Event> = []
+    pub callbacks: Vec<Registration> = []
+    pub positions: Map<u64, u64> = Map.new()
+    priv serial: u64 = 0
+    priv spare: Vec<bool> = []
+}
+
+/// Each realm starts a fresh registration sequence and event handle space.
+pub fn platform() -> Platform { Platform {} }
+
+/// Release records that neither the heap nor an active dispatch can still name.
+pub fn reclaim(mut host: Platform, used: Vec<bool>) {
+    assert used.len() == host.events.len()
+    assert used.len() <= EVENTS_MAX
+    host.spare = []
+    for live in used { host.spare.push(!live) }
+}
+
+/// Reuse a record only after collection proved its old wrapper unreachable.
+pub fn create_event(mut host: Platform, event: Event) -> u64 fails { Rejected } {
+    for i in 0..host.spare.len() {
+        if !host.spare[i] { continue }
+        assert !host.events[i].active
+        host.spare[i] = false
+        host.events[i] = event.clone()
+        return i
+    }
+    let index = host.events.len()
+    if index >= EVENTS_MAX { fail Rejected { reason: "event count" } }
+    host.events.push(event.clone())
+    assert host.events.len() == index + 1
+    assert host.events.len() <= EVENTS_MAX
+    index
+}
+
+/// Document and Window are event targets outside the node arena.
+pub fn receiver(doc: dom.Document, vm: js.Realm, node: Option<u64>) -> js.Value {
+    if node == .Some(WINDOW) { return js.global(vm, "globalThis") }
+    if node == .Some(DOCUMENT) { return .Host { id: 0 } }
+    wrapper(doc, node)
+}
+
+/// Flag mutations apply immediately to the active dispatch continuation.
+priv fn event_call(doc: dom.Document, vm: js.Realm, mut event: Event, call: js.Call)
+    -> Reply fails { Rejected } {
+    let key = call.name
+    assert event.phase <= 3
+    assert event.current.is_none() == (event.phase == 0)
+    if call.kind is .Get {
+        if key == "type" { return .Result { value: .Text {
+            units: std.utf16.utf8_to_utf16(event.kind),
+        } } }
+        if key == "target" { return .Result { value: receiver(doc, vm, event.target) } }
+        if key == "currentTarget" { return .Result { value: receiver(doc, vm, event.current) } }
+        if key == "eventPhase" { return .Result { value: .Number { value: event.phase.to_f64() } } }
+        if key == "bubbles" { return .Result { value: .Boolean { value: event.bubbles } } }
+        if key == "cancelable" { return .Result { value: .Boolean { value: event.cancelable } } }
+        if key == "defaultPrevented" {
+            return .Result { value: .Boolean { value: event.canceled } }
+        }
+        return .Result {}
+    }
+    if !(call.kind is .Method) { fail Rejected {} }
+    if key == "stopPropagation" { event.stopped = true }
+    else if key == "stopImmediatePropagation" {
+        event.stopped = true
+        event.immediate = true
+    } else if key == "preventDefault" {
+        if event.cancelable { event.canceled = true }
+    } else { fail Rejected {} }
+    assert !event.canceled || event.cancelable
+    assert !event.immediate || event.stopped
+    .Result {}
+}
+
+/// Drop the root together with its DOM entry. IDs never repeat after re-registration.
+pub fn forget(mut host: Platform, mut doc: dom.Document, index: u64) fails { Rejected } {
+    let old = host.callbacks.swap_remove(index) ?? fail Rejected {}
+    let e = old.entry
+    let _ = host.positions.remove(e.listener_id) ?? fail Rejected {}
+    if index < host.callbacks.len() {
+        host.positions.insert(host.callbacks[index].entry.listener_id, index)
+    }
+    let removed = dom.remove_listener(mut doc, old.node, e.event_type, e.listener_id, e.capture)
+    assert removed
+    assert host.callbacks.len() < dom.LISTENERS_MAX
+}
+
+/// Match callback identity and capture before assigning a fresh registration serial.
+priv fn register(mut host: Platform, mut doc: dom.Document, vm: js.Realm, node: u64,
+    call: js.Call) -> Reply fails { Rejected, js.Fault, dom.Invalid } {
+    let job = call.args.get(1) ?? fail Rejected {}
+    if job is .Null || job is .Undefined { return .Result {} }
+    if !(job is .Function { .. }) { fail Rejected {} }
+    let kind = std.utf16.utf16_to_utf8_lossy(js.stringify(call.args[0])?)
+    let options = call.args.get(2) ?? js.Value.Undefined
+    let capture = options is .Boolean { value: true } || js.flag(vm, options, "capture")
+    let remove = call.name == "removeEventListener"
+    for serial in dom.listener_ids(doc, node, kind, capture) {
+        let i = host.positions.lookup(serial) ?? fail Rejected {}
+        let c = host.callbacks[i]
+        if c.node == node && c.entry.event_type == kind && c.job == job
+            && c.entry.capture == capture {
+            if remove { forget(mut host, mut doc, i)? }
+            return .Result {}
+        }
+    }
+    if remove { return .Result {} }
+    host.serial += 1
+    let entry = dom.Listener {
+        event_type: kind, listener_id: host.serial, capture, once: js.flag(vm, options, "once"),
+    }
+    let added = dom.add_listener(mut doc, node, entry)?
+    assert added
+    assert dom.listener_ids(doc, node, entry.event_type, capture).contains(host.serial)
+    host.positions.insert(host.serial, host.callbacks.len())
+    host.callbacks.push(Registration { node, entry, job })
+    assert host.callbacks.len() <= dom.LISTENERS_MAX
+    .Result {}
+}
+
+/// Timer IDs and delays use bounded positive integer milliseconds.
+priv fn milliseconds(value: js.Value) -> u64 {
+    if value is .Number { value: n } {
+        if n.is_finite() && n > 0.0 && n < 2147483648.0 { return n.trunc().to_u64() }
+    }
+    0
+}
+
+/// Console output joins primitive arguments; objects need guest conversion and stay opaque.
+priv fn message(args: Vec<js.Value>) -> Vec<u16> {
+    let out: Vec<u16> = []
+    for arg in args {
+        if !out.is_empty() { out.push(32) }
+        out.append_move(js.stringify(arg) ?? std.utf16.utf8_to_utf16("[object]"))
+    }
+    out
+}
+
+/// Only the argument form supported by the VM's public callback entry can be delivered.
+priv fn task(call: js.Call, arg: js.Value, options: js.Value) -> Reply fails { Rejected } {
+    let name = call.name
+    assert call.kind is .Method
+    if listed(name, ["clearTimeout", "clearInterval", "cancelAnimationFrame"]) {
+        return .Cancel { id: milliseconds(arg), animation: name == "cancelAnimationFrame" }
+    }
+    if !(arg is .Function { .. }) { fail Rejected {} }
+    assert !call.args.is_empty()
+    if name == "queueMicrotask" { return .Enqueue { job: arg.clone() } }
+    if name == "requestAnimationFrame" { return .Animation { job: arg.clone() } }
+    if name == "setTimeout" || name == "setInterval" {
+        let argument: Option<js.Value> = .None
+        if call.args.len() > 2 { argument = .Some(call.args[2].clone()) }
+        return .Timer { job: arg.clone(), delay: milliseconds(options),
+            repeat: name == "setInterval", argument }
+    }
+    fail Rejected {}
+}
+
+/// Route platform calls while the VM is suspended. No callback executes on this stack.
+pub fn handle(mut host: Platform, mut doc: dom.Document, mut vm: js.Realm, call: js.Call)
+    -> Reply fails { Rejected, dom.Invalid, js.Fault } {
+    let name = call.name
+    let arg = call.args.get(0) ?? js.Value.Undefined
+    let options = call.args.get(1) ?? js.Value.Undefined
+    if call.receiver is .Host { id } {
+        if id >= EVENT_BASE {
+            let i = id - EVENT_BASE
+            if i >= host.events.len() { fail Rejected {} }
+            return event_call(doc, vm, mut host.events[i], call)?
+        }
+        if id == 0 && name == "readyState" && call.kind is .Get {
+            return .Result { value: .Text { units: std.utf16.utf8_to_utf16(host.ready) } }
+        }
+    }
+    if call.receiver is .Host { id } {
+        if id > dom.HANDLE_MAX { return facade(mut doc, id, call)? }
+        if !(call.kind is .Method) { return property(mut doc, mut vm, call)? }
+    }
+    if !(call.kind is .Method) { return dispatch(mut doc, call)? }
+    if call.receiver is .Object { .. } && name.starts_with("console.") {
+        return .Log { text: message(call.args) }
+    }
+    let bare = call.receiver is .Undefined || js.is_global(vm, call.receiver)
+    if (bare && (name == "Event" || name == "createEvent"))
+        || (call.receiver is .Host { id: 0 } && name == "createEvent") {
+        let kind = std.utf16.utf16_to_utf8_lossy(js.stringify(arg)?)
+        let bubbles = options is .Boolean { value: true } || js.flag(vm, options, "bubbles")
+        let third = call.args.get(2) ?? js.Value.Undefined
+        let cancelable = third is .Boolean { value: true } || js.flag(vm, options, "cancelable")
+        let index = create_event(mut host, Event { kind, bubbles, cancelable })?
+        assert !host.events[index].active
+        return .Result { value: .Host { id: EVENT_BASE + index } }
+    }
+    if name == "addEventListener" || name == "removeEventListener" || name == "dispatchEvent" {
+        let node = if bare { WINDOW } else if call.receiver is .Host { id: 0 } { DOCUMENT }
+            else { node_id(doc, call.receiver)? }
+        if name != "dispatchEvent" { return register(mut host, mut doc, vm, node, call)? }
+        let .Host { id } = arg else { fail Rejected {} }
+        if id < EVENT_BASE || id - EVENT_BASE >= host.events.len() { fail Rejected {} }
+        return .Dispatch { target: node, event: id - EVENT_BASE }
+    }
+    if bare { return task(call, arg, options)? }
+    if call.receiver is .Host { id: 0 } && name == "getElementsByTagName" {
+        let tag = std.text.ascii_lower_str(std.utf16.utf16_to_utf8_lossy(js.stringify(arg)?))
+        let values: Vec<js.Value> = []
+        for i in dom.preorder(doc) {
+            let actual = doc.nodes[i].tag
+            if !actual.starts_with("#") && (tag == "*" || tag == actual) {
+                assert doc.nodes[i].connected
+                values.push(wrapper(doc, .Some(i)))
+            }
+        }
+        assert values.len() <= doc.nodes.len()
+        return .Result { value: js.array_result(mut vm, values)? }
+    }
+    dispatch(mut doc, call)?
+}

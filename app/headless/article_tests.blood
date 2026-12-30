@@ -1,0 +1,50 @@
+/// Opt-in native timings with a real provider; keep filesystem-dependent work out of goldens.
+namespace headless
+
+/// Repeat a ten-word sentence within the HTML input budget. Parsing and listing precede
+/// the timers. Include face demand in layout and browser-side face reads in first paint.
+priv fn article(n: u64,raw: font_store.Catalog,catalog: page.Catalog)
+    needs { font_store.Installed,std.sys.Stdio } fails { page.Problem,display.Invalid } {
+    let html = "<style>body{margin:0}</style><body>"
+    for _ in 0..n/10 { html.push("We set out to see the sun rise at dawn. ") }
+    assert html.len() <= page.INPUT_BYTES_MAX
+    let doc = page.load(html,page.Options { width: 720,height: 480 })?
+    let cache = compositor.font_cache(raw)
+    let start = std.perf.now_ns()
+    provide { Reader } { page.resolve_fonts(mut doc,catalog) }
+    let resolved = std.perf.now_ns()
+    let _ = page.scroll(mut doc,0)?
+    let laid = std.perf.now_ns()
+    let frame = page.frame(mut doc)?
+    assert !frame.truncated
+    assert frame.text_runs[0].face_id != 0
+    let first = compositor.raster_installed(frame,mut cache)?
+    let painted = std.perf.now_ns()
+    let end = page.scroll(mut doc,std.u64.MAX)?
+    assert end > n/2
+    let check = first.pixels[0].to_u64()
+    for i in 0..20 {
+        let _ = page.scroll(mut doc,end-7*i)?
+        let next = page.frame(mut doc)?
+        assert !next.truncated
+        assert !next.text_runs.is_empty()
+        let image = compositor.raster_installed(next,mut cache)?
+        check += image.pixels[720*240+360].to_u64()
+    }
+    let scroll = (std.perf.now_ns()-painted)/20
+    let demand = resolved-start
+    let flow = laid-resolved
+    let paint = painted-laid
+    std.sys.Stdio.eprintln("n=$n demand=$demand flow=$flow paint=$paint scroll=$scroll sum=$check")
+}
+
+test "installed article first paint and retained scrolling" {
+    provide { std.sys.Host,fonts_macos.System } {
+        if (std.os.env("FONT_ARTICLE") ?? "") != "1" { return }
+        let raw = font_store.Installed.list() ?? fail page.Problem { reason: "catalog" }
+        let catalog = catalog_for(raw)
+        let size = raw.table_bytes
+        std.sys.Stdio.eprintln("catalog faces=${raw.faces.len()} table_capacity=$size times=ns")
+        for n in [100000u64,200000u64,400000u64] { article(n,raw,catalog)? }
+    }
+}

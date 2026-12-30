@@ -1,0 +1,129 @@
+/// ECMA-262 §§13.2.10, 15.3. Parenthesized covers share one pass with argument lists.
+namespace syntax
+
+/// Consume only complete directive statements. An operator following a newline can still
+/// extend the literal. A strict directive is known after parsing the formal parameter list.
+priv fn directives(mut p: Parser, params: u64) fails { Error } {
+    assert p.i <= p.source.len()
+    assert params == NONE || p.tree.nodes[params].kind == .Parameters
+    let legacy = false
+    // Ends: each iteration consumes a string and an optional semicolon.
+    while token(p, p.i).kind == .String {
+        legacy = legacy || token(p, p.i).legacy
+        let next = word(p, p.i + 1)
+        let t = token(p, p.i + 1)
+        if next != .Semi && next != .RBrace && !t.newline { break }
+        if power(next) > 0 && power(next) != 17 { break }
+        if t.kind is .Head | .Tail { break }
+        if here(p) == .Directive {
+            if legacy { fail error(p, "legacy directive") }
+            p.ctx.strict = true
+            if params != NONE { p.tree.nodes[params].flags |= DIRECTIVE | STRICT }
+        }
+        let start = stamp(p)
+        let mark = p.values.len()
+        let at = start.at.to_u64()
+        leaf(mut p, .Literal)?
+        semi(mut p)?
+        reduce(mut p, .Statement, mark, start, at, 0)
+    }
+}
+
+/// Delay creating the callee or group until the closing parenthesis reveals the production.
+priv fn cover(mut p: Parser, async_fn: bool, arrow: bool) fails { Error } {
+    let start = stamp(p)
+    assert !async_fn || arrow
+    if async_fn { need(mut p, .KAsync)? }
+    let open = stamp(p)
+    need(mut p, .LParen)?
+    assert p.i > start.index.to_u64()
+    p.jobs.push(.Cover { start, open, mark: p.values.len(), async_fn, arrow })
+    p.jobs.push(.Items { kind: .Group, after: false })
+}
+
+/// Reuse the existing children in place. Scope layout runs later, so no name lookup needs undo.
+priv fn cover_end(mut p: Parser, start: Stamp, open: Stamp, mark: u64,
+    async_fn: bool, arrow: bool)
+    fails { Error } {
+    assert mark <= p.values.len()
+    assert word(p, p.i - 1) == .RParen
+    let begin = start.at.to_u64()
+    if arrow && here(p) == .Arrow && !token(p, p.i).newline {
+        let flags: u64 = if async_fn { ASYNC } else { 0 }
+        let at = open.at.to_u64()
+        reduce(mut p, .Parameters, mark, open, at, flags)
+        p.jobs.push(.Wrap { kind: .Arrow, mark, token: start, begin, flags })
+        p.jobs.push(.Restore { ctx: p.ctx })
+        p.ctx.params = true
+        p.ctx.function = true
+        p.ctx.loops = 0
+        p.ctx.switches = 0
+        p.ctx.label_base = p.labels.len()
+        return body(mut p, true, flags)?
+    }
+    if async_fn {
+        let end = p.values.len()
+        reduce(mut p, .Identifier, end, start, begin, 0)
+        let node = p.values[end]
+        p.tree.nodes[node].end = start.end
+        p.tree.nodes[node].past = open.index
+        let callee = p.values[end]
+        for j in 0..(end - mark) { p.values[end - j] = p.values[end - j - 1] }
+        p.values[mark] = callee
+        reduce(mut p, .Call, mark, open, begin, 0)
+    } else { group(mut p, start, mark)? }
+}
+
+/// Build the ordinary left-associated comma tree from direct cover children only.
+priv fn group(mut p: Parser, start: Stamp, mark: u64) fails { Error } {
+    assert p.i >= start.index.to_u64() + 2
+    assert mark <= p.values.len()
+    if mark == p.values.len() || p.prior == .Comma { fail error(p, "empty group") }
+    if p.values.len() == mark + 1 && top(p).kind != .Spread {
+        return reduce(mut p, .Group, mark, start, start.at.to_u64(), 0)
+    }
+    let ids = p.values.slice(mark, p.values.len())
+    p.values.truncate(mark)
+    let mut_op = start
+    for j in 0..ids.len() {
+        let n = p.tree.nodes[ids[j]]
+        if n.kind == .Spread { fail error(p, "spread in group") }
+        p.values.push(ids[j])
+        if j > 0 {
+            let begin = p.tree.nodes[ids[0]].at.to_u64()
+            reduce(mut p, .Binary, mark, mut_op, begin, 0)
+            let node = p.values[mark]
+            p.tree.nodes[node].end = n.end
+            p.tree.nodes[node].past = n.past
+        }
+        mut_op = Stamp { index: n.past, name: 8, code: .Comma, kind: .Punct, at: n.end, end: n.end }
+    }
+    let begin = start.at.to_u64()
+    reduce(mut p, .Group, mark, start, begin, 0)
+}
+
+priv const FORMAL: u64 = 32768
+priv const NO_AWAIT: u64 = 65536
+
+/// Propagate cover restrictions once in reverse postorder. Nested parameter lists can be
+/// arbitrarily deep; visiting each subtree separately would make default expressions quadratic.
+priv fn cover_context(mut t: Tree, id: u64) fails { Error } {
+    let n = t.nodes[id]
+    if n.parent == NO_ID { return }
+    assert n.parent.to_u64() > id
+    let parent = t.nodes[n.parent]
+    let flags = parent.flags & (FORMAL | NO_AWAIT)
+    if parent.kind == .Parameters {
+        flags |= FORMAL | (parent.flags & STRICT)
+        if parent.flags & ASYNC != 0 { flags |= NO_AWAIT }
+    }
+    if flags == 0 { return }
+    if n.kind is .Function | .Method { return }
+    if parent.kind == .Arrow && n.kind != .Parameters { return }
+    assert n.token <= n.past
+    if n.kind is .Await | .Yield { fail issue(n, "parameter suspension") }
+    if flags & NO_AWAIT != 0 && n.kind == .Identifier && terminal(n) == .KAwait {
+        fail issue(n, "async parameter")
+    }
+    t.nodes[id].flags |= flags
+}

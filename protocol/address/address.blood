@@ -1,0 +1,204 @@
+/// The single bounded URL boundary. Address stores only fully validated standard URLs.
+namespace address
+
+pub const URL_BYTES_MAX: u64 = 1 << 20
+pub struct Address { priv url: std.url.Url }
+
+/// Distinguish the WHATWG ASCII exception before the serialized host loses provenance.
+/// Only inspect special authorities, after std.url has resolved the actual host. Skip
+/// userinfo, path and query; a relative path must never revalidate an inherited ASCII host.
+priv fn unicode_authority(input: str, scheme: str, same_base: bool) -> bool {
+    let text = input.replace("\t", "").replace("\r", "").replace("\n", "").replace("\\", "/")
+    let start: u64 = 0
+    // Ends: consume at most the leading C0 controls and spaces.
+    while start < text.len() && text.byte(start) <= 32 { start += 1 }
+    let explicit = start + scheme.len() < text.len()
+    if explicit {
+        for i in 0..scheme.len() {
+            if std.text.ascii_lower(text.byte(start+i)) != scheme.byte(i) { explicit = false }
+        }
+        explicit = explicit && text.byte(start+scheme.len()) == ':'
+    }
+    if explicit { start += scheme.len()+1 }
+    let before = start
+    // Ends: each iteration consumes a slash, bounded by the normalized input.
+    while start < text.len() && text.byte(start) == '/' { start += 1 }
+    let slashes = start - before
+    if scheme == "file" && slashes != 2 { return false }
+    if (!explicit || same_base) && slashes < 2 { return false }
+    let high = false
+    for i in start..text.len() {
+        let b = text.byte(i)
+        if b == '/' || b == '?' || b == '#' { break }
+        if b == '@' { high = false }
+        if b >= 128 { high = true }
+        if b == '%' && i+2 < text.len() {
+            let lead = std.text.ascii_lower(text.byte(i+1))
+            if lead == '8' || lead == '9' || (lead >= 'a' && lead <= 'f') { high = true }
+        }
+    }
+    high
+}
+
+/// A mapped host containing RTL characters or joiners necessarily has an A-label.
+/// Decode all its labels together so ASCII siblings participate in the Bidi Rule.
+priv fn checked(move url: std.url.Url, input: str, base: str) -> Address fails { std.Malformed } {
+    if url.text.len() > URL_BYTES_MAX { fail std.Malformed { at: 0 } }
+    let result = Address { url: move url }
+    assert !result.url.scheme.is_empty()
+    assert result.url.text.len() > result.url.scheme.len()
+    assert result.url.host.len() <= result.url.text.len()
+    if result.has_domain() && result.url.host.contains("xn--") {
+        let scheme = result.url.scheme
+        if unicode_authority(input, scheme, base == scheme) {
+            let options = std.url.IdnaOptions { verify_dns_length: false, check_hyphens: false }
+            let unicode = std.url.domain_to_unicode_with(result.url.host, options)?
+            if !valid_labels(unicode) { fail std.Malformed { at: 0 } }
+        }
+    }
+    result
+}
+
+/// Refuse oversized source and serialized forms, including percent-encoding expansion.
+pub fn parse(input: str) -> Address fails { std.Malformed } {
+    if input.len() > URL_BYTES_MAX { fail std.Malformed { at: 0 } }
+    let url = std.url.parse(input)?
+    assert !url.text.is_empty()
+    assert url.text.starts_with(url.scheme)
+    checked(move url, input, "")?
+}
+
+/// Resolve against a checked base and apply the same postconditions to replacement hosts.
+pub fn resolve(base: Address, input: str) -> Address fails { std.Malformed } {
+    if input.len() > URL_BYTES_MAX { fail std.Malformed { at: 0 } }
+    assert base.url.text.len() <= URL_BYTES_MAX
+    let url = base.url.resolve(input)?
+    assert !url.text.is_empty()
+    checked(move url, input, base.url.scheme)?
+}
+
+/// WHATWG special schemes use the domain and IP host parser.
+pub fn Address.is_special(a: Address) -> bool {
+    match a.url.scheme {
+        "http" | "https" | "ws" | "wss" | "ftp" | "file" => true
+        _ => false
+    }
+}
+
+/// Canonical special hosts ending in an ASCII numeric label have already parsed as IPv4.
+pub fn Address.has_domain(a: Address) -> bool {
+    let host = a.url.host
+    if !a.is_special() || host.is_empty() || host.starts_with("[") { return false }
+    for b in std.bytes.of_str(host) {
+        if b != '.' && !std.text.is_ascii_digit(b) { return true }
+    }
+    return !std.text.is_ascii_digit(host.byte(host.len()-1))
+}
+
+/// Canonical serialization, retaining bare query and fragment delimiters.
+pub fn Address.href(a: Address) -> str {
+    assert a.url.text.len() <= URL_BYTES_MAX
+    assert a.url.text.starts_with(a.url.scheme)
+    a.url.text.clone()
+}
+
+/// Lowercase scheme without the colon.
+pub fn Address.scheme(a: Address) -> str {
+    assert !a.url.scheme.is_empty()
+    assert std.text.is_ascii(a.url.scheme)
+    a.url.scheme.clone()
+}
+
+/// Check the standard library's userinfo split before exposing either component.
+priv fn credentials(url: std.url.Url) -> (str, str) {
+    let name = url.username()
+    let secret = url.password()
+    assert name.len() + secret.len() <= url.userinfo.len()
+    assert !name.contains(":")
+    assert !secret.contains(":")
+    (name.to_owned(), secret.to_owned())
+}
+
+/// Percent-encoded username.
+pub fn Address.username(a: Address) -> str {
+    credentials(a.url).0
+}
+
+/// Percent-encoded password.
+pub fn Address.password(a: Address) -> str {
+    credentials(a.url).1
+}
+
+/// Serialized host with non-default port.
+pub fn Address.host(a: Address) -> str {
+    assert a.url.host.len() <= a.url.text.len()
+    if a.url.port is .Some(p) {
+        assert !a.url.host.is_empty()
+        return "${a.url.host}:$p"
+    }
+    a.hostname()
+}
+
+/// Host without port, preserving IPv6 brackets.
+pub fn Address.hostname(a: Address) -> str {
+    assert a.url.host.len() <= a.url.text.len()
+    assert !a.url.host.contains("/")
+    a.url.host.clone()
+}
+
+/// Absent and default ports serialize as the empty string.
+pub fn Address.port(a: Address) -> str {
+    if a.url.port is .Some(p) {
+        assert !a.url.host.is_empty()
+        assert a.url.scheme != "file"
+        return "$p"
+    }
+    ""
+}
+
+/// List path or opaque path without query or fragment.
+pub fn Address.pathname(a: Address) -> str {
+    assert a.url.path.len() <= a.url.text.len()
+    assert !a.url.path.contains("#")
+    a.url.path.clone()
+}
+
+/// The query getter hides a bare question mark.
+pub fn Address.search(a: Address) -> str {
+    if a.url.query is .Some(q) && !q.is_empty() {
+        assert q.len() < a.url.text.len()
+        assert !q.contains("#")
+        return "?$q"
+    }
+    ""
+}
+
+/// The fragment getter hides a bare hash.
+pub fn Address.hash(a: Address) -> str {
+    if a.url.fragment is .Some(f) && !f.is_empty() {
+        assert f.len() < a.url.text.len()
+        assert a.url.text.ends_with(f)
+        return "#$f"
+    }
+    ""
+}
+
+/// Serialization only. Opaque origins sharing "null" remain distinct policy identities.
+pub fn Address.origin(a: Address) -> str {
+    serialized_origin(a.url)
+}
+
+/// Restrict blob URL origin derivation to inner HTTP(S) URLs that pass the same IDNA gate.
+priv fn serialized_origin(url: std.url.Url) -> str {
+    if url.scheme == "blob" {
+        let .Ok(inner) = try parse(url.path) else { return "null" }
+        if inner.scheme() != "http" && inner.scheme() != "https" { return "null" }
+        assert inner.is_special()
+        assert !inner.url.host.is_empty()
+        return inner.url.origin()
+    }
+    let origin = url.origin()
+    assert !origin.is_empty()
+    assert origin == "null" || origin.contains("://")
+    origin
+}

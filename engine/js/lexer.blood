@@ -1,0 +1,222 @@
+/// The script frontend accepts ASCII identifiers and keeps string literals as UTF-16 units.
+namespace js
+
+pub struct Fault {
+    pub reason: str
+    pub at: u64 = 0
+    /// Only uncaught guest exceptions have a constructor; diagnostics are guest-controlled.
+    pub constructor: str = ""
+}
+priv const SOURCE_BYTES_MAX: u64 = 1048576
+priv const TOKENS_MAX: u64 = 262144
+pub const STRING_UNITS_MAX: u64 = 65536
+
+@derive(Copy, Eq)
+priv enum Kind { Word, String, Numeric, Punctuation, End }
+
+priv struct Token {
+    kind: Kind
+    at: u64
+    spelling: str = ""
+    units: Vec<u16> = []
+    number: f64 = 0.0
+    newline: bool = false
+}
+
+priv fn initial(b: u8) -> bool {
+    std.text.is_ascii_alpha(b) || b == '_' || b == '$'
+}
+
+/// U+2028 and U+2029 count as line terminators even within comments.
+priv fn line_separator(s: str, at: u64) -> bool {
+    peek(s, at) == 0xe2 && peek(s, at + 1) == 0x80 &&
+        (peek(s, at + 2) == 0xa8 || peek(s, at + 2) == 0xa9)
+}
+
+/// Skip Unicode space separators without accepting arbitrary non-ASCII source bytes.
+priv fn unicode_space(s: str, at: u64) -> u64 {
+    assert s.is_char_boundary(at)
+    assert at < s.len()
+    for white in [
+        "\u{a0}", "\u{1680}", "\u{2000}", "\u{2001}", "\u{2002}", "\u{2003}", "\u{2004}",
+        "\u{2005}", "\u{2006}", "\u{2007}", "\u{2008}", "\u{2009}", "\u{200a}", "\u{202f}",
+        "\u{205f}", "\u{3000}", "\u{feff}",
+    ] { if s[at..].starts_with(white) { return white.len() } }
+    0
+}
+
+/// Decode one escape, retaining lone surrogate units. The caller already consumed `\`.
+priv fn escape(s: str, mut at: u64, mut units: Vec<u16>) -> u16 fails { Fault } {
+    assert at > 0
+    assert s.byte(at - 1) == '\\'
+    let bad = Fault { reason: "string escape", at }
+    if at == s.len() { fail bad }
+    let b = s.byte(at)
+    at += 1
+    if b == 'n' { return 10 }
+    if b == 'r' { return 13 }
+    if b == 't' { return 9 }
+    if b == 'b' { return 8 }
+    if b == 'f' { return 12 }
+    if b == 'v' { return 11 }
+    if b == '0' && !std.text.is_ascii_digit(peek(s, at)) { return 0 }
+    if b >= 128 || std.text.is_ascii_digit(b) { fail bad }
+    if b != 'u' && b != 'x' { return b.to_u16() }
+    let braced = b == 'u' && peek(s, at) == '{'
+    if braced { at += 1 }
+    let start = at
+    let end = if braced { s.len() } else if b == 'u' { at + 4 } else { at + 2 }
+    let value: u64 = 0
+    // Ends: advance by a hex digit until the closing brace or fixed width.
+    while at < end && digit(peek(s, at)) < 16 {
+        value = value * 16 + digit(s.byte(at))
+        if value > 0x10ffff { fail bad }
+        at += 1
+    }
+    if braced {
+        if start == at || peek(s, at) != '}' { fail bad }
+        at += 1
+    } else if at != end { fail bad }
+    if value > 65535 {
+        value -= 65536
+        units.push((0xd800 + value / 1024).to_u16())
+        return (0xdc00 + value % 1024).to_u16()
+    }
+    assert value <= 65535
+    value.to_u16()
+}
+
+/// Only cut a UTF-8 span at ASCII delimiters. Escaped quotes never finish a literal.
+priv fn literal(s: str, mut at: u64) -> Token fails { Fault } {
+    let start = at
+    let quote = s.byte(at)
+    assert quote == '"' || quote == '\''
+    at += 1
+    let from = at
+    let units: Vec<u16> = []
+    // Ends: advance one source byte or consume an entire escape each time.
+    while at < s.len() {
+        let b = s.byte(at)
+        if b == '\n' || b == '\r' { break }
+        at += 1
+        if b != quote && b != '\\' { continue }
+        assert from < at
+        std.utf16.utf8_to_utf16_into(s[from..at - 1], mut units)
+        if units.len() > STRING_UNITS_MAX { fail Fault { reason: "string units", at: start } }
+        if b == quote { return Token { kind: .String, at: start, units } }
+        if peek(s, at) == '\r' || peek(s, at) == '\n' {
+            if s.byte(at) == '\r' && peek(s, at + 1) == '\n' { at += 1 }
+            at += 1
+        } else if line_separator(s, at) { at += 3 }
+        else if peek(s, at) >= 128 {
+            let begin = at
+            at += 1
+            // Ends: a valid UTF-8 scalar spans at most four source bytes.
+            while !s.is_char_boundary(at) { at += 1 }
+            std.utf16.utf8_to_utf16_into(s[begin..at], mut units)
+        } else {
+            let unit = escape(s, mut at, mut units)?
+            units.push(unit)
+        }
+        from = at
+    }
+    fail Fault { reason: "unterminated string", at: start }
+}
+
+/// A single-line comment leaves its terminator for the ordinary whitespace path.
+priv fn comment(s: str, mut at: u64, mut line: bool) fails { Fault } {
+    assert s.byte(at) == '/'
+    let start = at
+    if s[at..].starts_with("//") {
+        // Ends: LF, CR, Unicode separator or end of input.
+        while at < s.len() && s.byte(at) != '\n' && s.byte(at) != '\r' {
+            if line_separator(s, at) { break }
+            at += 1
+        }
+    } else {
+        let end = s.find_from("*/", at + 2) ?? fail Fault { reason: "comment", at }
+        for term in ["\n", "\r", "\u{2028}", "\u{2029}"] {
+            if s[at..end].contains(term) { line = true }
+        }
+        at = end + 2
+    }
+    assert at >= start + 2
+    assert s.is_char_boundary(at)
+}
+
+/// Skip whitespace and complete comments. Unsupported punctuation is a compile error.
+priv fn lex(s: str) -> Vec<Token> fails { Fault } {
+    if s.len() > SOURCE_BYTES_MAX { fail Fault { reason: "source bytes" } }
+    let tokens: Vec<Token> = []
+    let at: u64 = 0
+    let line = false
+    // Ends: each token, space or comment advances the cursor or fails.
+    while at < s.len() {
+        let start = at
+        let b = s.byte(at)
+        assert s.is_char_boundary(at)
+        if b == ' ' || (b >= 9 && b <= 13) {
+            if b == '\r' || b == '\n' { line = true }
+            at += 1
+            continue
+        }
+        if b >= 128 {
+            let separator = line_separator(s, at)
+            let bytes = if separator { 3 } else { unicode_space(s, at) }
+            if bytes == 0 { fail Fault { reason: "unsupported token", at } }
+            line = line || separator
+            at += bytes
+            continue
+        }
+        if s[at..].starts_with("//") || s[at..].starts_with("/*") {
+            comment(s, mut at, mut line)?
+            continue
+        }
+        if tokens.len() == TOKENS_MAX { fail Fault { reason: "tokens", at } }
+        let newline = line
+        line = false
+        if b == '"' || b == '\'' {
+            let token = literal(s, mut at)?
+            token.newline = newline
+            tokens.push(token)
+            continue
+        }
+        let kind = Kind.Punctuation
+        let number = 0.0
+        if std.text.is_ascii_digit(b) || (b == '.' && digit(peek(s, at + 1)) < 10) {
+            number = numeric(s, mut at, true)?
+            if initial(peek(s, at)) || digit(peek(s, at)) < 10 {
+                fail Fault { reason: "numeric suffix", at }
+            }
+            kind = .Numeric
+        } else if initial(b) {
+            kind = .Word
+            // Ends: the identifier or decimal digit run is bounded by the script length.
+            while at < s.len() {
+                let c = s.byte(at)
+                if !std.text.is_ascii_digit(c) && !(kind == .Word && initial(c)) { break }
+                at += 1
+            }
+        } else if b < 128 && "(){}[].,;=+-*/%<>!~?:&|^".contains(s[at..at + 1]) {
+            at += width(s[start..])
+        } else { fail Fault { reason: "unsupported token", at } }
+        assert at > start
+        assert at <= s.len()
+        tokens.push(Token { kind, at: start, spelling: s[start..at].clone(), newline, number })
+    }
+    // One lookahead beyond the last real token is sufficient for statement recognition.
+    tokens.push(Token { kind: .End, at })
+    tokens
+}
+
+/// Longest match prevents splitting shifts and assignment tokens.
+priv fn width(s: str) -> u64 {
+    assert !s.is_empty()
+    assert s.byte(0) < 128
+    for op in [
+        ">>>=", ">>>", ">>=", "<<=", "===", "!==", "**=", "=>", "==", "!=", "++", "--",
+        "**", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "&&", "||", "??", "<=", ">=",
+        "<<", ">>",
+    ] { if s.starts_with(op) { return op.len() } }
+    1
+}

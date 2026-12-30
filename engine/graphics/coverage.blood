@@ -1,0 +1,123 @@
+/// Integrate horizontal intervals exactly at sixteen vertical sample positions.
+namespace graphics
+
+@derive(Copy, Eq)
+pub enum Rule { Nonzero, EvenOdd }
+
+pub struct Mask {
+    pub width: u64 = 0, pub height: u64 = 0
+    pub alpha: Vec<u8> = []
+}
+
+@derive(Copy)
+priv struct Edge { a: Point, b: Point, delta: i64 }
+
+@derive(Copy)
+priv struct Hit { x: f64, delta: i64 }
+
+priv fn bucket(mut rows: Vec<Vec<Edge>>, a: Point, b: Point, mut work: u64) -> bool {
+    if a.y == b.y { return true }
+    let top = a.y.min(b.y).max(0.0).to_u64()
+    let end = std.num.min(a.y.max(b.y).max(0.0).ceil().to_u64(), rows.len())
+    if top >= end { return true }
+    if end-top > work { return false }
+    work -= end-top
+    let delta = if b.y > a.y { 1i64 } else { -1i64 }
+    for y in top..end { rows[y].push(Edge { a, b, delta }) }
+    true
+}
+
+/// The derivative of a unit step distributes its fractional onset over two bins.
+priv fn step_at(mut row: Vec<f64>, x: f64, sign: f64) {
+    let i = x.to_u64()
+    let fraction = x-i.to_f64()
+    assert fraction >= 0.0
+    assert fraction < 1.0
+    assert i+1 < row.len()
+    row[i] += (1.0-fraction)*sign
+    row[i+1] += fraction*sign
+}
+
+priv fn scan(edges: Vec<Edge>, y: f64, rule: Rule, mut row: Vec<f64>, mut hits: Vec<Hit>) {
+    hits.clear()
+    for e in edges {
+        if (e.a.y > y) == (e.b.y > y) { continue }
+        let t = (y-e.a.y)/(e.b.y-e.a.y)
+        assert t >= 0.0
+        assert t <= 1.0
+        let x = e.a.x + (e.b.x-e.a.x)*t
+        hits.push(Hit { x: x.max(0.0).min((row.len()-2).to_f64()), delta: e.delta })
+    }
+    hits.sort_by { a, b =>
+        if a.x < b.x { return .Less }
+        if a.x > b.x { return .Greater }
+        .Equal
+    }
+    let winding = 0i64
+    let inside = false
+    for hit in hits {
+        winding += hit.delta
+        let next = if rule == .EvenOdd { !inside } else { winding != 0 }
+        if next != inside { step_at(mut row, hit.x, if next { 1.0 } else { -1.0 }) }
+        inside = next
+    }
+    assert winding == 0
+    assert !inside
+}
+
+/// Empty storage signals rejection; leave the previous surface untouched.
+pub fn raster(path: Path, width: u64, height: u64, rule: Rule) -> Mask {
+    if path.bad || width == 0 || height == 0 || width > 16384 || height > 16384 {
+        return Mask {}
+    }
+    if width*height > 16777216 { return Mask {} }
+    let rows = Vec.filled<Vec<Edge>>(height, [])
+    let work = 2097152u64
+    let first = Point {}
+    let prev = Point {}
+    for node in path.nodes {
+        if node.start {
+            if !bucket(mut rows, prev, first, mut work) { return Mask {} }
+            first = node.at
+        } else if !bucket(mut rows, prev, node.at, mut work) { return Mask {} }
+        prev = node.at
+    }
+    if !bucket(mut rows, prev, first, mut work) { return Mask {} }
+    let hits: Vec<Hit> = []
+    let row = Vec.filled<f64>(width+2, 0.0)
+    let alpha = Vec.filled<u8>(width*height, 0)
+    for y in 0..height {
+        if rows[y].is_empty() { continue }
+        for i in 0..row.len() { row[i] = 0.0 }
+        for j in 0..16 {
+            let sample = y.to_f64() + (j.to_f64()+0.5)/16.0
+            scan(rows[y], sample, rule, mut row, mut hits)
+        }
+        let area = 0.0
+        for x in 0..width {
+            area += row[x]
+            alpha[y*width+x] = (area.max(0.0).min(16.0)*255.0/16.0+0.5).to_u64().to_u8()
+        }
+    }
+    assert alpha.len() == width*height
+    assert work <= 2097152
+    Mask { width, height, alpha }
+}
+
+pub fn intersect(mut dst: Mask, clip: Mask) -> bool {
+    if dst.width != clip.width || dst.height != clip.height { return false }
+    if dst.alpha.is_empty() || dst.alpha.len() != clip.alpha.len() { return false }
+    for i in 0..dst.alpha.len() {
+        dst.alpha[i] = ((dst.alpha[i].to_u64()*clip.alpha[i].to_u64()+127)/255).to_u8()
+    }
+    true
+}
+
+pub fn clip_rect(mut mask: Mask, left: u64, top: u64, right: u64, bottom: u64) {
+    if mask.width == 0 { return }
+    for i in 0..mask.alpha.len() {
+        let x = i%mask.width
+        let y = i/mask.width
+        if x < left || x >= right || y < top || y >= bottom { mask.alpha[i] = 0 }
+    }
+}

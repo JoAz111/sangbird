@@ -1,0 +1,73 @@
+/// Blood 0.0.25 drops edges with identical endpoints from `show --callers`. Check those
+/// locally on masked source, including calls made from an interpolated expression.
+namespace check
+
+priv fn name_byte(b: u8) -> bool {
+    b == '_' || (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+/// Extract the name before the generic parameters or arguments, including a method owner.
+priv fn declaration(line: str) -> Option<(str, u64)> {
+    let at = line.find("fn ") ?? return .None
+    if at > 0 && name_byte(line.byte(at - 1)) { return .None }
+    let start = at + 3
+    // Ends: consume only spaces before the identifier.
+    while start < line.len() && line.byte(start) == ' ' { start += 1 }
+    let end = start
+    // Ends: one byte of a qualified name per step.
+    while end < line.len() && (name_byte(line.byte(end)) || line.byte(end) == '.') { end += 1 }
+    if end == start { return .None }
+    .Some((line[start..end].clone(), end))
+}
+
+/// A free function named `read` may call `stream.read()`. A method's receiver type
+/// isn't available here, so treat the same selector on any receiver as a potential call.
+priv fn self_use(body: str, name: str, scope: str, method: bool) -> bool {
+    let at: u64 = 0
+    // Ends: each match consumes a nonempty name, and a miss ends the search.
+    while at < body.len() {
+        let start = body.find_from(name, at) ?? return false
+        at = start + name.len()
+        if start > 0 && name_byte(body.byte(start - 1)) { continue }
+        if at < body.len() && name_byte(body.byte(at)) { continue }
+        let before = body[..start].trim_end()
+        if before.ends_with(".") && !method && !before.ends_with("$scope.") { continue }
+        let after = body[at..].trim_start()
+        if after.starts_with("(") || after.starts_with("<") { return true }
+        if after.starts_with(".") { continue }
+        if before.ends_with("=") || before.ends_with("return") { return true }
+        // A function passed to `apply` can call itself without a direct call expression.
+        if (before.ends_with("(") || before.ends_with(",") || before.ends_with("$scope."))
+            && (after.starts_with(")") || after.starts_with(",")) { return true }
+    }
+    false
+}
+
+priv fn inspect_self(mut found: Vec<Finding>, path: str, lines: Vec<str>) {
+    let scope = ""
+    let name = ""
+    let method = false
+    let indent: u64 = 0
+    let opened: u64 = 0
+    for i in 0..lines.len() {
+        let line = lines[i]
+        let code = line.trim()
+        if code.starts_with("namespace ") { scope = code[10..].clone() }
+        let depth = line.len() - line.trim_start().len()
+        let rest = code.clone()
+        if declaration(code) is .Some((full, end)) {
+            let parts = full.split(".")
+            name = parts[parts.len() - 1].clone()
+            method = parts.len() > 1 || depth > 0
+            indent = depth
+            opened = i + 1
+            rest = code[end..].clone()
+        }
+        if name.is_empty() { continue }
+        if self_use(rest, name, scope, method) {
+            report(mut found, .Recursion, path, opened)
+            name = ""
+        }
+        if depth <= indent && code.ends_with("}") { name = "" }
+    }
+}

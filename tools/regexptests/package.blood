@@ -1,0 +1,11 @@
+/// Offline conformance host for the regexp front end.
+Package {
+    name: "regexptests"
+    version: "0.0.1"
+    entry: "regexptests.main"
+    caps: [.Clock, .Env, .Fs, .Stdio]
+    deps: [
+        Dep { name: "regexp", caps: [] }
+        Dep { name: "syntax", caps: [] }
+    ]
+}

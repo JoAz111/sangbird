@@ -1,0 +1,14 @@
+/// IDs and immutable offsets only. No file names, paths or host pointers.
+namespace channel
+
+test "font exchanges are routed and bounded" (seed: u64, mut t: std.Tape) {
+    let id = seed | 1
+    exercise(.Face(id), .Events, mut t)
+    exercise(.FaceRange { id, offset: t.pick(65536), length: 1 + t.pick(65536) }, .Commands, mut t)
+    exercise(.FaceRange { id, offset: 0, length: 0 }, .Commands, mut t)
+    let r = Route { renderer: 1, document: 1 }
+    assert encode(r, .Face(0)).is_none()
+    assert encode(r, .FaceRange { id, offset: std.u64.MAX, length: 1 }).is_none()
+    assert encode(r, .FaceRange { id, offset: 0, length: 83886081 }).is_none()
+    assert encode(r, .FaceRange { id, offset: 1, length: 0 }).is_none()
+}

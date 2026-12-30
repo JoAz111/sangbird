@@ -1,0 +1,105 @@
+/// Reuse the stylesheet grammar for DOM queries. Matching needs no computed style.
+namespace page
+
+/// Evaluate supported compound tests without losing empty attribute values.
+priv fn matches(doc: dom.Document, id: u64, part: css.Compound) -> bool {
+    if doc.nodes[id].tag.starts_with("#") { return false }
+    for probe in part.tests {
+        if probe.group != 0 { return false }
+        if probe.kind == "any" { continue }
+        if probe.kind == "tag" {
+            if doc.nodes[id].tag != probe.name { return false }
+            continue
+        }
+        let units = dom.attribute(doc, id, probe.name) ?? return false
+        if probe.kind == "exists" { continue }
+        let value = std.utf16.utf16_to_utf8_lossy(units)
+        let key = probe.value.clone()
+        if probe.fold {
+            value = std.text.ascii_lower_str(value)
+            key = std.text.ascii_lower_str(key)
+        }
+        if probe.kind == "=" || probe.kind == "id" {
+            if value != key { return false }
+        } else if probe.kind == "~" {
+            let start: u64 = 0
+            let found = false
+            for i in 0..value.len() + 1 {
+                if i < value.len() {
+                    let b = value.byte(i)
+                    if b != 9 && b != 10 && b != 12 && b != 13 && b != 32 { continue }
+                }
+                if value[start..i] == key { found = true }
+                start = i + 1
+            }
+            if !found { return false }
+        } else { return false }
+    }
+    true
+}
+
+/// Propagate matching prefixes down the tree, including every possible descendant anchor.
+priv fn select(doc: dom.Document, selector: css.Selector, mut selected: Vec<bool>) {
+    let n = doc.nodes.len()
+    assert selected.len() == n
+    let count = selector.chain.len()
+    assert count > 0
+    let prefix = Vec.filled(n, false)
+    for step in 0..count {
+        let part = selector.chain[count - step - 1]
+        let current = Vec.filled(n, false)
+        let ancestor = Vec.filled(n, false)
+        for i in 0..n {
+            if doc.nodes[i].parent is .Some(p) {
+                assert p < i
+                ancestor[i] = prefix[p] || (part.relation == " " && ancestor[p])
+            }
+            if step > 0 && part.relation != ">" && part.relation != " " { return }
+            if step == 0 || ancestor[i] { current[i] = matches(doc, i, part) }
+        }
+        prefix = current
+    }
+    for i in 0..n { if prefix[i] { selected[i] = true } }
+}
+
+/// Map compact results back to script wrappers in document order, deduplicating lists.
+priv fn query(mut state: Page, selector: str, all: bool, root: Option<u64>, mode: str)
+    -> js.Value fails {
+    Problem, js.Fault
+} {
+    let bad = Problem { reason: "SyntaxError" }
+    if selector.contains("{") || selector.contains("}") { fail bad }
+    let rules = css.parse("$selector{}") ?? fail bad
+    if rules.is_empty() { fail bad }
+    let (doc, ids) = dom.snapshot_scope(state.doc, root)
+    let selected = Vec.filled(ids.len(), false)
+    for rule in rules { select(doc, rule.selector, mut selected) }
+    let inside = Vec.filled(ids.len(), root.is_none())
+    if root is .Some(scope) {
+        let pos = ids.index_of(scope) ?? return .Null
+        if mode == "matches" { return .Boolean { value: selected[pos] } }
+        if mode == "closest" {
+            for _ in 0..ids.len() {
+                if selected[pos] { return bindings.wrapper(state.doc, .Some(ids[pos])) }
+                pos = doc.nodes[pos].parent ?? break
+            }
+            return .Null
+        }
+        for i in pos + 1..ids.len() {
+            let parent = doc.nodes[i].parent ?? break
+            if parent < pos { break }
+            inside[i] = true
+        }
+    }
+    let values: Vec<js.Value> = []
+    for i in 0..ids.len() {
+        if !selected[i] || !inside[i] { continue }
+        assert state.doc.nodes[ids[i]].connected || root.is_some()
+        assert doc.nodes[i].tag != "#text"
+        let value = bindings.wrapper(state.doc, .Some(ids[i]))
+        if !all { return value }
+        values.push(value)
+    }
+    if !all { return .Null }
+    js.array_result(mut state.vm, values)?
+}

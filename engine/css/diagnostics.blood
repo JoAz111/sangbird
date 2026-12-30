@@ -1,0 +1,42 @@
+/// Report ignored rules and declarations to offline conformance callers.
+namespace css
+
+/// Share the actual token, selector and shorthand grammars with the author cascade.
+pub fn ignored(source: str, inline: bool) -> Vec<str> {
+    let t = tokens(source) ?? return ["syntax-limit"]
+    let names: Vec<str> = []
+    let start: u64 = 0
+    let depth: u64 = if inline { 0 } else { 1 }
+    for i in 0..t.len() + 1 {
+        if names.len() >= 128 { break }
+        if i < t.len() && t[i].depth > depth { continue }
+        if i < t.len() && t[i].depth < depth {
+            if t[i].kind == "{" {
+                let left = start
+                for j in start..i + 1 {
+                    if j < i && (t[j].depth != 0 || t[j].kind != ",") { continue }
+                    if selector(t, left, j).is_none() {
+                        names.push("selector-or-at-rule")
+                        break
+                    }
+                    left = j + 1
+                }
+                start = i + 1
+                continue
+            }
+            if t[i].kind == ";" {
+                names.push("at-rule")
+                start = i + 1
+            }
+            if t[i].kind != "}" { continue }
+        } else if i < t.len() && t[i].kind != ";" { continue }
+        skip(t, mut start, i)
+        if start < i && declaration(t, start, i).is_empty() {
+            let key = t[start].text
+            if key.is_empty() || key.len() > 80 { names.push("invalid-declaration") }
+            else if !names.contains(key) { names.push(key.clone()) }
+        }
+        start = i + 1
+    }
+    names
+}

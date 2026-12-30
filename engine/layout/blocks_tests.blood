@@ -1,0 +1,195 @@
+/// Auto height sums in-flow children; subsequent siblings start after the parent.
+namespace layout
+
+test "saturated content and four saturated edge lengths still form a paintable box" {
+    let doc = dom.document()
+    let p = dom.insert(mut doc, .None, "p", "")?
+    let _ = dom.insert(mut doc, .Some(p), "#text", "x")?
+    let css = "p{width:99999999999999999999px;padding:4000000000px;"
+    css.push("border:900000000px solid red}")
+    let scene = flow_viewport(doc, style.from_sheet(doc, css)?, 700, 500)?
+    assert scene.boxes[0].top.color == .Some(0xff0000)
+    assert scene.boxes[0].width == 5000000
+    assert scene.text_runs[0].text == "x"
+    assert scene.text_runs[0].x == 2000000
+}
+
+test "two wrapped lines occupy the content box between padding and borders" {
+    let doc = dom.document()
+    let p = dom.insert(mut doc, .None, "p", "")?
+    let _ = dom.insert(mut doc, .Some(p), "#text", "  abc   def\n")?
+    let css = "p{width:18px;font-size:8px;padding:2px;border:1px solid blue}"
+    let scene = flow(doc, style.from_sheet(doc, css)?, 100)?
+    assert scene.boxes[0].height == 26
+    assert scene.text_runs.len() == 2
+    assert scene.text_runs[0].x == 3
+    // HTML Rendering: p has 1em block margins outside its border box.
+    assert scene.text_runs[0].y == 11
+    assert scene.text_runs[1].y == 21
+    assert scene.text_runs[1].text == "def"
+}
+
+test "adjacent inline text shares a line with one collapsed separator" {
+    let doc = dom.document()
+    let p = dom.insert(mut doc, .None, "p", "")?
+    let _ = dom.insert(mut doc, .Some(p), "#text", "Hello  ")?
+    let span = dom.insert(mut doc, .Some(p), "span", "")?
+    let _ = dom.insert(mut doc, .Some(span), "#text", "world")?
+    let _ = dom.insert(mut doc, .Some(p), "#text", "!")?
+    let styles = style.from_sheet(doc, "span{color:red}")?
+    let scene = flow(doc, styles, 144)?
+    assert scene.boxes[0].height == 20
+    assert scene.text_runs.len() == 3
+    assert scene.text_runs[1].x == 72
+    assert scene.text_runs[1].y == 16
+    assert scene.text_runs[1].color == 0xff0000
+    assert scene.text_runs[2].x == 132
+    let narrow = flow(doc, styles, 95)?
+    assert narrow.boxes[0].height == 40
+    assert narrow.text_runs[1].x == 0
+    assert narrow.text_runs[1].y == 36
+}
+
+test "visibility reserves height and overflow clips a partially visible glyph" {
+    let doc = dom.document()
+    let p = dom.insert(mut doc, .None, "p", "")?
+    let _ = dom.insert(mut doc, .Some(p), "#text", "Hello")?
+    let div = dom.insert(mut doc, .None, "div", "")?
+    let _ = dom.insert(mut doc, .Some(div), "#text", "Hi")?
+    let source = "p{visibility:hidden}div{height:4px;overflow:hidden}"
+    let scene = flow(doc, style.from_sheet(doc, source)?, 80)?
+    assert scene.text_runs.len() == 1
+    assert scene.text_runs[0].text == "Hi"
+    assert scene.text_runs[0].y == 52
+    assert scene.text_runs[0].height == 4
+}
+
+test "inline blocks share the line and wrap at the content edge" {
+    let doc = dom.document()
+    let root = dom.insert(mut doc, .None, "main", "")?
+    for _ in 0..3 { let _ = dom.insert(mut doc, .Some(root), "span", "")? }
+    let source = "span{display:inline-block;width:20px;height:8px;margin:1px}"
+    let scene = flow(doc, style.from_sheet(doc, source)?, 44)?
+    assert scene.boxes[0].height == 20
+    assert scene.boxes[1].x == 1
+    assert scene.boxes[2].x == 23
+    assert scene.boxes[2].y == 1
+    assert scene.boxes[3].x == 1
+    assert scene.boxes[3].y == 11
+}
+
+test "overflow clips border edges and translucent backgrounds composite over the body canvas" {
+    let doc = dom.document()
+    let html = dom.insert(mut doc, .None, "html", "")?
+    let body = dom.insert(mut doc, .Some(html), "body", "")?
+    let _ = dom.insert(mut doc, .Some(body), "div", "")?
+    let source = "body{margin:0;background:blue;overflow:hidden;width:30px;height:10px}"
+    source.push("div{width:50px;height:20px;background:#ff000080;border:1px solid black}")
+    let scene = flow(doc, style.from_sheet(doc, source)?, 100)?
+    assert scene.background == 0x0000ff
+    assert scene.boxes[1].color.is_none()
+    assert scene.boxes[2].color == .Some(0x80007f)
+    assert scene.boxes[2].width == 30
+    assert scene.boxes[2].height == 10
+    assert scene.boxes[2].right.width == 0
+    assert scene.boxes[2].top.width == 1
+}
+
+test "percentage box sizing, automatic margins, padding and collapsed sibling margins" {
+    let doc = dom.document()
+    let root = dom.insert(mut doc, .None, "main", "")?
+    let _ = dom.insert(mut doc, .Some(root), "section", "")?
+    let _ = dom.insert(mut doc, .Some(root), "article", "")?
+    let source = "main{width:50%;padding:10px;border:2px solid red;margin:0 auto}"
+    source.push("section{box-sizing:border-box;padding:4px;width:100%;max-width:80px;")
+    source.push("height:20px;margin-bottom:8px}article{width:1px;min-width:50%;")
+    source.push("margin-top:5px;height:20px;max-height:10px}")
+    let result = flow(doc, style.from_sheet(doc, source)?, 200)?
+    assert result.boxes[0].x == 38
+    assert result.boxes[0].width == 124
+    assert result.boxes[0].height == 62
+    assert result.boxes[0].left.color == .Some(0xff0000)
+    assert result.boxes[1].x == 50
+    assert result.boxes[1].y == 12
+    assert result.boxes[1].width == 80
+    assert result.boxes[2].y == 40
+    assert result.boxes[2].width == 50
+    assert result.boxes[2].height == 10
+}
+
+test "row flex grow, shrink, gap and stretch" {
+    let doc = dom.document()
+    let root = dom.insert(mut doc, .None, "main", "")?
+    let _ = dom.insert(mut doc, .Some(root), "a", "")?
+    let _ = dom.insert(mut doc, .Some(root), "b", "")?
+    let source = "main{display:flex;gap:10px;height:40px}a,b{flex-basis:20px;flex-grow:1}"
+    let s = style.from_sheet(doc, "${source}b{flex-grow:2}")?
+    let boxes = flow(doc, s, 110)?.boxes
+    assert boxes[1].width == 40
+    assert boxes[1].height == 40
+    assert boxes[2].x == 50
+    assert boxes[2].width == 60
+    let small = flow(doc, s, 30)?
+    assert small.boxes[1].width == 10
+    assert small.boxes[2].x == 20
+}
+
+test "reverse directions and main and cross alignment" {
+    let doc = dom.document()
+    let root = dom.insert(mut doc, .None, "main", "")?
+    let _ = dom.insert(mut doc, .Some(root), "a", "")?
+    let _ = dom.insert(mut doc, .Some(root), "b", "")?
+    let base = "a,b{width:20px;height:10px}main{display:flex;gap:4px;height:60px;"
+    let row = "${base}flex-direction:row-reverse;justify-content:space-between;align-items:center}"
+    let boxes = flow(doc, style.from_sheet(doc, row)?, 100)?.boxes
+    assert boxes[1].x == 80
+    assert boxes[1].y == 25
+    assert boxes[2].x == 0
+    let col = "${base}flex-direction:column;justify-content:center;align-items:flex-end}"
+    let vertical = flow(doc, style.from_sheet(doc, col)?, 100)?
+    assert vertical.boxes[1].x == 80
+    assert vertical.boxes[1].y == 18
+    assert vertical.boxes[2].y == 32
+    let reverse = "${base}flex-direction:column-reverse;justify-content:flex-end}"
+    let back = flow(doc, style.from_sheet(doc, reverse)?, 100)?
+    assert back.boxes[1].y == 14
+    assert back.boxes[2].y == 0
+}
+
+test "relative offsets preserve flow and absolute descendants use positioned padding box" {
+    let doc = dom.document()
+    let root = dom.insert(mut doc, .None, "main", "")?
+    let first = dom.insert(mut doc, .Some(root), "div", "")?
+    let _ = dom.insert(mut doc, .Some(first), "a", "")?
+    let hidden = dom.insert(mut doc, .Some(root), "aside", "")?
+    let _ = dom.insert(mut doc, .Some(hidden), "a", "")?
+    let _ = dom.insert(mut doc, .None, "footer", "")?
+    let source = "main{position:relative;top:5px;left:3px;height:50vh;width:50vw}"
+    source.push("div{visibility:hidden;height:12px}aside{display:none}")
+    source.push("a{visibility:visible;position:absolute;right:2px;bottom:1px;width:6px;height:4px}")
+    let scene = flow_viewport(doc, style.from_sheet(doc, source)?, 200, 80)?
+    assert scene.boxes.len() == 4
+    assert scene.boxes[1].height == 12
+    assert !scene.boxes[1].visible
+    assert scene.boxes[2].visible
+    assert scene.boxes[2].x == 95
+    assert scene.boxes[2].y == 40
+    assert scene.boxes[3].y == 40
+}
+
+test "a nested block establishes the next sibling position" {
+    let doc = dom.document()
+    let root = dom.insert(mut doc, .None, "div", "")?
+    let _ = dom.insert(mut doc, .Some(root), "div", "")?
+    let _ = dom.insert(mut doc, .None, "div", "")?
+    let styles: Vec<style.Computed> = [
+        style.Computed { width: .Some(5) },
+        style.Computed { height: .Some(3) },
+        style.Computed { height: .Some(1) },
+    ]
+    let result = flow(doc, styles, 12)?
+    assert result.boxes[0].height == 3
+    assert result.boxes[1].width == 5
+    assert result.boxes[2].y == 3
+    assert result.boxes[2].width == 12
+}

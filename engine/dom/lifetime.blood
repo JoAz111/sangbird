@@ -1,0 +1,98 @@
+/// Generation-checked external keys; internal edges stay compact and never cross a sweep.
+namespace dom
+
+pub const HANDLE_MAX: u64 = 4294967296 * NODES_MAX
+
+/// Empty tags cannot come from either the tokenizer or scripted creation.
+pub fn occupied(doc: Document, id: u64) -> bool {
+    id < doc.nodes.len() && !doc.nodes[id].tag.is_empty()
+}
+
+/// Zero belongs to the document. Generation zero preserves the initial wrapper numbering.
+pub fn handle(doc: Document, id: u64) -> u64 requires occupied(doc, id) {
+    let value = doc.nodes[id].generation.to_u64() * NODES_MAX + id + 1
+    assert value <= HANDLE_MAX
+    value
+}
+
+/// Reject both a newly vacated slot and a stale generation after reuse.
+pub fn resolve(doc: Document, value: u64) -> Option<u64> {
+    if value == 0 || value > HANDLE_MAX { return .None }
+    let id = (value - 1) % NODES_MAX
+    if !occupied(doc, id) { return .None }
+    assert id < doc.nodes.len()
+    if doc.nodes[id].generation.to_u64() != (value - 1) / NODES_MAX { return .None }
+    assert handle(doc, id) == value
+    .Some(id)
+}
+
+/// Amortize tracing over allocations, including when JS itself allocates very little.
+pub fn pressed(doc: Document) -> bool {
+    doc.allocations >= 512 + doc.collected / 2 ||
+        (doc.allocations > 0 && doc.nodes.len() == NODES_MAX && doc.free.is_empty())
+}
+
+/// Drop values before making the slot available. Retire exhausted generations permanently.
+priv fn release(mut doc: Document, id: u64) {
+    assert !doc.nodes[id].connected
+    assert occupied(doc, id)
+    let slot = doc.nodes[id].payload
+    let _ = doc.contents.remove(id)
+    doc.payload_bytes -= doc.nodes[id].tag.len()
+    if doc.nodes[id].tag.starts_with("#") {
+        doc.payload_bytes -= 2 * doc.characters[slot].len()
+        doc.characters[slot] = []
+        doc.spare_data.push(slot)
+    } else if slot != 0 {
+        for a in doc.attributes[slot] {
+            doc.units -= a.value.len()
+            doc.payload_bytes -= a.name.len() + std.mem.size_of<Attribute>()
+        }
+        doc.attributes[slot] = []
+        doc.spare_attributes.push(slot)
+    }
+    let generation = doc.nodes[id].generation
+    if generation < std.u32.MAX {
+        generation += 1
+        doc.free.push(id)
+    }
+    doc.nodes[id] = Node { tag: "", parent: .None, generation }
+}
+
+/// Caller has traced complete connected components and pruned unreachable listeners.
+pub fn sweep(mut doc: Document, live: Vec<bool>) requires live.len() == doc.nodes.len() {
+    doc.allocations = 0
+    for node in doc.listeners.keys_view() { assert node >= NODES_MAX || live[node] }
+    let remaining: Vec<Instruction> = []
+    for t in doc.targets {
+        if live[t.id] { remaining.push(t.clone()) }
+    }
+    doc.targets = remaining
+    for i in 0..live.len() {
+        if live[i] || !occupied(doc, i) { continue }
+        if !doc.pending.records.is_empty() {
+            doc.pending = Changes { all: true }
+        }
+        release(mut doc, i)
+    }
+    doc.collected = doc.nodes.len() - doc.free.len()
+    assert doc.free.len() <= doc.nodes.len()
+    assert doc.characters.len() <= NODES_MAX
+}
+
+test "a stale handle never revives when slot and payload are reused" (seed: u64, mut t: std.Tape) {
+    let d = document()
+    let expired: Vec<u64> = []
+    for _ in 0..64 {
+        let id = if t.pick(2) == 0 { create_text(mut d, "é")? }
+            else { create_element(mut d, "p")? }
+        let key = handle(d, id)
+        assert resolve(d, key) == .Some(id)
+        for old in expired { assert resolve(d, old).is_none() }
+        expired.push(key)
+        sweep(mut d, [false])
+        assert resolve(d, key).is_none()
+    }
+    assert d.nodes.len() == 1
+    assert d.characters.len() <= 1
+}

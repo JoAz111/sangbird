@@ -1,0 +1,21 @@
+/// Widths are face-local. A cache hit must include the entire key, including fractional size.
+namespace fonts
+
+test "word measurements separate face, size and text" {
+    let data = fixture()
+    let a = parse(data)?
+    std.bytes.store_u16_be_slice(mut data,444,800)
+    let b = parse(data)?
+    let first = measure_word(mut a,"a",12.0)?
+    assert !first.hit
+    assert measure_word(mut a,"a",12.0)?.hit
+    assert !measure_word(mut a,"b",12.0)?.hit
+    let other = measure_word(mut b,"a",12.0)?
+    assert !other.hit
+    assert other.width != first.width
+    let scaled = measure_word(mut a,"a",12.001)?
+    assert !scaled.hit
+    assert scaled.width == measure(a,"a",12.001)?
+    clear_words(mut a)
+    assert !measure_word(mut a,"a",12.0)?.hit
+}

@@ -1,0 +1,85 @@
+/// Guest programs exercise the same stack, host boundary and safe points as the page.
+namespace js
+
+/// Evaluate a predicate with all intermediate states subjected to tracing.
+priv fn check_script(source: str) fails { Fault } {
+    let vm = realm()
+    start(mut vm, source)?
+    for _ in 0..STEPS_MAX {
+        let stop = run(mut vm, 1)?
+        let _ = collect(mut vm, [])
+        if stop is .Done { break }
+        assert stop is .Yield
+    }
+    assert vm.frames.is_empty()
+    assert global(vm, "ok") == .Boolean { value: true }
+}
+
+test "strict equality and SameValue distinguish NaN and signed zero" {
+    let s = "var ok = -0 === 0 && !Object.is(-0, 0) && !(NaN === NaN)"
+    s.push(" && Object.is(NaN, NaN) && Number('010') === 10 && Number('+010') === 10")
+    check_script(s)?
+}
+
+test "ordinary primitive conversion precedes abstract equality and comparison" {
+    let s = "var ok = [] == '' && [] == ![] && ({}) == '[object Object]'"
+    s.push(" && '10' < [2] && [1, 2] + '' === '1,2'")
+    s.push(" && ({ valueOf: function() { return 5; } }) + 1 === 6")
+    check_script(s)?
+}
+
+test "conversion order and rejected object results" {
+    let s = "var a={valueOf:function(){return 2},toString:function(){return 's'}};"
+    s.push("var ok = +a === 2 && String(a) === 's';")
+    s.push("a.valueOf = a.toString = function(){return this};")
+    s.push("try { +a; ok=false } catch(e) { ok = ok && e instanceof TypeError }")
+    check_script(s)?
+}
+
+test "nested arrays resume element string conversion and stop at cyclic references" {
+    let s = "var x={toString:function(){return 'x'}};var a=[1,[2,x]];a.push(a);"
+    s.push("var ok=a+''==='1,2,x,' && a.join(':')==='1:2,x:'")
+    check_script(s)?
+}
+
+test "loops nested labeled transfers and switch fallthrough" {
+    let s = "var n=0; outer: for(let i=0;i<5;i++){if(i==2)continue outer;n+=i}"
+    s.push("do{n--}while(n>6);while(n<10){n++;if(n==8)break}")
+    s.push("switch(n){case 8:n++;case 9:n++;break;default:n=0}var ok=n===10")
+    check_script(s)?
+}
+
+test "catch TDZ and const errors, finally replaces a return across calls" {
+    let s = "var n=0;try{ x; let x=1 }catch(e){if(e.name=='ReferenceError')n++}"
+    s.push("try{const x=2;x=3}catch(e){if(e.name=='TypeError')n++}")
+    s.push("function f(){try{return 4}finally{return 7}}")
+    s.push("function g(){throw 9}try{g()}catch(e){n+=e}finally{n++}")
+    s.push("var ok=n===12 && f()===7")
+    check_script(s)?
+}
+
+test "new prototype method lexical this and arguments" {
+    let s = "function C(x){this.x=arguments[0]} C.prototype.f=function(){return ()=>this.x};"
+    s.push("var a=new C(3); a.x+=2; var ok=a instanceof C && a.f()()===5 && 'f' in a")
+    check_script(s)?
+}
+
+test "ASI after return and before an update across a multiline comment" {
+    let s = "function f(){return\n42}var x=1\nvar y=0\nx/*\n*/++y\nvar ok=f()===undefined"
+    s.push(" && x===1 && y===1")
+    check_script(s)?
+}
+
+test "line terminators across comments and restricted productions" {
+    let s = "function f(){return/*\u{2028}*/1}// ignored\u{2029}var ok=f()===undefined"
+    check_script(s)?
+    let vm = realm()
+    for bad in [
+        "throw\n3", "let a=0;var a", "const x;", "var a=0x;", "var a=1__2", "var a=2e+",
+        "break;", "continue;", "var a='\\u{110000}'", "var a='\\x0'", "var a='\\u{}'",
+    ] {
+        assert (try start(mut vm, bad)) is .Err(Fault { .. })
+        assert vm.code.is_empty()
+        assert global(vm, "a") is .Undefined
+    }
+}

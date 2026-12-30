@@ -1,0 +1,49 @@
+/// Cra d0fc6914 SpaceDock.swift and SidebarView.swift (MIT, see NOTICE.md).
+namespace shell
+
+@derive(Copy)
+pub struct DockCell { pub target: HitTarget, pub rect: Rect, pub diameter: f64 }
+
+/// Give the current space a 22-point cell when squeezed. Clip overflowing cells to the
+/// strip between the end buttons, keeping the active space as close to center as possible.
+pub fn dock_cells(panel: Rect, snap: session.Snapshot) -> Vec<DockCell> {
+    let n = snap.destinations.len()
+    assert n > 0
+    assert n <= 32
+    let room = (panel.width - 83.0).max(0.0)
+    let even = ((room * 2.0 / n.to_f64()).floor() / 2.0).min(34.0)
+    let squeezed = n > 1 && even < 22.0
+    let narrow = if squeezed {
+        (((room - 22.0) * 2.0 / (n - 1).to_f64()).floor() / 2.0).max(8.0)
+    } else { even }
+    let wide = if squeezed { 22.0 } else { even }
+    let total = wide + (n - 1).to_f64() * narrow
+    let left = panel.x + (panel.width - room) / 2.0
+    let x = panel.x + (panel.width - total) / 2.0
+    if total > room {
+        for i in 0..n {
+            if snap.destinations[i].id != snap.space.id { continue }
+            let shift = i.to_f64() * narrow + (wide - room) / 2.0
+            x = left - shift.clamp(0.0, total - room)
+            break
+        }
+    }
+    let cells: Vec<DockCell> = []
+    let y = panel.y + panel.height - 40.0
+    for d in snap.destinations {
+        let current = d.id == snap.space.id
+        let end = x + (if current { wide } else { narrow })
+        let start = x.max(left)
+        let width = end.min(left + room) - start
+        if width > 0.0 {
+            let diameter = if squeezed && !current { 4.0 } else { 8.0 }
+            let rect = Rect { x: start, y, width, height: 32.0 }
+            cells.push(DockCell { target: .SpaceDot { space: d.id }, rect, diameter })
+        }
+        x = end
+    }
+    let plus = Rect { x: panel.x + panel.width - 42.0, y, width: 32.0, height: 32.0 }
+    cells.push(DockCell { target: .DockPlus, rect: plus, diameter: 0.0 })
+    assert cells.len() <= n + 1
+    cells
+}

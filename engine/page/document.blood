@@ -1,0 +1,254 @@
+/// One renderer document: a resumable parser, a script realm, style state and a final frame.
+namespace page
+
+pub const INPUT_BYTES_MAX: u64 = web_html.BODY_BYTES_MAX
+pub struct Problem { pub reason: str, pub at: u64 = 0 }
+@derive(Copy)
+pub struct Options {
+    pub width: u64 = 16
+    pub height: u64 = 8
+    pub stress: bool = false
+}
+
+pub struct Page {
+    priv book: fonts.Book = fonts.Book {}
+    priv font_revision: Option<(u64,u64)> = .None
+    priv navigation: Option<Navigation> = .None
+    priv media: Media = Media {}
+    priv viewport: Viewport = Viewport {}
+    priv options: Options
+    priv parser: web_html.Parser = web_html.parser()
+    priv insertion: bool = false
+    priv written: u64 = 0
+    priv pending_script: Option<str> = .None
+    priv remainder: str = ""
+    priv doc: dom.Document = dom.document()
+    // The scheduler resumes in 256-step slices. Stop runaway tasks after 32768 full slices.
+    priv vm: js.Realm = js.realm_with_limit(8388608)
+    priv rules: Vec<css.Rule> = []
+    priv sheet_revision: u64 = 0
+    priv platform: bindings.Platform = bindings.platform()
+    priv dispatches: Vec<EventDispatch> = []
+    priv timers: Map<u64, Timer> = Map.new()
+    priv deadlines: std.BTreeMap<(u64, u64), bool> = std.BTreeMap.new()
+    priv frames: Map<u64, js.Value> = Map.new()
+    priv frame_id: u64 = 0
+    priv frame_due: u64 = 0
+    priv now_ms: u64 = 0
+    priv timer_id: u64 = 0
+    priv timer_bytes: u64 = 0
+    priv loaded: bool = false
+    priv trace: str = ""
+    priv muted: bool = false
+    priv truncated: bool = false
+    priv jobs: Vec<js.Value> = []
+    priv first_job: u64 = 0
+    priv draining: bool = false
+    priv queued: u64 = 0
+    priv bytes: u64 = 0
+    priv prefix: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv failed: bool = false
+}
+
+/// Replay equality includes every node and box. The host can see only trace and display data.
+@derive(Eq)
+pub struct Output {
+    pub frame: display.Frame
+    pub trace: str
+    priv doc: dom.Document
+    priv scene: layout.Scene
+}
+
+/// Install precisely the guest globals that have bindings in this renderer.
+pub fn begin(options: Options) -> Page fails { Problem } {
+    let state = Page { options }
+    try {
+        display.validate(display.Frame { width: options.width, height: options.height })?
+        js.expose(mut state.vm, "document", .Host { id: 0 })?
+        for name in ["queueMicrotask", "setTimeout", "clearTimeout", "createEvent", "Event",
+            "addEventListener", "removeEventListener", "dispatchEvent", "setInterval",
+            "clearInterval", "requestAnimationFrame", "cancelAnimationFrame"] {
+            js.expose(mut state.vm, name, .Native { name: name.clone() })?
+        }
+        js.expose(mut state.vm, "undefined", .Undefined)?
+        let global = js.global(state.vm, "globalThis")
+        for name in ["window", "self"] { js.expose(mut state.vm, name, global)? }
+        let console = js.host_object(mut state.vm, "console", [
+            "log", "info", "warn", "error", "debug",
+        ])?
+        js.expose(mut state.vm, "console", console)?
+    } catch {
+        display.Invalid { reason } => fail Problem { reason }
+        js.Fault { reason, at } => fail Problem { reason, at }
+    }
+    assert state.doc.nodes.is_empty()
+    assert state.jobs.is_empty()
+    state
+}
+
+/// Style resolution waits until commit because scripts can invalidate arbitrary ancestors.
+priv fn accept(mut state: Page, event: web_html.Event) fails {
+    Problem, bindings.Rejected
+} {
+    assert !state.draining
+    assert state.jobs.is_empty()
+    if event is .Script { source } {
+        parser_script(mut state, source)?
+        return
+    }
+    publish(mut state, event)?
+}
+
+/// A write can synchronously publish elements and styles inside a running script.
+priv fn publish(mut state: Page, event: web_html.Event) fails { Problem } {
+    assert !state.loaded || event is .Style { .. }
+    assert !(event is .Script { .. })
+    match event {
+        .More => {}
+        .Inserted { id } => {
+            if dom.attribute(state.doc, id, "id").is_some() {
+                let name = label(state.doc, id)
+                record(mut state, "insert $name")
+            }
+        }
+        .Style { source } => {
+            let more = css.parse(source) ?? {
+                complain(mut state, "stylesheet capacity")
+                return
+            }
+            if more.len() > css.RULES_MAX - state.rules.len() {
+                complain(mut state, "stylesheet rules")
+                return
+            }
+            if !more.is_empty() {
+                state.rules.append_move(more)
+                state.sheet_revision += 1
+            }
+        }
+        .Script { .. } => fail Problem { reason: "nested execution" }
+        .External { id } => complain(mut state, "unavailable ${label(state.doc, id)}")
+    }
+}
+
+/// A parser or arena limit keeps the tree built so far. The remaining input is ignored.
+priv fn truncate(mut state: Page, reason: str) {
+    assert !state.loaded
+    assert js.idle(state.vm)
+    state.truncated = true
+    complain(mut state, "truncated at ${state.bytes}: $reason")
+}
+
+/// Deliver any byte partition. A failed load cannot be resumed or committed.
+pub fn feed(mut state: Page, bytes: [u8]) fails { Problem } {
+    if state.failed || state.loaded { fail Problem { reason: "closed parser" } }
+    if state.bytes == 0 {
+        let n = std.num.min(web_html.PRESCAN_BYTES - state.prefix.len(), bytes.len)
+        state.prefix.push_bytes(bytes[..n])
+        if state.prefix.len() < web_html.PRESCAN_BYTES { return }
+        start_input(mut state)?
+        let jobs = Schedule {}
+        consume(mut state, bytes[n..], mut jobs, false)?
+        return
+    }
+    let schedule = Schedule {}
+    consume(mut state, bytes, mut schedule, false)?
+    assert schedule.count == 0
+    assert schedule.block.is_none()
+}
+
+/// Release the prescan window once, at 1024 bytes or EOF for small pages.
+priv fn start_input(mut state: Page) fails { Problem } {
+    assert state.bytes == 0
+    assert state.prefix.len() <= web_html.PRESCAN_BYTES
+    let prefix = std.mem.take(mut state.prefix)
+    state.parser.encoding = web_html.sniff(prefix)
+    let schedule = Schedule {}
+    consume(mut state, prefix, mut schedule, false)?
+}
+
+/// Expose the finished DOM to tree-construction comparisons without laying it out.
+pub fn parsed(move state: Page) -> dom.Document requires state.loaded {
+    assert state.jobs.is_empty()
+    state.doc
+}
+
+/// A loading host can suspend at a parser checkpoint. The byte offset always names
+/// the next unread byte, including after a script end tag split across input chunks.
+priv fn consume(mut state: Page, bytes: [u8], mut schedule: Schedule, loading: bool)
+    fails { Problem }
+{
+    if state.failed || state.loaded { fail Problem { reason: "closed parser" } }
+    if state.truncated { return }
+    state.failed = true
+    if bytes.len > INPUT_BYTES_MAX - state.bytes { fail Problem { reason: "HTML bytes" } }
+    try {
+        for b in bytes {
+            state.bytes += 1
+            let event = web_html.push_encoded(mut state.parser, mut state.doc, b)?
+            if !(event is .More) {
+                if loading {
+                    schedule_event(mut state, mut schedule, move event)?
+                    if schedule.block.is_some() { break }
+                } else {
+                    accept(mut state, event)?
+                }
+            }
+            if loading && state.bytes % 16384 == 0 && waiting(schedule.asap) { break }
+        }
+    } catch {
+        web_html.Invalid { reason } => truncate(mut state, reason)
+        dom.Invalid { reason } => truncate(mut state, reason)
+        bindings.Rejected { reason } => fail Problem { reason, at: state.bytes }
+        _ => ?
+    }
+    assert state.bytes <= INPUT_BYTES_MAX
+    assert !state.draining
+    state.failed = false
+}
+
+/// EOF closes only the parser; the realm and stable arena survive.
+priv fn close(mut state: Page) fails { Problem } {
+    if state.failed { fail Problem { reason: "failed document" } }
+    if state.loaded { return }
+    if !state.prefix.is_empty() { start_input(mut state)? }
+    assert state.jobs.is_empty()
+    assert !state.draining
+    try {
+        if !state.truncated { web_html.finish(mut state.parser, mut state.doc)? }
+        state.loaded = true
+        lifecycle(mut state)?
+    } catch {
+        web_html.Invalid { reason } => fail Problem { reason, at: state.bytes }
+        dom.Invalid { reason } => fail Problem { reason, at: state.bytes }
+        bindings.Rejected { reason } => fail Problem { reason, at: state.bytes }
+        _ => ?
+    }
+}
+
+/// Consume the document on commit, retaining full replay evidence.
+pub fn finish(move state: Page) -> Output fails { Problem } {
+    close(mut state)?
+    let image = frame(mut state)?
+    assert state.viewport.ids.len() == state.viewport.scene.boxes.len()
+    assert image.revision == state.doc.revision
+    Output { frame: image, trace: state.trace, doc: state.doc, scene: state.viewport.scene }
+}
+
+/// Keep the document alive after inline scripts and their checkpoints.
+pub fn load(bytes: [u8], options: Options) -> Page fails { Problem } {
+    let state = begin(options)?
+    feed(mut state, bytes)?
+    close(mut state)?
+    assert state.loaded
+    assert state.dispatches.is_empty()
+    state
+}
+
+/// The one-shot path uses exactly the same input and EOF transitions as streaming.
+pub fn render(bytes: [u8], options: Options) -> Output fails { Problem } {
+    let state = begin(options)?
+    feed(mut state, bytes)?
+    assert state.bytes + state.prefix.len() == bytes.len || state.truncated
+    assert !state.failed
+    finish(move state)?
+}

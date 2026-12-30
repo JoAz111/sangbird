@@ -1,0 +1,393 @@
+/// The rules a machine can hold us to and Blood itself does not. Pure: text in, findings out.
+namespace check
+
+pub const LINE_CHARACTERS_MAX: u64 = 100
+pub const FUNCTION_LINES_MAX: u64 = 70
+pub const FILE_LINES_MAX: u64 = 400
+pub const FILE_BYTES_MAX: u64 = 1 << 20
+/// TigerStyle asks for two assertions for each function, on average.
+pub const ASSERTS_PER_FUNCTION_MIN: u64 = 2
+
+/// What a commit message goes by, in place of a path.
+pub const COMMIT_MESSAGE: str = "commit message"
+
+@derive(Copy, Eq, Show, std.Name)
+pub enum Rule {
+    LongLine
+    LongFunction
+    LongFile
+    CrowdedLine
+    UnboundedLoop
+    Recursion
+    FewAsserts
+    CombinedAssert
+    SwallowedError
+    Debt
+    QualifierFirst
+    MissingIntro
+    UnmarkedItem
+    ShortName
+    /// There is a newer or shorter way to write it: a row of [[IDIOMS]].
+    Unidiomatic { row: u64 }
+    JunkDrawer
+    OutsideInCore
+    Authority
+    UnknownPackage
+    BadWorkspace
+    BadPlan
+    WrongNamespace
+    Dependency
+    Cycle
+    PrivateNamespace
+    BadSample
+    ForeignSource
+    SystemCode
+    LooseWhitespace
+    Secret
+    Personal
+    PrivateWord
+    MachineCredit
+    LargeFile
+    ForbiddenFile
+    BadException
+}
+
+@derive(Eq, Show)
+pub struct Finding {
+    pub rule: Rule
+    pub path: str
+    /// Counted from 1. 0 is the whole file.
+    pub line: u64 = 0
+}
+
+/// What not to write, and what Blood has instead. From its own style guide.
+priv const IDIOMS: [(str, str); 16] = [
+    ("Option.Some {", ".Some(x)"),
+    ("Result.Ok {", ".Ok(x)"),
+    ("Result.Err {", ".Err(e)"),
+    ("std.Vec", "Vec"),
+    ("std.Option", "Option"),
+    ("std.Result", "Result"),
+    ("std.sync.Shared", "Shared"),
+    ("std.sync.Mutex", "Mutex"),
+    ("std.text.trim(", "s.trim()"),
+    ("std.os.target_os(", "std.os.target()"),
+    ("std.sys.Clock = ", "provide { Layer } without the service"),
+    ("Vec.new<", "[]"),
+    ("return ()", "return"),
+    ("break ()", "break"),
+    ("(|", "a closure in braces: { x => .. }"),
+    (", |", "a closure in braces: { x => .. }"),
+]
+
+/// What is wrong, and what to do about it.
+pub fn Rule.advice(rule: Rule) -> str {
+    match rule {
+        .LongLine => "over $LINE_CHARACTERS_MAX characters. Break the line, or name a part of it"
+        .LongFunction => "over $FUNCTION_LINES_MAX lines. Split it where the subject changes"
+        .LongFile => "over $FILE_LINES_MAX lines. Move a subject to a file of its own"
+        .CrowdedLine => "two statements on one line. Give each its own"
+        .UnboundedLoop => "no stated end. Put `// Ends: ...` above it, or use `for` over a range"
+        .Recursion => "it can end up calling itself. Use a loop with a limit"
+        .FewAsserts => "under $ASSERTS_PER_FUNCTION_MIN assertions a function. Add what must hold"
+        .CombinedAssert => "two claims in one assertion. Assert each, so a failure says which"
+        .SwallowedError => "every error is dropped. Name each, and pass on the rest: `_ => ?`"
+        .Debt => "a note to fix it later. Fix it now, or leave the feature out"
+        .QualifierFirst => "the limit goes last: `rows_max`, not `max_rows`"
+        .MissingIntro => "no introduction. Start the file with `///` and say what it is for"
+        .UnmarkedItem => "neither `pub` nor `priv`. Say which"
+        .ShortName => "a cut-off name. Write Options, Config, Context or Error in full"
+        .Unidiomatic { row } => "write ${IDIOMS[row].1} and not `${IDIOMS[row].0}`"
+        .JunkDrawer => "a folder or file without a subject. Name it after what it holds"
+        .OutsideInCore => "logic that reaches outside. Ask with an `Effect` instead"
+        .Authority => "check explicit caps, grants and native access against policy.blood"
+        .UnknownPackage => "every Blood file must have exactly one registered package"
+        .BadWorkspace => "match workspace.blood, package names and paths to policy.blood"
+        .BadPlan => "check the proposed packages and include each active product dependency"
+        .WrongNamespace => "use the package namespace followed by the subdirectory names"
+        .Dependency => "unapproved dependency. Check the direct edges in policy.blood"
+        .Cycle => "package dependency cycle. Move shared data to a leaf package"
+        .PrivateNamespace => "call the package root API. Subnamespaces are internal"
+        .BadSample => "provide a known sample type and its matching .golden answer"
+        .ForeignSource => "keep product and tool implementations in Blood"
+        .SystemCode => "code for one system. Move it to `platform/`"
+        .LooseWhitespace => "a tab, or spaces at the end. Remove them"
+        .Secret => "looks like a secret. Remove it, and replace it where it was issued"
+        .Personal => "a home folder or a personal address. Use a neutral example"
+        .PrivateWord => "a word from this computer's private list. Reword it"
+        .MachineCredit => "credits a tool. Commits name people only, so leave the line out"
+        .LargeFile => "over 1 MB. Keep it out of the repository"
+        .ForbiddenFile => "keep references/src, links, profiles and sensitive data outside Git"
+        .BadException => "use `rule path reason`, and remove a line that excuses nothing"
+    }
+}
+
+/// Everything wrong with one file. `private_words` are lowercase.
+pub fn inspect(path: str, text: str, private_words: Vec<str>) -> Vec<Finding> {
+    let found: Vec<Finding> = []
+    if text.len() > FILE_BYTES_MAX { found.push(Finding { rule: .LargeFile, path: path.clone() }) }
+    let lines = text.lines()
+    for i in 0..lines.len() {
+        let at = i + 1
+        if leaks_secret(lines[i]) { report(mut found, .Secret, path, at) }
+        if is_personal(lines[i]) { report(mut found, .Personal, path, at) }
+        if names_private(lines[i], private_words) { report(mut found, .PrivateWord, path, at) }
+        if path == COMMIT_MESSAGE && credits_machine(lines[i]) {
+            report(mut found, .MachineCredit, path, at)
+        }
+        if owes_work(lines[i]) { report(mut found, .Debt, path, at) }
+    }
+    if path.ends_with(".blood") { inspect_blood(mut found, path, text) }
+    found
+}
+
+/// Whether a file may exist here at all, whatever is in it.
+pub fn inspect_path(path: str) -> Vec<Finding> {
+    let found: Vec<Finding> = []
+    let parts = path.split("/")
+    let leaf = std.text.ascii_lower_str(parts[parts.len() - 1])
+    let forbidden = leaf == ".env" || leaf.starts_with(".env.")
+    let lower_path = std.text.ascii_lower_str(path)
+    let roots: Vec<str> = ["app", "browser", "engine", "protocol", "services", "platform", "tools"]
+    if roots.contains(std.text.ascii_lower_str(parts[0])) && !path.ends_with(".blood")
+        && !path.ends_with(".md") && path != "tools/check/exceptions.txt"
+        && path != "platform/transport_macos/blocks.m" {
+        report(mut found, .ForeignSource, path, 0)
+    }
+    if lower_path == "references/src" || lower_path.starts_with("references/src/") {
+        forbidden = true
+    }
+    for ending in [".key", ".pem", ".p8", ".p12", ".db", ".sqlite", ".har", ".pcap", ".pcapng"] {
+        if leaf.ends_with(ending) { forbidden = true }
+    }
+    for name in ["cookies", "cookies.txt", "history", "login data", "web data"] {
+        if leaf == name { forbidden = true }
+    }
+    if leaf.contains(".sqlite") || leaf.ends_with(".har.gz") { forbidden = true }
+    for part in parts {
+        let lower = std.text.ascii_lower_str(part)
+        if lower == "profiles" || lower == "downloads" { forbidden = true }
+    }
+    if forbidden { report(mut found, .ForbiddenFile, path, 0) }
+    for part in parts {
+        let name = std.text.ascii_lower_str(part).replace(".blood", "")
+        for vague in ["util", "utils", "helpers", "common", "misc", "shared"] {
+            if name == vague { report(mut found, .JunkDrawer, path, 0) }
+        }
+    }
+    found
+}
+
+/// Keep text that may be sensitive out of diagnostics.
+priv fn report(mut found: Vec<Finding>, rule: Rule, path: str, line: u64) {
+    found.push(Finding { rule, path: path.clone(), line })
+}
+
+/// Measure readable text for width and masked code for structural rules.
+priv fn inspect_blood(mut found: Vec<Finding>, path: str, text: str) {
+    let lines = text.lines()
+    let masked = mask(text)
+    let code = masked.lines()
+    assert code.len() == lines.len()
+    inspect_catches(mut found, path, code)
+    inspect_self(mut found, path, code)
+    if lines.len() > FILE_LINES_MAX { report(mut found, .LongFile, path, 0) }
+    if !text.starts_with("///") { report(mut found, .MissingIntro, path, 0) }
+    // Line of the function that is open, or 0.
+    let opened: u64 = 0
+    let indent: u64 = 0
+    for i in 0..lines.len() {
+        let at = i + 1
+        let line = code[i]
+        if character_count(lines[i]) > LINE_CHARACTERS_MAX {
+            report(mut found, .LongLine, path, at)
+        }
+        if lines[i].contains("\t") || lines[i].ends_with(" ") {
+            report(mut found, .LooseWhitespace, path, at)
+        }
+        if is_crowded(line) { report(mut found, .CrowdedLine, path, at) }
+        inspect_safety(mut found, path, line, at)
+        if starts_loop(line) && !(i > 0 && lines[i - 1].trim().starts_with("// Ends: ")) {
+            report(mut found, .UnboundedLoop, path, at)
+        }
+        if is_unmarked(line) { report(mut found, .UnmarkedItem, path, at) }
+        if has_short_name(line) { report(mut found, .ShortName, path, at) }
+        for row in 0..IDIOMS.len() {
+            if line.contains(IDIOMS[row].0) { report(mut found, .Unidiomatic { row }, path, at) }
+        }
+        if is_logic(path) && reaches_outside(line) {
+            report(mut found, .OutsideInCore, path, at)
+        }
+        if !path.starts_with("platform/") && is_for_one_system(line) {
+            report(mut found, .SystemCode, path, at)
+        }
+        if starts_function(line) {
+            opened = if line.trim_end().ends_with("}") { 0 } else { at }
+            indent = line.len() - line.trim_start().len()
+        }
+        if opened > 0 && ends_function(line, indent) {
+            let count = at - opened + 1
+            if count > FUNCTION_LINES_MAX { report(mut found, .LongFunction, path, opened) }
+            opened = 0
+        }
+    }
+}
+
+/// The parts of TigerStyle that one line can break.
+priv fn inspect_safety(mut found: Vec<Finding>, path: str, line: str, at: u64) {
+    let code = line.trim()
+    if code.starts_with("assert ") && code.contains(" && ") {
+        report(mut found, .CombinedAssert, path, at)
+    }
+    if code.contains("catch { _ =>") && !code.contains("_ => ?") {
+        report(mut found, .SwallowedError, path, at)
+    }
+    for start in ["const MAX_", "const MIN_", "let max_", "let min_"] {
+        if code.contains(start) { report(mut found, .QualifierFirst, path, at) }
+    }
+}
+
+/// A `catch` over several lines whose last arm, `_ => ..`, drops whatever is left.
+priv fn inspect_catches(mut found: Vec<Finding>, path: str, code: Vec<str>) {
+    // How far the open `catch` is indented, if one is open. Its arms stand 4 further in.
+    let open: Option<u64> = .None
+    for i in 0..code.len() {
+        let line = code[i]
+        let indent = line.len() - line.trim_start().len()
+        if open is .Some(outer) {
+            let is_rest = indent == outer + 4 && line.trim().starts_with("_ =>")
+            if is_rest && !line.contains("_ => ?") {
+                report(mut found, .SwallowedError, path, i + 1)
+            }
+            if indent == outer && line.trim().starts_with("}") { open = .None }
+        }
+        if line.trim_end().ends_with("catch {") { open = .Some(indent) }
+    }
+}
+
+/// `Co-Authored-By: Claude`, `Generated with ...` and the like. Naming a tool is fine otherwise.
+priv fn credits_machine(line: str) -> bool {
+    let low = std.text.ascii_lower_str(line)
+    if low.contains("noreply@anthropic.com") || low.contains("claude.ai/code") { return true }
+    let is_credit = low.contains("-by:") || low.contains("generated ") || low.contains("-session:")
+    if !is_credit { return false }
+    for name in ["claude", "anthropic", "opencode", "copilot", "codex", "chatgpt", "cursor"] {
+        if low.contains(name) { return true }
+    }
+    false
+}
+
+/// Postponed work belongs in the roadmap with an explicit scope.
+priv fn owes_work(line: str) -> bool {
+    // Each is written in two halves, so that this file does not find itself.
+    for (start, rest) in [("TO", "DO"), ("FIX", "ME"), ("HA", "CK:"), ("XX", "X:")] {
+        if line.contains("$start$rest") { return true }
+    }
+    false
+}
+
+/// Measure Unicode scalars so non-ASCII names get the same allowance.
+priv fn character_count(line: str) -> u64 {
+    let count: u64 = 0
+    // Every byte but the later ones of a character: those start with the bits 10.
+    for b in std.bytes.of_str(line) { if b & 0xc0 != 0x80 { count += 1 } }
+    count
+}
+
+/// Stateful loops can produce a value, including on the right side of an assignment.
+priv fn starts_loop(line: str) -> bool {
+    has_keyword(line, "while") || has_keyword(line, "loop")
+}
+
+/// Ignore array lengths and the final semicolon of a trait declaration.
+priv fn is_crowded(line: str) -> bool {
+    let depth: u64 = 0
+    let text = line.trim_end()
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b == '[' { depth += 1 }
+        if b == ']' { depth = depth.saturating_sub(1) }
+        if b == ';' && depth == 0 && i + 1 < text.len() { return true }
+    }
+    false
+}
+
+/// Top-level items must state their visibility.
+priv fn is_unmarked(line: str) -> bool {
+    for item in [
+        "fn ", "struct ", "enum ", "const ", "service ", "layer ", "bundle ", "trait ", "type ",
+    ] {
+        if line.starts_with(item) || (line.starts_with("@") && line.contains(") $item")) {
+            return true
+        }
+    }
+    false
+}
+
+/// Leave enum alternatives such as `.Err` alone.
+priv fn has_short_name(line: str) -> bool {
+    for name in ["Opts", "Cfg", "Ctx", "Err"] {
+        for after in [" ", "{", ",", ")", ">", "."] {
+            if line.contains("$name$after") && !line.contains(".$name$after") { return true }
+        }
+    }
+    false
+}
+
+/// Platform-specific declarations belong together behind the host.
+priv fn is_for_one_system(line: str) -> bool {
+    line.contains("std.os.target(") || line.contains("@target") || line.contains("extern ")
+}
+
+/// Catch accidental references to a home folder or a real inbox.
+priv fn is_personal(line: str) -> bool {
+    // The slashes are added here, so that this file does not find itself.
+    for folder in ["Users", "home"] {
+        if line.contains("/$folder/") || line.contains("\\$folder\\") { return true }
+    }
+    for host in ["gmail", "icloud", "outlook", "hotmail", "proton"] {
+        if line.contains("@$host.") { return true }
+    }
+    false
+}
+
+/// Match the clone's private list without writing it to the log.
+priv fn names_private(line: str, private_words: Vec<str>) -> bool {
+    if private_words.is_empty() { return false }
+    let low = std.text.ascii_lower_str(line)
+    for word in private_words { if low.contains(word) { return true } }
+    false
+}
+
+/// Reject familiar key patterns without revealing the matching value.
+priv fn leaks_secret(line: str) -> bool {
+    // Each is written in two halves, so that this file does not find itself.
+    let halves: [(str, str); 5] = [
+        ("gh", "p_"),
+        ("github", "_pat_"),
+        ("AK", "IA"),
+        ("PRIVATE", " KEY--"),
+        ("GOC", "SPX-"),
+    ]
+    for (start, rest) in halves {
+        if line.contains("$start$rest") { return true }
+    }
+    // Many keys are 32 hexadecimal digits, which alone could be any checksum.
+    let low = std.text.ascii_lower_str(line)
+    for word in ["secret", "key", "token", "client", "password"] {
+        if low.contains(word) && longest_hex(low) == 32 { return true }
+    }
+    false
+}
+
+/// Find the longest uninterrupted sequence of hexadecimal digits.
+priv fn longest_hex(line: str) -> u64 {
+    let longest: u64 = 0
+    let run: u64 = 0
+    for b in std.bytes.of_str(line) {
+        let is_hex = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')
+        run = if is_hex { run + 1 } else { 0 }
+        longest = std.num.max(longest, run)
+    }
+    longest
+}

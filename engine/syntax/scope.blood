@@ -1,0 +1,362 @@
+/// ECMA-262 §§9, 10.2.11, 14.7.4, 16.1. Collect all declarations before resolving reads.
+namespace syntax
+
+@derive(Copy, Eq)
+pub enum Storage { None, Local, Captured, Global, Dynamic }
+@derive(Copy, Eq)
+pub enum Region { Script, Module, Name, Function, Body, Block, Loop, With, Catch, Class, Static }
+
+pub struct Scope {
+    kind: Region
+    node: u64
+    parent: u64 = NONE
+    function: u64 = 0
+    variable: u64 = 0
+    depth: u64 = 0
+    registers: u64 = 0
+    slots: u64 = 0
+    uses_this: bool = false
+    uses_super: bool = false
+    uses_arguments: bool = false
+    arguments_owner: u64 = 0
+    class_self: u64 = NONE
+    parameter_expressions: bool = false
+    arguments_function: bool = false
+    arguments_binding: u64 = NONE
+    arguments_copy: u64 = NONE
+    eval_visible: bool = false
+    direct_eval: bool = false
+    dynamic: bool = false
+    barrier: u64 = 0
+    fresh: bool = false
+    environment: u64 = 0
+}
+
+@derive(Copy)
+pub struct Binding {
+    name: u64
+    scope: u64
+    node: u64
+    role: Role
+    index: u64 = NONE
+    storage: Storage = .None
+    dynamic: bool = false
+    captured: bool = false
+    tdz: bool = false
+    annex_target: u64 = NONE
+    initialized: u64
+}
+
+/// One name stack per intern ID; the scope lists hold IDs, never recursive trees.
+priv struct Tables {
+    bindings: Vec<Vec<u64>> = [[]]
+    uses: Vec<Vec<u64>> = [[]]
+    annex: bool = false
+    by_key: std.BTreeMap<u64, u64> = std.BTreeMap.new()
+}
+
+/// Pack bounded scope and name IDs into a collision-free declaration key.
+priv fn key_id(scope: u64, name: u64) -> u64 {
+    assert scope < 4294967296
+    assert name < 4294967296
+    (scope << 32) | name
+}
+
+/// Classify nodes that introduce lexical boundaries; the root is handled separately.
+priv fn region_of(t: Tree, n: Node) -> Option<Region> {
+    assert n.parent.to_u64() < t.nodes.len()
+    assert n.kind != .Program
+    let parent = t.nodes[n.parent]
+    match n.kind {
+        .Function | .Method | .Arrow => .Some(.Function)
+        .Class => .Some(.Class)
+        .StaticBlock => .Some(.Static)
+        .Catch => .Some(.Catch)
+        .For => .Some(.Loop)
+        .Switch => .Some(.Block)
+        .Block => if parent.kind is .Function | .Arrow | .Method { .Some(.Body) }
+            else { .Some(.Block) }
+        _ => .None
+    }
+}
+
+/// Append a scope with aligned declaration and use lists.
+priv fn open(mut t: Tree, mut tables: Tables, parent: u64, kind: Region, node: u64) -> u64 {
+    assert t.scopes.len() == tables.uses.len()
+    assert node < t.nodes.len()
+    let id = t.scopes.len()
+    assert parent < id
+    assert id == tables.bindings.len()
+    let outer = t.scopes[parent]
+    let own = kind == .Function || kind == .Static
+    t.scopes.push(Scope {
+        kind, node, parent, depth: outer.depth + 1,
+        function: if own { id } else { outer.function },
+        variable: if own || kind == .Body { id } else { outer.variable },
+        dynamic: kind == .With,
+        arguments_owner: if own && t.nodes[node].kind != .Arrow { id }
+            else { outer.arguments_owner },
+    })
+    tables.bindings.push([])
+    tables.uses.push([])
+    id
+}
+
+/// Reverse postorder visits parents before children. The final child is visited first, so
+/// computed method keys and switch discriminants can open siblings after the inner scope.
+priv fn layout(mut t: Tree, mode: Mode, mut tables: Tables) {
+    let root = t.root
+    assert root + 1 == t.nodes.len()
+    t.scopes.push(Scope { kind: if mode == .Module { .Module } else { .Script }, node: root })
+    for step in 0..root {
+        let id = root - 1 - step
+        let n = t.nodes[id]
+        assert n.parent.to_u64() > id
+        let parent = t.nodes[n.parent]
+        let scope = parent.scope.to_u64()
+        if parent.kind == .With && child(t, parent, 1) == id {
+            scope = open(mut t, mut tables, scope, .With, id)
+        } else if (parent.kind == .Method || parent.kind == .Switch
+            || (parent.kind == .Function && parent.count == 3)
+            || (parent.kind == .Class && parent.flags & DECLARED != 0))
+            && child(t, parent, 0) == id {
+            scope = t.scopes[scope].parent
+        }
+        if n.kind == .Function {
+            if parent.kind == .If && n.flags & DECLARED != 0 {
+                scope = open(mut t, mut tables, scope, .Block, id)
+            }
+            if n.flags & DECLARED == 0 && n.count == 3 {
+                scope = open(mut t, mut tables, scope, .Name, id)
+            }
+        }
+        if region_of(t, n) is .Some(k) { scope = open(mut t, mut tables, scope, k, id) }
+        assert scope < t.scopes.len()
+        t.nodes[id].scope = scope.to_u32()
+    }
+}
+
+/// Apply the sloppy simple parameter and block-function redeclaration exceptions.
+priv fn duplicate_ok(t: Tree, scope: Scope, old: Binding, role: Role) -> bool {
+    if old.role == .Parameter && role == .Parameter {
+        let fn_node = t.nodes[scope.node]
+        let params = part(t, fn_node, fn_node.count.to_u64() - 2)
+        return fn_node.kind == .Function && params.flags & (STRICT | PATTERN) == 0
+    }
+    if old.role == .Var && role == .Var { return true }
+    if role == .Function && old.role == .Function && scope.kind == .Block {
+        let a = t.nodes[t.nodes[old.node].parent]
+        return a.flags & (STRICT | ASYNC | GENERATOR) == 0
+    }
+    false
+}
+
+/// Coalesce allowed redeclarations and assign hoists to their variable environment.
+priv fn declare_name(mut t: Tree, mut tables: Tables, id: u64) fails { Error } {
+    assert id < t.nodes.len()
+    assert t.nodes[id].kind == .Identifier
+    assert t.nodes[id].binding == NO_ID
+    let n = t.nodes[id]
+    let name_id = n.name.to_u64()
+    let site = t.scopes[n.scope.to_u64()]
+    let role = n.role
+    if role == .Function && site.kind == .Block {
+        tables.annex = true
+        if n.code == .KArguments { t.scopes[site.function].uses_arguments = true }
+    }
+    if role == .Function && n.code == .KArguments && site.kind == .Body {
+        t.scopes[n.scope].arguments_function = true
+    }
+    if role == .Class && site.kind == .Class { role = .ClassSelf }
+    if role == .Function && (site.kind is .Script | .Body) { role = .Var }
+    let scope = if role == .Var { site.variable } else { n.scope.to_u64() }
+    let s = t.scopes[scope]
+    let key = key_id(scope, name_id)
+    if tables.by_key.get_cloned(key) is .Some(old) {
+        let strict_fn = role == .Function && t.nodes[n.parent].flags & (ASYNC | GENERATOR) != 0
+        if strict_fn || !duplicate_ok(t, s, t.bindings[old], role) {
+            fail issue(n, "duplicate binding")
+        }
+        t.nodes[id].binding = old.to_u32()
+        return
+    }
+    if s.kind == .Body || (s.kind == .Block && t.scopes[s.parent].kind == .Catch) {
+        let outer = key_id(s.parent, name_id)
+        if tables.by_key.get_cloned(outer) is .Some(old) {
+            if role != .Var { fail issue(n, "body redeclaration") }
+            if !t.scopes[s.parent].parameter_expressions {
+                t.nodes[id].binding = old.to_u32()
+                return
+            }
+        }
+    }
+    let index = t.bindings.len()
+    let parent = t.nodes[n.parent]
+    let initialized = if parent.kind == .Assign { parent.end } else { n.end }
+    let tdz = role is .Let | .Const | .Using | .Class | .ClassSelf | .Parameter | .Import | .Catch
+    t.bindings.push(Binding {
+        name: name_id, scope, node: id, role, initialized: initialized.to_u64(), tdz,
+    })
+    t.nodes[id].binding = index.to_u32()
+    tables.bindings[scope].push(index)
+    tables.by_key.insert(key, index)
+}
+
+/// Record direct eval and implicit uses before any storage decisions.
+priv fn note(mut t: Tree, mut tables: Tables, id: u64) fails { Error } {
+    assert id < t.nodes.len()
+    assert t.nodes[id].scope.to_u64() < t.scopes.len()
+    let n = t.nodes[id]
+    let f = t.scopes[n.scope.to_u64()].function
+    if n.kind == .Class { class_binding(mut t, mut tables, id)? }
+    if n.kind == .Parameters && n.flags & PATTERN != 0 {
+        t.scopes[f].parameter_expressions = has_expressions(t, n)
+    }
+    let receiver = t.scopes[f].arguments_owner
+    if n.kind == .This {
+        t.scopes[f].uses_this = true
+        t.scopes[receiver].uses_this = true
+    }
+    if n.kind == .Super {
+        t.scopes[f].uses_super = true
+        t.scopes[receiver].uses_super = true
+    }
+    if n.kind == .Call && n.flags & OPTIONAL == 0 {
+        let callee = part(t, n, 0)
+        // Ends: strip one enclosing pair at a time.
+        while callee.kind == .Group { callee = part(t, callee, 0) }
+        if callee.kind == .Identifier && terminal(callee) == .KEval {
+            t.scopes[f].direct_eval = true
+            t.scopes[n.scope.to_u64()].eval_visible = true
+            if n.flags & STRICT == 0 { t.scopes[f].dynamic = true }
+        }
+    }
+    if n.kind != .Identifier || n.role == .Label { return }
+    if n.role is .Read | .Write {
+        if terminal(n) == .KArguments {
+            let owner = t.scopes[f].arguments_owner
+            t.scopes[f].uses_arguments = true
+            t.scopes[owner].uses_arguments = true
+        }
+    } else { declare_name(mut t, mut tables, id)? }
+    tables.uses[n.scope.to_u64()].push(id)
+}
+
+/// Read the nearest visible binding or defer lookup across a dynamic scope.
+priv fn resolve_use(mut t: Tree, id: u64, heads: [u64]) fails { Error } {
+    assert t.nodes[id].kind == .Identifier
+    assert heads.len() == t.names.len()
+    assert t.nodes[id].role != .Label
+    let n = t.nodes[id]
+    let site = t.scopes[n.scope.to_u64()]
+    let binding = heads[n.name.to_u64()]
+    if n.binding != NO_ID {
+        if n.role == .Var && binding != n.binding.to_u64() && binding != NONE {
+            let other = t.bindings[binding]
+            if other.role != .Catch || part(t, t.nodes[t.scopes[other.scope].node], 0).kind
+                != .Identifier { fail issue(n, "var crosses lexical declaration") }
+        }
+        return
+    }
+    if binding == NONE {
+        t.nodes[id].storage = if site.barrier != 0 { .Dynamic } else { .Global }
+        return
+    }
+    let owner = t.scopes[t.bindings[binding].scope]
+    assert site.depth >= owner.depth
+    if t.bindings[binding].role == .Arguments {
+        t.scopes[site.function].uses_arguments = true
+        t.scopes[owner.function].uses_arguments = true
+    }
+    if site.function != owner.function { t.bindings[binding].captured = true }
+    if site.barrier > owner.depth + 1 {
+        // A with object can miss at runtime. Keep the lexical fallback addressable.
+        t.nodes[id].storage = .Dynamic
+        t.bindings[binding].dynamic = true
+    }
+    else { t.nodes[id].binding = binding.to_u32() }
+}
+
+/// A scope contributes each binding once, then restores the previous head at subtree exit.
+priv fn resolve(mut t: Tree, tables: Tables) fails { Error } {
+    let heads: Vec<u64> = Vec.filled(t.names.len(), NONE)
+    let prior: Vec<u64> = Vec.filled(t.bindings.len(), NONE)
+    let active = NONE
+    for i in 0..t.scopes.len() {
+        let s = t.scopes[i]
+        // Ends: each scope is popped at most once in this entire traversal.
+        while active != s.parent {
+            assert active < i
+            for b in tables.bindings[active] { heads[t.bindings[b].name] = prior[b] }
+            active = t.scopes[active].parent
+        }
+        active = i
+        if s.dynamic { t.scopes[i].barrier = s.depth + 1 }
+        else if i != 0 { t.scopes[i].barrier = t.scopes[s.parent].barrier }
+        for b in tables.bindings[i] {
+            let name = t.bindings[b].name
+            prior[b] = heads[name]
+            heads[name] = b
+        }
+        for id in tables.uses[i] { resolve_use(mut t, id, heads)? }
+    }
+}
+
+/// Number registers per function and slots per environment, then count environment hops.
+priv fn allocate(mut t: Tree) {
+    assert !t.scopes.is_empty()
+    assert t.scopes[0].parent == NONE
+    for i in 0..t.bindings.len() {
+        let b = t.bindings[i]
+        let scope = b.scope
+        let f = t.scopes[scope].function
+        if t.scopes[scope].kind == .Script { t.bindings[i].storage = .Global }
+        else if b.captured || b.dynamic || t.scopes[scope].eval_visible {
+            t.bindings[i].storage = .Captured
+            t.bindings[i].index = t.scopes[scope].slots
+            t.scopes[scope].slots += 1
+            if t.scopes[scope].kind == .Loop && (b.captured || t.scopes[scope].eval_visible) {
+                t.scopes[scope].fresh = true
+            }
+        } else {
+            t.bindings[i].storage = .Local
+            t.bindings[i].index = t.scopes[f].registers
+            t.scopes[f].registers += 1
+        }
+    }
+    for i in 0..t.scopes.len() {
+        let s = t.scopes[i]
+        let parent = if i == 0 { 0u64 } else { t.scopes[s.parent].environment }
+        t.scopes[i].environment = parent + (if s.slots != 0 { 1u64 } else { 0u64 })
+    }
+    for i in 0..t.nodes.len() {
+        let n = t.nodes[i]
+        if n.binding == NO_ID { continue }
+        let b = t.bindings[n.binding]
+        t.nodes[i].storage = b.storage
+        if b.storage == .Captured {
+            let depth = t.scopes[n.scope.to_u64()].environment
+            assert depth >= t.scopes[b.scope].environment
+            let hops = depth - t.scopes[b.scope].environment
+            if hops > 0 {
+                t.nodes[i].extra = t.details.len().to_u32()
+                t.details.push(Detail { hops })
+            }
+        }
+    }
+}
+
+/// Run scope construction, declaration collection, resolution and storage assignment once.
+priv fn analyze(mut t: Tree, mode: Mode) fails { Error } {
+    assert t.scopes.is_empty()
+    assert t.bindings.is_empty()
+    assert t.nodes[t.root].kind == .Program
+    let tables = Tables {}
+    layout(mut t, mode, mut tables)
+    for id in 0..t.nodes.len() { note(mut t, mut tables, id)? }
+    if mode == .Module { check_exports(mut t, tables)? }
+    implicit(mut t, mut tables)
+    if tables.annex { hoist_blocks(mut t, mut tables) }
+    resolve(mut t, tables)?
+    allocate(mut t)
+}

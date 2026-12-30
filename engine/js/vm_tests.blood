@@ -1,0 +1,52 @@
+/// Exercise the same compiler and dispatch loop used by the page, with no browser bindings.
+namespace js
+
+test "a thrown string and an actual error remain distinguishable to a test host" {
+    let vm = realm()
+    start(mut vm, "throw 'TypeError';")?
+    let fake = try run(mut vm, 100)
+    start(mut vm, "throw new TypeError();")?
+    let actual = try run(mut vm, 100)
+    assert fake is .Err(Fault { constructor: "", .. })
+    assert actual is .Err(Fault { constructor: "TypeError", .. })
+}
+
+test "a returned closure can mutate its captured parameter after the call ends" {
+    let vm = realm()
+    let source = "var add = make('x'); function make(x) {"
+    source.push("return function(y) { x = x + y; return x; }; }")
+    source.push("var a = add('b'); var b = add('c');")
+    start(mut vm, source)?
+    assert run(mut vm, 1000)? is .Done
+    assert global(vm, "a") == .Text { units: std.utf16.utf8_to_utf16("xb") }
+    assert global(vm, "b") == .Text { units: std.utf16.utf8_to_utf16("xbc") }
+}
+
+test "syntax failures have no effects and runaway calls have a finite stack" {
+    let vm = realm()
+    for bad in ["var x = 1; if (", "var x = 'open", "var x = f(,);", "return x;", "}"] {
+        assert (try start(mut vm, bad)) is .Err(Fault { .. })
+        assert global(vm, "x") is .Undefined
+    }
+    start(mut vm, "function again() { again(); } again();")?
+    assert (try run(mut vm, 10000)) is .Err(Fault { reason: "call frames", .. })
+}
+
+test "a host call suspends once and returns into the original expression" {
+    let vm = realm()
+    expose(mut vm, "device", .Host { id: 7 })?
+    start(mut vm, "var x = 'a' + device.read(2 + 3);")?
+    assert run(mut vm, 1)? is .Yield
+    let result = run(mut vm, 100)?
+    assert result is .Request { .. }
+    if result is .Request { call } {
+        assert call.receiver == .Host { id: 7 }
+        assert call.name == "read"
+        assert call.args[0] == .Number { value: 5.0 }
+    }
+    assert (try run(mut vm, 100)) is .Err(Fault { .. })
+    resume(mut vm, .Text { units: [0xd800u16] })?
+    assert run(mut vm, 100)? is .Done
+    assert global(vm, "x") == .Text { units: [97u16, 0xd800u16] }
+    assert (try resume(mut vm, .Null)) is .Err(Fault { .. })
+}

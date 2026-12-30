@@ -1,0 +1,111 @@
+/// Exercise an independently assembled close packet and every short prefix.
+namespace channel
+
+test "only a complete close advances the endpoint" {
+    let wire: Vec<u8> = [0xbc, 2, 0, 7]
+    wire.push_u32_be(24)
+    for id in [4u64, 8u64, 1u64] { wire.push_u64_be(id) }
+    let route = Route { renderer: 4, document: 8 }
+    for end in 0..wire.len() {
+        assert receive(mut route, wire[..end], .Commands).is_none()
+    }
+    assert route.next == 1
+    assert receive(mut route, wire, .Commands) is .Some(.Close)
+    assert receive(mut route, wire, .Commands).is_none()
+}
+
+/// Re-encoding any accepted mutation must reproduce that exact packet.
+priv fn exercise(message: Message, direction: Direction, mut tape: std.Tape) {
+    let start = Route { renderer: 7, document: 9, next: tape.pick(5000) + 1 }
+    let encoded = encode(start, message) ?? []
+    let route = start
+    assert receive(mut route, encoded, direction) == .Some(message.clone())
+    assert receive(mut route, encoded, direction).is_none()
+    for at in [8u64, 16u64, 24u64] {
+        let wrong = start
+        let stale = encoded.clone()
+        stale.put_u64_be(at, 0)
+        assert receive(mut wrong, stale, direction).is_none()
+        assert wrong == start
+    }
+    route = start
+    for end in 0..encoded.len() {
+        assert receive(mut route, encoded[..end], direction).is_none()
+        if end >= 32 {
+            encoded.put_u32_be(4, (end - 8).to_u32())
+            assert receive(mut route, encoded[..end], direction).is_none()
+        }
+    }
+    encoded.push(0)
+    encoded.put_u32_be(4, (encoded.len() - 8).to_u32())
+    assert receive(mut route, encoded, direction).is_none()
+    assert route == start
+    let changed = encode(start, message) ?? []
+    let pos = tape.pick(changed.len())
+    changed[pos] = changed[pos] ^ (1 + tape.pick(255)).to_u8()
+    if receive(mut route, changed, direction) is .Some(value) {
+        assert encode(start, value) == .Some(changed)
+    } else { assert route == start }
+}
+
+test "both directions reject prefixes and noncanonical mutations" (seed: u64, mut t: std.Tape) {
+    let commands: Vec<Message> = [
+        .Load { width: 10, height: 8, html: [0, 255, t.pick(256).to_u8()] },
+        .Resize { width: 12, height: 4 }, .Input { x: 4, y: 1 },
+        .Scroll(seed.to_i64()), .Tick(seed), .Cancel, .Close,
+        .Answer { request: 1, accepted: true, bytes: [t.pick(256).to_u8()] },
+    ]
+    let frame = display.Frame {
+        width: 10, height: 8, revision: seed, truncated: t.pick(2) == 1,
+        fills: [display.Fill { x: 1, y: 2, width: 2, height: 3, color: 42 },
+            display.Fill { x: 2,y: 0,width: 3,height: 4,color: 123,marker: 2,
+                diameter: 6,dx: 1,dy: 2 }],
+        text_runs: [display.TextRun {
+            face_id: 7, origin: -4, baseline: 12, fraction: t.pick(65536),
+            synthetic_angle: -12, synthetic_bold: true,
+            x: t.pick(10), y: t.pick(8), font_size: 1 + t.pick(99), color: 1, text: "é$seed",
+            offset_x: t.pick(5), offset_y: t.pick(4), width: t.pick(500), height: t.pick(200),
+            font_family: "family$seed", font_weight: 1 + t.pick(1000), font_style: "italic",
+            underline: t.pick(2) == 1
+        }],
+        images: [display.ImageBlit {
+            x: 0, y: 0, width: 1, height: 1, src_width: 1, src_height: 1, rgba: [1, 2, 3, 4],
+            offset_x: t.pick(10), offset_y: t.pick(10), full_width: 10, full_height: 10
+        }]
+    }
+    let events: Vec<Message> = [
+        .Paint { frame: frame.clone(), title: "é", link: .Some("#a"), deadline: seed },
+        .Frame(frame), .Title("é$seed"), .Navigation("about:blank"),
+        .Resource { request: 8, url: "/$seed", kind: .Style }, .Console(""), .Exit(2),
+    ]
+    for command in commands { exercise(command, .Commands, mut t) }
+    for event in events { exercise(event, .Events, mut t) }
+}
+
+test "a refused or stale resource has no usable bytes" {
+    let route = Route { renderer: 4, document: 9 }
+    let bad = Message.Answer { request: 2, accepted: false, bytes: [1] }
+    assert encode(route, bad).is_none()
+    let good = Message.Answer { request: 2, accepted: true, bytes: [1] }
+    let wire = encode(route, good) ?? []
+    wire[40] = 0
+    assert receive(mut route, wire, .Commands).is_none()
+    assert route.next == 1
+}
+
+test "reordered packets and recycled endpoints" (seed: u64, mut t: std.Tape) {
+    let route = Route { renderer: 5, document: 8 }
+    let wrong = route
+    wrong.next += 1 + t.pick(10000)
+    let later = encode(wrong, .Tick(seed)) ?? []
+    assert receive(mut route, later, .Commands).is_none()
+    let first = encode(route, .Tick(seed)) ?? []
+    assert receive(mut route, first, .Events).is_none()
+    for pos in [8u64, 16u64] {
+        let stale = first.clone()
+        stale.put_u64_be(pos, 10 + t.pick(10000))
+        assert receive(mut route, stale, .Commands).is_none()
+    }
+    assert receive(mut route, first, .Commands) == .Some(.Tick(seed))
+    assert route.next == 2
+}

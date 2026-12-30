@@ -1,0 +1,10 @@
+/// Offline conformance host for the browser interpreter.
+Package {
+    name: "test262"
+    version: "0.0.1"
+    entry: "test262.main"
+    caps: [.Env, .Fs, .Stdio]
+    deps: [
+        Dep { name: "js", caps: [] }
+    ]
+}

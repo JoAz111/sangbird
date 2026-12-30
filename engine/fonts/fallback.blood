@@ -1,0 +1,71 @@
+/// CSS Fonts 4 a4b5689780f8 #cluster-matching. Keep every UAX 29 cluster intact.
+namespace fonts
+
+pub struct Coverage {
+    priv choice: Choice
+    priv map: Vec<u8>
+    priv count: u64
+}
+
+@derive(Copy)
+pub struct Run {
+    pub choice: Choice
+    pub start: u64, pub end: u64
+    pub missing: bool
+}
+
+/// Release outlines after loading a fallback face; only its selected cmap is needed here.
+pub fn coverage(face: Face, choice: Choice) -> Coverage {
+    assert face.advances.len() <= 65535
+    assert face.cmap.len() <= FILE_BYTES_MAX
+    Coverage { choice, map: face.cmap.clone(), count: face.advances.len() }
+}
+
+priv fn prefix(text: str, start: u64, end: u64, c: Coverage) -> u64 {
+    assert start < end
+    assert end <= text.len()
+    let at = start
+    // Ends: decode one scalar per step, stopping at the cluster boundary or first miss.
+    while at < end {
+        let ch = std.text.decode_char(text,at)
+        let scalar: u32 = ch.c
+        let id = mapped(c.map,scalar.to_u64()) ?? 0u64
+        if id == 0 || id >= c.count { break }
+        at += ch.len
+    }
+    assert at <= end
+    at
+}
+
+/// Pass coverage in candidates() order. If incomplete, keep the best base and report a miss.
+pub fn runs(text: str, maps: Vec<Coverage>) -> Vec<Run> fails { Invalid } {
+    if text.len() > 4096 || maps.is_empty() || maps.len() > 64 { fail Invalid {} }
+    let out: Vec<Run> = []
+    let at = 0u64
+    // Ends: each iteration consumes at least one byte of the bounded UTF-8 run.
+    while at < text.len() {
+        let end = std.text.next_grapheme(text,at)
+        let best = at
+        let choice = maps[0].choice
+        for c in maps {
+            let to = prefix(text,at,end,c)
+            if to > best {
+                choice = c.choice
+                best = to
+            }
+            if to == end { break }
+        }
+        let n = out.len()
+        let missing = best != end
+        if n > 0 && out[n-1].choice.id == choice.id && out[n-1].missing == missing {
+            out[n-1].end = end
+        } else {
+            out.push(Run { choice, start: at, end, missing })
+        }
+        assert end > at
+        at = end
+    }
+    assert at == text.len()
+    assert out.len() <= text.len()
+    out
+}

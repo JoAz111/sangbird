@@ -1,0 +1,114 @@
+/// HTTPWG 4e84bd7a RFC 9113 §4.1. Retain at most one partial frame between reads.
+namespace network
+
+@derive(Eq)
+priv struct Frame { kind: u8, flags: u8, id: u32, data: Vec<u8> }
+priv struct Framer { partial: Vec<u8> = [], size: u64 = 9 }
+
+/// Header length is validated before any payload bytes enter the staging buffer.
+priv fn frames(mut f: Framer, src: [u8]) -> Vec<Frame> fails { Failure } {
+    if src.len > 16384 { fail .Limit }
+    let result: Vec<Frame> = []
+    let at: u64 = 0
+    // Every iteration consumes a header or payload span of at least one byte.
+    for _ in 0..src.len {
+        if at == src.len { break }
+        let nbytes = std.num.min(f.size-f.partial.len(), src.len-at)
+        f.partial.push_bytes(src[at..at+nbytes])
+        at += nbytes
+        if f.partial.len() == 9 {
+            let n = std.bytes.load_u32_be(f.partial, 0) >> 8
+            if n > 16384 { fail .Limit }
+            f.size = n.to_u64() + 9
+        }
+        if f.partial.len() == f.size {
+            result.push(Frame {
+                kind: f.partial[3], flags: f.partial[4],
+                id: std.bytes.load_u32_be(f.partial, 5) & 0x7fffffff,
+                data: std.slice.to_vec(f.partial[9..])
+            })
+            f.partial.clear()
+            f.size = 9
+        }
+    }
+    result
+}
+
+/// Retain one bounded output batch until the backend accepts the entire write.
+priv fn emit(mut dst: Vec<u8>, kind: u8, flags: u8, id: u32, payload: [u8])
+    fails { Failure } {
+    if payload.len > 16384 || dst.len() + 9 + payload.len > 65536 { fail .Limit }
+    dst.push_u32_be((payload.len.to_u32() << 8) | kind.to_u32())
+    dst.push(flags)
+    dst.push_u32_be(id)
+    dst.push_bytes(payload)
+}
+
+/// Encode a literal without indexing, using a static name index below 15 (§6.2.2).
+priv fn encode_literal(mut dst: Vec<u8>, name: u8, value: str) {
+    dst.push(name)
+    encode_value(mut dst, value)
+}
+
+/// Encode a bounded raw HPACK string with its seven-bit length prefix.
+priv fn encode_value(mut dst: Vec<u8>, value: str) {
+    if value.len() < 127 { dst.push(value.len().to_u8()) }
+    else {
+        dst.push(127)
+        let n = value.len() - 127
+        if n >= 128 { dst.push((128 + n % 128).to_u8()) }
+        dst.push((if n < 128 { n } else { n / 128 }).to_u8())
+    }
+    dst.push_bytes(value)
+}
+
+/// RFC 9113 §8.3.1: emit only GET over HTTPS, never connection-specific fields.
+priv fn request_block(url: address.Address) -> Vec<u8> fails { Failure } {
+    encode_block(url, Request {})?
+}
+
+/// Static names and literals without indexing keep the sending table empty.
+priv fn encode_block(url: address.Address, r: Request) -> Vec<u8> fails { Failure } {
+    let _ = request(url)?
+    if url.scheme() != "https" { fail .Denied }
+    let block: Vec<u8> = []
+    if r.method == .Get { block.push(130) }
+    else { encode_literal(mut block, 2, token(r.method)) }
+    block.push(135)
+    encode_literal(mut block, 1, url.host())
+    let path = "${url.pathname()}${url.search()}"
+    if url.search().is_empty() && url.href().split("#")[0].ends_with("?") { path.push("?") }
+    encode_literal(mut block, 4, path)
+    block.push(15)
+    encode_literal(mut block, 1, "gzip, deflate, br")
+    if send_length(r) {
+        block.push(15)
+        encode_literal(mut block, 13, "${r.body_bytes}")
+    }
+    for h in r.headers {
+        encode_literal(mut block, 0, std.text.ascii_lower_str(h.name))
+        encode_value(mut block, h.value)
+    }
+    block
+}
+
+test "RFC 9113 section 4.1 frame events are partition independent" (seed: u64, mut t: std.Tape) {
+    let wire: Vec<u8> = []
+    for _ in 0..(1 + t.pick(12)) {
+        let data = Vec.filled<u8>(t.pick(96), t.pick(256).to_u8())
+        emit(mut wire, t.pick(256).to_u8(), t.pick(256).to_u8(), (seed % 99).to_u32(), data)?
+    }
+    let all = Framer {}
+    let expected = frames(mut all, wire)?
+    let pieces = Framer {}
+    let actual: Vec<Frame> = []
+    let at: u64 = 0
+    for _ in 0..wire.len() {
+        if at == wire.len() { break }
+        let end = std.num.min(wire.len(), at + 1 + t.pick(65))
+        actual.append_move(frames(mut pieces, wire[at..end])?)
+        at = end
+    }
+    assert actual == expected
+    assert pieces.partial.is_empty()
+}

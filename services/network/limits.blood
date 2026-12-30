@@ -1,0 +1,46 @@
+/// Caller budgets. None permits an unbounded stream with bounded in-flight storage.
+namespace network
+
+@derive(Copy)
+pub struct Limits {
+    pub buffer_bytes: u64 = BODY_BYTES_MAX
+    pub stream_bytes: Option<u64> = .Some(BODY_BYTES_MAX)
+    pub header_bytes: u64 = 65536
+    pub connections: u64 = 24
+}
+
+/// Reserve native capacity for draining cancelled connections. Header and body bounds
+/// are separate: small headers do not reduce the allowed size of a download.
+pub fn client(limits: Limits, times: Timeouts) -> Pool fails { Failure } {
+    if limits.connections == 0 || limits.connections > 24 { fail .Limit }
+    if limits.header_bytes == 0 || limits.header_bytes > 65536 { fail .Limit }
+    Pool { times, limits }
+}
+
+/// Instantiate content decoders with the same expanded limit as identity data.
+priv fn content(limits: Limits) -> Content {
+    let limit = limits.stream_bytes ?? std.u64.MAX
+    Content {
+        limit, br: web_brotli.decoder(limit),
+        codec: std.compress.gzip.Decoder.with_options(std.compress.gzip.Options { max_out: limit })
+    }
+}
+
+/// Start each message independently, including when reusing an authenticated stream.
+priv fn message(limits: Limits, head: bool) -> Decoder {
+    Decoder { head, body_limit: limits.stream_bytes ?? std.u64.MAX,
+        meta_limit: limits.header_bytes }
+}
+
+test "streaming and header limits act independently" {
+    let small = Limits { stream_bytes: .Some(2) }
+    let d = message(small, false)
+    assert (try feed(mut d, "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\n")) is .Err(.Limit)
+    let headers = message(Limits { header_bytes: 8 }, false)
+    assert (try feed(mut headers, "HTTP/1.1 200 OK\r\n")) is .Err(.Limit)
+    let stream = message(Limits { buffer_bytes: 3, stream_bytes: .None }, false)
+    assert !feed(mut stream, "HTTP/1.1 200 OK\r\nContent-Length: 10000000000\r\n\r\n")?
+    assert stream.left == 10000000000
+    let c = content(small)
+    assert (try pull(mut c, "", "abc", true)) is .Err(.Limit)
+}

@@ -1,0 +1,200 @@
+/// HTML dfb63a41 source: determine the origin, same origin and obtain a site.
+namespace policy
+
+@derive(Eq)
+pub enum Origin {
+    Opaque { id: identity.OriginId }
+    Tuple { scheme: str, host: str, port: u16 }
+}
+
+/// Effective ports let the browser compare implicit and explicit defaults identically.
+priv fn default_port(scheme: str) -> u16 {
+    match scheme {
+        "http" | "ws" => 80
+        "https" | "wss" => 443
+        "ftp" => 21
+        _ => 0
+    }
+}
+
+/// Serialization is for display and HTTP fields; opaque identity stays browser-side.
+pub fn serialize(origin: Origin) -> str
+    ensures { text => !text.is_empty() }
+{
+    match origin {
+        .Opaque { .. } => "null"
+        .Tuple { scheme, host, port } => {
+            if port == default_port(scheme) { "$scheme://$host" } else { "$scheme://$host:$port" }
+        }
+    }
+}
+
+/// Normalize through the single checked URL boundary, including the blob inner URL gate.
+pub fn derive_origin(addr: address.Address, mut counter: identity.Counter, creator: Option<Origin>)
+    -> Origin fails { identity.Exhausted }
+{
+    if addr.scheme() == "about" && addr.pathname() == "blank" && creator is .Some(parent) {
+        return parent.clone()
+    }
+    let text = addr.origin()
+    if text != "null" {
+        let .Ok(base) = try address.parse(text) else { fail identity.Exhausted {} }
+        let scheme = base.scheme()
+        let port = default_port(scheme)
+        assert port != 0
+        assert !base.hostname().is_empty()
+        assert base.is_special()
+        assert base.username().is_empty()
+        assert base.password().is_empty()
+        if !base.port().is_empty() {
+            let parsed: Option<u16> = try std.num.parse_u16(base.port())
+            port = parsed ?? fail identity.Exhausted {}
+            assert port != default_port(scheme)
+        }
+        let tuple = Origin.Tuple { scheme, host: base.hostname(), port }
+        assert serialize(tuple) == text
+        return tuple
+    }
+    let raw = counter.next()?
+    let id = identity.OriginId.from_raw(raw) ?? fail identity.Exhausted {}
+    assert id.raw() == raw
+    .Opaque { id }
+}
+
+/// Structural equality includes the opaque generation, never its wire spelling.
+pub fn same_origin(a: Origin, b: Origin) -> bool { a == b }
+
+/// Preserve opaque authority separately when sending a commit to its renderer.
+pub fn opaque_id(origin: Origin) -> Option<identity.OriginId>
+    ensures { result => result.is_some() == (origin is .Opaque { .. }) }
+{
+    match origin {
+        .Opaque { id } => .Some(id)
+        .Tuple { .. } => .None
+    }
+}
+
+/// Binary search the first rule of each packed row, then require whole-token equality.
+priv fn listed(name: str) -> bool {
+    let lo: u64 = 0
+    let hi = ROWS
+    // Ends: either half of the remaining row interval is strictly smaller.
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let row = rule_row(mid)
+        let first = row.trim().splitn(" ", 2)[0].clone()
+        if std.text.cmp(first, name) == .Greater { hi = mid } else { lo = mid + 1 }
+    }
+    lo > 0 && rule_row(lo - 1).contains(" $name ")
+}
+
+/// publicsuffix/list fb7b2f6c: longest matching exact or wildcard rule, exceptions win.
+/// A bare public suffix remains host-only. Preserve a trailing dot in the returned site.
+priv fn site_host(host: str) -> str
+    ensures { result => host.ends_with(result) }
+    ensures { result => result.len() <= host.len() }
+{
+    if host.len() > 254 || host.contains("..") || host.starts_with(".") { return host.clone() }
+    if host.is_empty() || host.starts_with("[") { return host.clone() }
+    let dot = if host.ends_with(".") { "." } else { "" }
+    let labels = host[..host.len()-dot.len()].clone().split(".")
+    let n = labels.len()
+    if n < 3 { return host.clone() }
+    if std.text.is_ascii_digit(labels[n-1].byte(0)) { return host.clone() }
+    let suffix = labels[n-1].clone()
+    let site = "${labels[n-2]}.$suffix"
+    for depth in 1..n {
+        let wild = listed("*.$suffix")
+        suffix = "${labels[n-depth-1]}.$suffix"
+        if listed("!$suffix") { return "$suffix$dot" }
+        if !wild && !listed(suffix) { continue }
+        if depth + 1 == n { return host.clone() }
+        site = "${labels[n-depth-2]}.$suffix"
+    }
+    "$site$dot"
+}
+
+/// Ignore port when comparing sites, but retain scheme and opaque identity.
+pub fn same_site(a: Origin, b: Origin) -> bool {
+    let .Tuple { scheme, host, .. } = a else { return same_origin(a, b) }
+    let .Tuple { scheme: other, host: target, .. } = b else { return false }
+    scheme == other && site_host(host) == site_host(target)
+}
+
+@derive(Copy, Eq)
+pub enum SameSite { Strict, Lax, None }
+@derive(Copy, Eq)
+pub enum ReferrerPolicy { NoReferrer, SameOrigin, StrictOriginWhenCrossOrigin }
+
+pub struct CookieContext { pub secure: bool, pub top_level: bool, pub method: str }
+
+/// The caller supplies an authenticated top-level context and the actual method.
+pub fn cookie_allowed(mode: SameSite, ctx: CookieContext, top: Origin, target: Origin) -> bool {
+    let https = target is .Tuple { scheme: "https", .. }
+    if ctx.secure && !https { return false }
+    match mode {
+        .Strict => same_site(top, target)
+        .Lax => same_site(top, target) || (ctx.top_level && ctx.method == "GET")
+        .None => ctx.secure && https
+    }
+}
+
+/// Canonical IPv4 loopback occupies all of 127/8; never trust a domain prefix.
+pub fn mixed_allowed(top: Origin, target: address.Address) -> bool {
+    if !(top is .Tuple { scheme: "https", .. }) || target.scheme() != "http" { return true }
+    let host = target.hostname()
+    host == "localhost" || host == "[::1]" || (!target.has_domain() && host.starts_with("127."))
+}
+
+/// Fetch a6bf6049 fetch.bs CORS check. Missing fields are represented by empty strings.
+pub fn cors_allowed(origin: Origin, allow: str, credentials: bool, allow_credentials: str) -> bool {
+    if allow == "*" { return !credentials }
+    allow == serialize(origin) && (!credentials || allow_credentials == "true")
+}
+
+/// Rebuild HTTP referrers from trusted components, preserving even an empty query.
+pub fn referrer(mode: ReferrerPolicy, source: address.Address, target: address.Address) -> str
+{
+    if mode == .NoReferrer || !network(source) || !network(target) { return "" }
+    let origin = source.origin()
+    if origin != target.origin() {
+        if mode == .SameOrigin || (source.scheme() == "https" && target.scheme() == "http") {
+            return ""
+        }
+        return "$origin/"
+    }
+    let path = source.pathname()
+    let query = source.search()
+    if query.is_empty() && source.href().split("#")[0].ends_with("?") { query = "?" }
+    assert path.starts_with("/")
+    assert !origin.contains("@")
+    let result = "$origin$path$query"
+    assert !result.contains("#")
+    assert result.len() <= source.href().len()
+    result
+}
+
+/// Fetch HTTP-redirect fetch only permits HTTP(S) location URLs.
+pub fn network(url: address.Address) -> bool {
+    url.scheme() == "https" || url.scheme() == "http"
+}
+
+/// Local HTML and the packaged document registry are the only desktop destinations.
+pub fn offline(url: address.Address) -> bool {
+    if url.scheme() == "blood" {
+        return match url.href().split("#")[0] {
+            "blood://welcome" | "blood://order" | "blood://flex" => true
+            _ => false
+        }
+    }
+    let path = address.local_path(url) ?? return false
+    std.text.ascii_lower_str(path).ends_with(".html")
+}
+
+/// Authorization alone grants no network or filesystem capability.
+pub fn authorized(url: address.Address) -> bool {
+    if offline(url) { return true }
+    if network(url) { return url.username().is_empty() && url.password().is_empty() }
+    url.scheme() == "data" || (url.scheme() == "about" && url.pathname() == "blank") ||
+        (url.scheme() == "blob" && url.origin() != "null")
+}

@@ -1,0 +1,153 @@
+/// Adversarial pipe peers and an independently supervised healthy page.
+namespace isolation
+
+/// A terminal acknowledgement followed by even one byte must invalidate the stream.
+priv fn late_reply(route: channel.Route, width: u64, height: u64, mode: u8)
+    -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let event = channel.Message.Paint {
+        frame: display.Frame { width, height }, title: "Retain me", link: .None,
+        deadline: std.u64.MAX
+    }
+    let wire = channel.encode(route, event) ?? return 2
+    std.sys.Stdio.write_out(wire)?
+    if mode == 12 { return 3 }
+    let close = std.bytes.Bytes.new()
+    let size: u64 = if mode == 13 { 48 } else { 32 }
+    // Ends: one close or input record or EOF.
+    while close.len() < size {
+        if std.sys.Stdio.read_in_max(mut close, size - close.len())? == 0 { return 2 }
+    }
+    if mode != 9 { return 3 }
+    let next = route
+    next.next += 1
+    let exit = channel.encode(next, .Exit(0)) ?? return 2
+    exit.push(0)
+    std.sys.Stdio.write_out(exit)?
+    0
+}
+
+/// Poll both peers on the same thread. No waits in the measured turn.
+priv fn observe(mut peer: renderers.Live, mut healthy: renderers.Live, mode: u64)
+    -> bool needs { std.sys.Clock, std.sys.Stdio, sandbox.Monitor } fails { renderers.Failure } {
+    let start = std.sys.Clock.now()
+    let turns: u64 = 0
+    let longest: u64 = 0
+    let answered = false
+    for _ in 0..8000 {
+        let now = std.sys.Clock.now()
+        match try renderers.supervised(mut peer, now) {
+            .Err(e) => {
+                std.sys.Stdio.eprintln("case=$mode $e turns=$turns max=${longest/1000}us")
+                return match mode {
+                    0 | 6 | 7 => e == .Protocol
+                    1 => e == .Truncated
+                    2 | 9 => e == .Flood
+                    3 | 11 => e == .Crash || e == .Policy
+                    4 => e == .Timeout && turns > 0
+                    5 => e == .Flood || e == .Protocol
+                    8 => answered && e == .Crash
+                    10 => e == .Memory && turns > 0
+                    _ => false
+                }
+            }
+            .Ok(.Demand(d)) => {
+                if mode != 8 || d.reference != "../secret.js" { return false }
+                renderers.answer(mut peer, d.slot, .None)?
+                answered = true
+            }
+            .Ok(.Painted(_)) => {
+                if mode != 9 { return false }
+                renderers.close(mut peer)
+            }
+            .Ok(.Pending) => {}
+            _ => return false
+        }
+        if !healthy.queue.offer(.Tick((now - start) / 1000000)) { return false }
+        if renderers.supervised(mut healthy, now)? is .Painted(reply) {
+            if reply.title != "still here" { return false }
+            turns += 1
+        }
+        longest = std.num.max(longest, std.sys.Clock.now() - now)
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    false
+}
+
+/// Require actual process disappearance after consuming each child, including the good one.
+priv fn failures() -> bool needs {
+    std.sys.Process, std.sys.Clock, std.sys.Stdio, sandbox.Guard, sandbox.Monitor,
+    sandbox_macos.Controls
+} fails { renderers.Failure } {
+    let route = channel.Route { renderer: 1, document: 2 }
+    for mode in 0..12 {
+        let program = if mode == 11 { "/usr/bin/false" } else { "./out/isolation" }
+        let second = channel.Route { renderer: 3, document: 4 }
+        let healthy = renderers.launch("./out/renderer", second, "<title>still here</title>", 8, 8)?
+        let good_pid = renderers.pid(healthy)
+        let ok = false
+        let bad_pid: u32 = 0
+        try {
+            let peer = renderers.launch(program, route, [mode.to_u8()], 1, 1)?
+            defer { let _ = renderers.dispose(move peer) }
+            bad_pid = renderers.pid(peer)
+            ok = observe(mut peer, mut healthy, mode)?
+            if !healthy.queue.offer(.Tick(10000)) { ok = false }
+            let result = next(mut healthy)?
+            if !(result is .Painted(r) && r.title == "still here") { ok = false }
+        } catch {
+            e => {
+                let _ = renderers.dispose(move healthy)
+                fail e
+            }
+        }
+        let _ = renderers.dispose(move healthy)
+        if !ok || sandbox_macos.exists(bad_pid) || sandbox_macos.exists(good_pid) { return false }
+    }
+    std.sys.Stdio.eprintln("12 cases, 24 pids gone")
+    for script in ["", "while(true){}", "var a=[];while(true){a.push([1,2,3,4])}"] {
+        if !script_turns(script)? { return false }
+    }
+    true
+}
+
+/// Measure supervisor work on an already loaded sibling during a real script load.
+/// The script can also reach the VM budget before the independent watchdog fires.
+priv fn script_turns(script: str) -> bool needs {
+    std.sys.Process, std.sys.Clock, std.sys.Stdio, sandbox.Guard, sandbox.Monitor
+} fails { renderers.Failure } {
+    let route = channel.Route { renderer: 4, document: 8 }
+    let other = channel.Route { renderer: 5, document: 9 }
+    let good = renderers.launch("./out/renderer", route, "<title>healthy</title>", 320, 240)?
+    defer { let _ = renderers.dispose(move good) }
+    if !(next(mut good)? is .Painted(_)) { return false }
+    let source = "<script>$script</script>"
+    let busy = renderers.launch("./out/renderer", other, source, 320, 240)?
+    defer { let _ = renderers.dispose(move busy) }
+    let samples: Vec<u64> = []
+    let pending = true
+    let painted: u64 = 0
+    for i in 0..5000 {
+        let now = std.sys.Clock.now()
+        if pending {
+            match try renderers.supervised(mut busy, now) {
+                .Ok(.Pending) => {}
+                .Ok(.Painted(_)) | .Err(_) => pending = false
+                _ => return false
+            }
+        }
+        if !good.queue.offer(.Tick(i)) { return false }
+        if renderers.supervised(mut good, now)? is .Painted(reply) {
+            if reply.title != "healthy" { return false }
+            painted += 1
+        }
+        samples.push(std.sys.Clock.now() - now)
+        if !pending && samples.len() >= 100 { break }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    samples.sort()
+    let n = samples.len()
+    let median = samples[n / 2] / 1000
+    let p95 = samples[n * 95 / 100] / 1000
+    std.sys.Stdio.eprintln("script=$script n=$n painted=$painted median=${median}us p95=${p95}us")
+    !pending && painted > 0
+}

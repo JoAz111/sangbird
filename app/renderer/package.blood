@@ -1,0 +1,17 @@
+/// Standalone page host.
+Package {
+    name: "renderer"
+    version: "0.0.1"
+    entry: "renderer.main"
+    caps: [.Env, .Stdio]
+    ffi: Ffi { symbols: [] }
+    deps: [
+        Dep { name: "channel", caps: [] }
+        Dep { name: "display", caps: [] }
+        Dep { name: "images", caps: [] }
+        Dep { name: "page", caps: [] }
+        Dep { name: "resources", caps: [] }
+        Dep { name: "sandbox", caps: [] }
+        Dep { name: "sandbox_macos", caps: [], allow_ffi: true }
+    ]
+}

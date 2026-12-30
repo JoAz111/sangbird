@@ -1,0 +1,48 @@
+/// A read-only MAP_SHARED view survives closing the inherited descriptor at sandbox entry.
+namespace sandbox_macos
+
+pub linear struct FontView { priv base: u64, priv length: u64 }
+
+/// The browser retains its close-on-exec original. Only the scoped duplicate crosses spawn.
+pub fn duplicate_font(file: std.os.Fd) -> Option<i32> needs { Darwin } {
+    if std.os.target() is .MacOs {
+        let copy = Darwin.duplicate_font(file.borrow().raw_fd())
+        if copy >= 3 { return .Some(copy) }
+        if copy >= 0 { let _ = Darwin.close(copy) }
+    }
+    .None
+}
+
+/// Retire the browser's duplicate immediately on success or failed spawn.
+pub fn drop_font(fd: i32) needs { Darwin } {
+    if std.os.target() is .MacOs && fd >= 3 { let _ = Darwin.close(fd) }
+}
+
+/// The browser sets the final file size once before spawn. Only the browser writes it.
+pub fn map_fonts(fd: i32, length: u64) -> Option<FontView> needs { Darwin } {
+    if fd < 3 || length == 0 || length > 268435456 { return .None }
+    if std.os.target() is .MacOs {
+        let base = Darwin.shared(0, length, 1, 1, fd, 0)
+        if base != std.u64.MAX { return .Some(FontView { base, length }) }
+    }
+    .None
+}
+
+/// Copy only the requested layout tables into the engine's owning Vec API.
+pub fn extract(view: FontView, offset: u64, n: u64) -> Option<Vec<u8>> needs { Darwin } {
+    if n == 0 || n > 83886080 || n > view.length || offset > view.length - n { return .None }
+    if std.os.target() is .MacOs {
+        let bytes = Vec.filled<u8>(n, 0)
+        assert bytes.len() == n
+        assert offset + n <= view.length
+        let _ = Darwin.copy(mut bytes, view.base + offset, n)
+        return .Some(move bytes)
+    }
+    .None
+}
+
+/// Every exit from the renderer loop unmaps the one generation it received.
+pub fn unmap_fonts(move view: FontView) needs { Darwin } {
+    let FontView { base, length } = move view
+    if std.os.target() is .MacOs { let _ = Darwin.discard(base, length) }
+}

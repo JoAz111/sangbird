@@ -1,0 +1,50 @@
+/// Compare hand-written answers byte for byte. There is deliberately no rewrite mode.
+namespace goldens
+
+/// Each checker sample names an imaginary path, then supplies the input for that path.
+priv fn describe_findings(text: str) -> str {
+    let parts = text.splitn("\n", 2)
+    let path = parts[0]
+    let body = parts[1].replace("<join>", "").replace("<tab>", "\t")
+    let found = check.inspect_path(path)
+    found.append_move(check.inspect(path, body, ["hush"]))
+    let out = ""
+    if path.ends_with(".blood") {
+        let sources: Vec<check.Source> = [check.source(path, body)]
+        found.append_move(check.inspect_together(sources))
+        out.push("${check.code_lines(sources)} lines of code\n")
+    }
+    for f in found { out.push("${f.line} ${f.rule.name()}\n") }
+    if found.is_empty() { out.push("nothing\n") }
+    out
+}
+
+/// Compare one suite in lexical order. A missing file, an empty suite or bad data fails the run.
+priv fn compare(folder: str) -> bool needs { std.sys.Fs, std.sys.Stdio } fails {
+    std.sys.IoError, std.Malformed
+} {
+    let paths = inputs(folder)?
+    let wrong: u64 = 0
+    for path in paths {
+        let text = read(path)?
+        if !text.contains("\n") { fail std.Malformed { at: 0 } }
+        let got = if folder == check.CHECKS { describe_findings(text) } else {
+            render_page(path, text)?
+        }
+        if !matches(path, got)? { wrong += 1 }
+    }
+    std.sys.Stdio.write_out("$folder: ${paths.len()} samples, $wrong wrong\n")?
+    !paths.is_empty() && wrong == 0
+}
+
+/// A disagreement exits with 1. Malformed inputs and I/O errors exit with 2.
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try {
+            if compare(check.CHECKS)? && compare(check.PAGES)? { 0 } else { 1 }
+        } catch {
+            std.sys.IoError { path, .. } => stop("cannot read $path")
+            std.Malformed { .. } => stop("malformed input")
+        }
+    }
+}

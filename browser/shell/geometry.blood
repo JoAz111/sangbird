@@ -1,0 +1,189 @@
+/// Top-left logical coordinates adapted from CraCore d0fc6914, see NOTICE.md.
+namespace shell
+
+@derive(Copy)
+pub struct Rect {
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    pub width: f64
+    pub height: f64
+}
+@derive(Copy, Eq)
+pub enum Mode { Docked, Hidden, HeldOpen }
+@derive(Copy)
+pub struct Presentation { pub mode: Mode, pub may_retract: bool }
+@derive(Copy)
+pub struct Sidebar {
+    pub visible: bool = true
+    pub folder_preview: bool = false
+    pub fullscreen: bool = false
+    pub home_fills: bool = false
+    pub hidden_by_toggle: bool = false
+    pub floating: bool = false
+    pub width: f64 = 328.0
+    pub margin: f64 = 10.0
+    pub swiping: bool = false
+    pub since_ms: Option<u64> = .None
+}
+
+/// Fullscreen wins even over a saved docked setting.
+pub fn presentation(side: Sidebar, selected: bool) -> Presentation {
+    let mode: Mode = .HeldOpen
+    if side.fullscreen {
+        mode = .Hidden
+    } else if side.visible {
+        mode = .Docked
+    } else if selected || side.home_fills || side.hidden_by_toggle {
+        mode = .Hidden
+    }
+    let may_retract = mode != .HeldOpen && !side.folder_preview
+    assert !side.fullscreen || mode == .Hidden
+    assert !selected || mode != .HeldOpen
+    assert !may_retract || !side.folder_preview
+    Presentation { mode, may_retract }
+}
+
+/// Explicitly hiding a blank sidebar suppresses the hold until selection resumes.
+pub fn toggle(mut side: Sidebar, selected: bool) {
+    let dock = side.visible
+    let out = side.floating
+    side.since_ms = .None
+    if side.fullscreen {
+        side.floating = !out
+        assert side.visible == dock
+        assert side.floating != out
+    } else {
+        side.visible = !dock
+        side.hidden_by_toggle = dock && !selected
+        side.floating = false
+        assert side.visible != dock
+        assert !side.floating
+    }
+}
+
+/// Round page settings to whole points before deriving related corners and strips.
+pub fn inset(side: Sidebar) -> f64 {
+    if side.fullscreen || side.home_fills { return 0.0 }
+    if !side.margin.is_finite() { return 10.0 }
+    let value = side.margin.round().max(1.0).min(10.0)
+    assert value >= 1.0
+    assert value <= 10.0
+    value
+}
+
+/// Detached sidebars fit inside even a narrow page margin.
+pub fn rest(side: Sidebar) -> f64 {
+    let margin = inset(side)
+    let value = if margin == 0.0 { 5.0 } else { margin.min(5.0) }
+    assert value > 0.0
+    assert value <= 5.0
+    value
+}
+
+/// Concentric corners meet at equal insets and cap at 12 pt beyond them.
+pub fn floating_corner(side: Sidebar, card_radius: f64) -> f64 {
+    let delta = inset(side) - rest(side)
+    if delta < 0.0 { return 12.0 }
+    if delta == 0.0 { return card_radius }
+    assert delta <= 5.0
+    let radius = (card_radius + delta * 3.414213562373095).floor().min(12.0)
+    assert radius <= 12.0
+    radius
+}
+
+/// Quantize edges, not widths, so adjacent rectangles share the same pixel boundary.
+pub fn pixel(point: f64, scale: f64) -> u64 {
+    assert scale > 0.0
+    assert scale <= 4.0
+    (point * scale).round().max(0.0).to_u64()
+}
+
+/// The detached presentation deliberately has no influence on the page's leading edge.
+pub fn card(bounds: Rect, side: Sidebar, mode: Mode) -> Rect {
+    let margin = inset(side)
+    let edge = sidebar_edge(side.width, side.swiping)
+    let x = if mode == .Docked { edge } else { margin }
+    assert x >= margin
+    assert x <= 500.0
+    Rect {
+        x, y: margin, width: (bounds.width - x - margin).max(0.0),
+        height: (bounds.height - 2.0 * margin).max(0.0)
+    }
+}
+
+/// Floating and held-open sidebars share one overlay rectangle.
+pub fn panel(bounds: Rect, side: Sidebar, mode: Mode) -> Rect {
+    let gap = if mode == .Docked { 0.0 } else { rest(side) }
+    let width = sidebar_edge(side.width, side.swiping)
+    assert gap <= 5.0
+    assert width >= 164.0
+    Rect { x: gap, y: gap, width, height: (bounds.height - 2.0 * gap).max(0.0) }
+}
+
+/// Window coordinates use a downward y axis. Clamp each axis independently in a split.
+pub fn command_rect(window: Rect, pane: Option<Rect>, width: f64) -> Rect {
+    let x = window.x + (window.width - width) / 2.0
+    let y = window.y + window.height / 2.0 - 168.5
+    if pane is .Some(area) {
+        if window.width >= width + 160.0 {
+            x = (area.x + (area.width - width) / 2.0).max(window.x + 80.0)
+            x = x.min(window.x + window.width - width - 80.0)
+            assert x >= window.x + 80.0
+        }
+        if window.height >= 488.5 {
+            y = (area.y + area.height / 2.0 - 168.5).max(window.y + 80.0)
+            y = y.min(window.y + window.height - 408.5)
+            assert y >= window.y + 80.0
+        }
+    }
+    Rect { x, y, width, height: 328.5 }
+}
+
+/// Center the rounded Peek width over the content area, excluding the dock.
+pub fn peek_rect(area: Rect) -> Rect {
+    let width = (area.width * 0.8).round()
+    let x = (area.x + (area.width - width) / 2.0).round()
+    assert width == width.round()
+    assert x == x.round()
+    Rect { x, y: area.y + 12.0, width, height: (area.height - 24.0).max(0.0) }
+}
+
+/// Half-open bounds make a shared edge belong to exactly one region.
+pub fn contains(r: Rect, x: f64, y: f64) -> bool {
+    x >= r.x && y >= r.y && x < r.x + r.width && y < r.y + r.height
+}
+
+/// A four-point overshoot still starts dwell on an adjacent display.
+pub fn reveal_strip(side: Sidebar, height: f64, x: f64, y: f64) -> bool {
+    (!side.visible || side.fullscreen) && x >= -4.0 && x <= inset(side).max(5.0)
+        && y >= 0.0 && y <= height
+}
+
+/// Samples include timer ticks for a stationary pointer. A capture inhibits retraction.
+priv fn hover(
+    mut side: Sidebar, bounds: Rect, selected: bool, x: f64, y: f64, now: u64, pressed: bool
+) {
+    let mode = presentation(side, selected)
+    if reveal_strip(side, bounds.height, x, y) {
+        if side.since_ms == .None { side.since_ms = .Some(now) }
+        if side.since_ms is .Some(start) {
+            if now.saturating_sub(start) >= 100 { side.floating = true }
+        }
+        assert side.since_ms != .None
+        assert mode.mode != .Docked
+        return
+    }
+    side.since_ms = .None
+    let off = x < -4.0 && x >= 8.0 - side.width && y >= 0.0 && y <= bounds.height
+    if !pressed && mode.may_retract && !off {
+        if !contains(bounds, x, y) || x > side.width + 81.0 { side.floating = false }
+    }
+}
+
+/// Preserve swipe precision until the sidebar settles.
+pub fn sidebar_edge(width: f64, swiping: bool) -> f64 {
+    let edge = width.max(164.0).min(500.0)
+    assert edge >= 164.0
+    assert edge <= 500.0
+    if swiping { edge } else { edge.round() }
+}

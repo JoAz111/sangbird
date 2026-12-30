@@ -1,0 +1,94 @@
+/// The main thread exchanges small range replies and owned frames with two browser workers.
+/// A stalled large collection on one worker leaves the other available for another tab.
+namespace desktop
+
+@derive(Copy)
+priv struct FontRange { id: u64, start: u64 = 0, length: u64 = 0, original: u64 = 0 }
+priv enum Work {
+    Read(u64)
+    Draw { reply: renderers.Reply, cache: Option<compositor.FontCache>, retina: bool }
+}
+priv struct Job { route: channel.Route, work: Work }
+priv enum Finished {
+    Read(FontRange)
+    Draw { reply: renderers.Reply, cache: compositor.FontCache, surface: compositor.Surface }
+    Failed
+}
+priv struct Completion { route: channel.Route, result: Finished }
+priv linear struct Worker {
+    writer: std.os.Fd
+    input: std.sync.Receiver<Job>
+    output: std.sync.Sink<Completion>
+    generation: u64
+    start: u64
+    end: u64
+}
+
+/// Disjoint append-only regions keep previously published ranges immutable until quit.
+priv fn publish_face(worker: Worker, raw: font_store.Catalog, id: u64, offset: u64)
+    -> Option<FontRange> needs { font_store.Installed, std.sys.Fs } {
+    let index = for f in raw.faces {
+        if f.id == id { break f.index }
+    } else { return .None }
+    let bytes = font_store.Installed.read(id) ?? return .None
+    if bytes.len() > channel.FACE_BYTES_MAX { return .None }
+    let data = metrics_only(bytes, index) ?? return .None
+    if data.len() > worker.end - offset { return .None }
+    let n = std.sys.Fs.write_at(worker.writer, offset, data) ?? return .None
+    if n != data.len() { return .None }
+    .Some(FontRange { id, start: offset, length: n, original: bytes.len() })
+}
+
+/// Cache successful ranges per generation. Permissions and byte charges remain per document.
+priv fn lookup_face(w: Worker, raw: font_store.Catalog, mut ranges: Vec<FontRange>,
+    mut offset: u64, id: u64) -> FontRange needs { std.sys.Fs, font_store.Installed } {
+    for item in ranges { if item.id == id { return item } }
+    if ranges.len() >= 4096 { return FontRange { id } }
+    let result = publish_face(w, raw, id, offset) ?? return FontRange { id }
+    offset += result.length
+    assert offset <= w.end
+    assert result.start >= w.start
+    ranges.push(result)
+    result
+}
+
+/// The compositor receives only original system files selected by its own trusted catalog.
+priv fn draw_job(raw: font_store.Catalog, move reply: renderers.Reply,
+    move prior: Option<compositor.FontCache>, retina: bool) -> Finished
+    needs { font_store.Installed } {
+    let cache = prior ?? compositor.font_cache(raw)
+    let surface = compositor.raster_screen(reply.frame, mut cache, retina) ?? return .Failed
+    .Draw { reply, cache, surface }
+}
+
+/// One outstanding job per pane. Closing either mailbox releases blocked workers.
+priv fn serve_fonts(w: Worker) needs { font_store.Installed, std.sys.Fs } {
+    let raw = font_store.Installed.list() ?? return
+    if std.hash.fnv1a(compact(raw) ?? return) != w.generation { return }
+    let ranges: Vec<FontRange> = []
+    let offset = w.start
+    // Ends: receiver shutdown or a closed result queue on browser exit.
+    while true {
+        let job = w.input.recv() ?? break
+        let route = job.route
+        let result = match move job.work {
+            .Read(id) => Finished.Read(lookup_face(w, raw, mut ranges, mut offset, id))
+            .Draw { reply, cache, retina } => draw_job(raw, move reply, move cache, retina)
+        }
+        if w.output.send(Completion { route, result }) is .Err(_) { break }
+    }
+}
+
+/// Own the writer and both channel ends even when thread creation fails.
+priv fn release_worker(move worker: Worker) needs { std.sys.Fs } {
+    let Worker { writer, input, output, .. } = move worker
+    std.sys.Fs.close_quiet(move writer)
+    std.sync.Receiver.release(move input)
+    std.sync.Sink.release(move output)
+}
+
+/// Each dedicated thread owns a separate installed provider and its bounded file cache.
+priv fn font_thread(move worker: Worker) needs { std.sys.Fs } {
+    defer release_worker(move worker)
+    provide { fonts_macos.System } { serve_fonts(worker) }
+}

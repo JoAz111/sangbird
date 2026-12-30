@@ -1,0 +1,179 @@
+/// CSS Syntax 3 input preprocessing and component tokens. Depth excludes the paired delimiters.
+/// csswg-drafts a4b5689780f881b0fb495535ce5d3f6779a048f1, css-syntax-3/Overview.bs.
+/// WPT 268d47fe0e5c674060fc32e088cf956d754715b0, css/css-syntax/vertical-tab-is-not-whitespace.html
+namespace css
+
+pub struct Invalid { pub reason: str }
+pub const RULES_MAX: u64 = 4096
+priv const BYTES_MAX: u64 = 1048576
+priv struct Token {
+    pub kind: str
+    pub text: str = ""
+    pub unit: str = ""
+    pub depth: u64 = 0
+}
+
+/// A zero sentinel is safe after preprocessing literal NULs.
+priv fn byte_at(s: str, i: u64) -> u8 {
+    assert i <= s.len() + 3
+    assert s.len() <= BYTES_MAX * 3
+    if i < s.len() { s.byte(i) } else { 0 }
+}
+
+/// Use only the CSS whitespace set after newline normalization.
+priv fn space(b: u8) -> bool { b == ' ' || b == '\t' || b == '\n' }
+
+/// CSS identifier start, excluding the special treatment of hyphen and escape.
+priv fn letter(b: u8) -> bool { std.text.is_ascii_alpha(b) || b == '_' || b >= 128 }
+
+/// Reject backslash-newline in an identifier.
+priv fn escaped(s: str, i: u64) -> bool {
+    byte_at(s, i) == '\\' && byte_at(s, i + 1) != '\n'
+}
+
+/// The second character decides whether a leading hyphen starts a name.
+priv fn ident(s: str, i: u64) -> bool {
+    let b = byte_at(s, i)
+    let c = byte_at(s, i + 1)
+    letter(b) || escaped(s, i) || (b == '-' && (letter(c) || c == '-' || escaped(s, i + 1)))
+}
+
+/// Consume one escaped scalar or up to six hexadecimal digits and optional whitespace.
+priv fn escape(s: str, mut i: u64) -> str {
+    assert i < s.len()
+    assert s.byte(i) == '\\'
+    i += 1
+    let start = i
+    if i == s.len() { return "�" }
+    if !std.text.is_ascii_hexdigit(s.byte(i)) {
+        i += 1
+        // Ends: the next UTF-8 boundary lies at most three bytes ahead.
+        while !s.is_char_boundary(i) { i += 1 }
+        return if s.byte(start) == '\n' { "" } else { s[start..i].clone() }
+    }
+    // Ends: six digits or the first non-hex byte.
+    while i - start < 6 && std.text.is_ascii_hexdigit(byte_at(s, i)) { i += 1 }
+    let n = std.num.parse_u64_radix(s[start..i], 16) ?? 0
+    if space(byte_at(s, i)) { i += 1 }
+    if n == 0 || n > 0x10ffff || (n >= 0xd800 && n <= 0xdfff) { return "�" }
+    std.text.from_scalar(n.to_u32())
+}
+
+/// Decode a quoted string or name; leave a bad string's newline for the next token.
+priv fn word(s: str, mut i: u64, quote: u8) -> Token {
+    assert i <= s.len()
+    assert s.is_char_boundary(i)
+    let text = ""
+    // Ends: consume at least one byte per scalar or escape.
+    while i < s.len() {
+        let b = s.byte(i)
+        if quote != 0 && b == quote {
+            i += 1
+            break
+        }
+        if quote != 0 && b == '\n' { return Token { kind: "bad" } }
+        if b == '\\' && (quote != 0 || escaped(s, i)) {
+            text.push(escape(s, mut i))
+            continue
+        }
+        if quote == 0 && !letter(b) && !std.text.is_ascii_digit(b) && b != '-' { break }
+        let start = i
+        i += 1
+        // Ends: at most three continuation bytes per scalar.
+        while !s.is_char_boundary(i) { i += 1 }
+        text.push(s[start..i])
+    }
+    Token { kind: if quote == 0 { "name" } else { "string" }, text }
+}
+
+/// Optional leading sign shared by the mantissa and exponent.
+priv fn unsigned_at(s: str, i: u64) -> u64 {
+    assert i <= s.len()
+    assert s.is_char_boundary(i)
+    if byte_at(s, i) == '+' || byte_at(s, i) == '-' { i + 1 } else { i }
+}
+
+/// Scan decimals, including an exponent only if it has digits.
+priv fn numeric(s: str, mut i: u64) -> Token {
+    let start = i
+    i = unsigned_at(s, i)
+    // Ends: digits stop at EOF or punctuation.
+    while std.text.is_ascii_digit(byte_at(s, i)) { i += 1 }
+    if byte_at(s, i) == '.' && std.text.is_ascii_digit(byte_at(s, i + 1)) {
+        i += 1
+        // Ends: one fractional digit per iteration.
+        while std.text.is_ascii_digit(byte_at(s, i)) { i += 1 }
+    }
+    if byte_at(s, i) == 'e' || byte_at(s, i) == 'E' {
+        let e = unsigned_at(s, i + 1)
+        if std.text.is_ascii_digit(byte_at(s, e)) {
+            i = e
+            // Ends: one exponent digit per iteration.
+            while std.text.is_ascii_digit(byte_at(s, i)) { i += 1 }
+        }
+    }
+    assert i > start
+    assert i <= s.len()
+    let result = Token { kind: "number", text: s[start..i].clone() }
+    if byte_at(s, i) == '%' {
+        result.unit = "%"
+        i += 1
+    }
+    else if ident(s, i) { result.unit = std.text.ascii_lower_str(word(s, mut i, 0).text) }
+    result
+}
+
+/// Delimiters retain their own spelling as kind; strings can never act as punctuation.
+priv fn next_token(s: str, mut i: u64) -> Token {
+    assert i < s.len()
+    assert s.is_char_boundary(i)
+    let b = s.byte(i)
+    let start = unsigned_at(s, i)
+    if std.text.is_ascii_digit(byte_at(s, start))
+        || (byte_at(s, start) == '.' && std.text.is_ascii_digit(byte_at(s, start + 1))) {
+        return numeric(s, mut i)
+    }
+    if ident(s, i) { return word(s, mut i, 0) }
+    i += 1
+    if b == '"' || b == '\'' { return word(s, mut i, b) }
+    if b == '#' {
+        let valid = ident(s, i)
+        let name = word(s, mut i, 0)
+        name.kind = if valid { "id" } else { "hash" }
+        return name
+    }
+    if space(b) { return Token { kind: " " } }
+    Token { kind: s[i - 1..i].clone() }
+}
+
+/// Skip comments through EOF. The explicit closing stack also bounds unsupported at-rules.
+priv fn tokens(source: str) -> Vec<Token> fails { Invalid } {
+    if source.len() > BYTES_MAX { fail Invalid { reason: "CSS bytes" } }
+    let s = source.replace("\r\n", "\n").replace("\r", "\n")
+        .replace("\u{c}", "\n").replace("\u{0}", "�")
+    let stack: Vec<str> = []
+    let result: Vec<Token> = []
+    let i: u64 = 0
+    // Ends: every token or comment advances through the bounded source.
+    while i < s.len() {
+        if s.byte(i) == '/' && byte_at(s, i + 1) == '*' {
+            let end = s.find_from("*/", i + 2) ?? break
+            i = end + 2
+            continue
+        }
+        let start = i
+        let t = next_token(s, mut i)
+        assert i > start
+        assert i <= s.len()
+        if !stack.is_empty() && stack[stack.len() - 1] == t.kind {
+            let _ = stack.pop() ?? fail Invalid { reason: "CSS stack" }
+        }
+        t.depth = stack.len()
+        if t.kind == "{" { stack.push("}") }
+        if t.kind == "(" { stack.push(")") }
+        if t.kind == "[" { stack.push("]") }
+        if stack.len() > 64 { fail Invalid { reason: "CSS nesting" } }
+        result.push(t)
+    }
+    result
+}

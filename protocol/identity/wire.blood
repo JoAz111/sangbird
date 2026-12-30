@@ -1,0 +1,55 @@
+/// One big-endian frame: magic, version, nonzero kind, byte count and exact payload.
+namespace identity
+
+priv const MAGIC: u8 = 0xb1
+priv const VERSION: u8 = 1
+priv const HEADER_BYTES: u64 = 8
+
+@derive(Eq)
+pub struct Frame { pub kind: u16, pub payload: Vec<u8> }
+@derive(Copy, Eq, Show)
+pub enum WireError { Magic, Version, Kind, Limit, Truncated, Trailing }
+
+/// Validate shared header constraints before either direction allocates payload storage.
+priv fn check_header(kind: u16, size: u64, payload_bytes_max: u64) fails { WireError } {
+    if kind == 0 { fail WireError.Kind }
+    if size > payload_bytes_max || size > std.u32.MAX.to_u64() { fail WireError.Limit }
+    assert size.to_u32().to_u64() == size
+    assert HEADER_BYTES + size > size
+}
+
+/// Encode a complete frame; message-specific kind dispatch belongs to the receiver.
+pub fn encode(frame: Frame, payload_bytes_max: u64) -> Vec<u8> fails { WireError } {
+    let size = frame.payload.len()
+    check_header(frame.kind, size, payload_bytes_max)?
+    let bytes: Vec<u8> = [MAGIC, VERSION]
+    bytes.push_u16_be(frame.kind)
+    bytes.push_u32_be(size.to_u32())
+    assert bytes.len() == HEADER_BYTES
+    for byte in frame.payload { bytes.push(byte) }
+    assert bytes.len() == HEADER_BYTES + size
+    assert bytes[0] == MAGIC
+    assert bytes[1] == VERSION
+    assert std.bytes.load_u16_be(bytes, 2) == frame.kind
+    assert std.bytes.load_u32_be(bytes, 4).to_u64() == size
+    bytes
+}
+
+/// Check the entire borrowed input before copying; no external cursor can partially advance.
+pub fn decode(bytes: [u8], payload_bytes_max: u64) -> Frame fails { WireError } {
+    if bytes.len < HEADER_BYTES { fail WireError.Truncated }
+    if bytes[0] != MAGIC { fail WireError.Magic }
+    if bytes[1] != VERSION { fail WireError.Version }
+    let kind = std.bytes.load_u16_be(bytes, 2)
+    let size = std.bytes.load_u32_be(bytes, 4).to_u64()
+    check_header(kind, size, payload_bytes_max)?
+    let available = bytes.len - HEADER_BYTES
+    if available < size { fail WireError.Truncated }
+    if available > size { fail WireError.Trailing }
+    assert bytes.len == HEADER_BYTES + size
+    assert size <= payload_bytes_max
+    let payload = std.slice.to_vec(bytes[HEADER_BYTES..bytes.len])
+    assert payload.len() == size
+    assert std.bytes.eq(payload, bytes[HEADER_BYTES..bytes.len])
+    Frame { kind, payload }
+}

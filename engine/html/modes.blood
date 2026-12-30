@@ -1,0 +1,180 @@
+/// HTML dfb63a41 §13.2.6.4: exceptional insertion targets and scope boundaries.
+namespace web_html
+
+priv const SCOPE: str = "applet caption html table td th marquee object select template"
+
+/// A template's inert document fragment never participates in document traversal.
+priv fn destination(doc: dom.Document, owner: Option<u64>) -> Option<u64> {
+    let id = owner ?? return .None
+    assert id < doc.nodes.len()
+    let target = doc.contents.lookup(id) ?? id
+    assert target == id || doc.nodes[target].tag == "#fragment"
+    .Some(target)
+}
+
+/// Search from the current node down to the first general scope boundary.
+priv fn scoped(p: Parser, doc: dom.Document, name: str) -> bool {
+    for step in 0..p.open.len() {
+        let id = p.open[p.open.len() - 1 - step]
+        if foreign_boundary(doc, id) { break }
+        if doc.nodes[id].ns != .Html { continue }
+        let tag = doc.nodes[id].tag
+        if tag == name { return true }
+        if among(tag, SCOPE) { break }
+    }
+    false
+}
+
+/// Generate implied end tags while preserving the specified exception.
+priv fn implied(mut p: Parser, doc: dom.Document, except: str) {
+    assert !p.open.is_empty()
+    for _ in 1..p.open.len() {
+        let tag = doc.nodes[p.open[p.open.len() - 1]].tag
+        if tag == except || !among(tag, "dd dt li optgroup option p rb rp rt rtc") { break }
+        pop(mut p)
+    }
+    assert !p.open.is_empty()
+}
+
+/// Restore the previous template mode after closing its stack entry, including at EOF.
+priv fn end_template(mut p: Parser, doc: dom.Document) -> bool {
+    if p.templates.is_empty() || !close(mut p, doc, "template", "") { return false }
+    clear_marker(mut p)
+    p.templates.truncate(p.templates.len() - 1)
+    reset_mode(mut p, doc)
+    true
+}
+
+/// Table descendants in template contents may start without their surrounding table.
+priv fn template_mode(mut p: Parser, name: str) {
+    assert p.mode == .InTemplate
+    assert !p.templates.is_empty()
+    if among(name, "base basefont bgsound link meta noframes script style template title") {
+        return
+    }
+    p.mode = .InBody
+    if among(name, "caption colgroup tbody tfoot thead") { p.mode = .InTable }
+    if name == "col" { p.mode = .InColumnGroup }
+    if name == "tr" { p.mode = .InTableBody }
+    if among(name, "td th") { p.mode = .InRow }
+    p.templates[p.templates.len() - 1] = p.mode
+}
+
+/// Repeated html and body tags supply only missing attributes.
+priv fn merge_attributes(mut doc: dom.Document, id: u64, token: Tag) fails { dom.Invalid } {
+    assert dom.occupied(doc, id)
+    assert !token.closing
+    for a in token.attributes {
+        if !dom.has_attribute(doc, id, a.name) { dom.set_attribute(mut doc, id, a.name, a.value)? }
+    }
+}
+
+/// Replace only an implied, still eligible body. Detached wrappers retain the old subtree.
+priv fn frameset(mut p: Parser, mut doc: dom.Document) -> bool fails { dom.Invalid } {
+    if p.mode == .InFrameset || p.mode == .AfterHead { return true }
+    if !p.frameset_ok || p.open.len() < 2 || doc.nodes[p.open[1]].tag != "body" { return false }
+    let body = p.open[1]
+    if doc.nodes[body].parent is .Some(owner) { let _ = dom.remove_child(mut doc, owner, body)? }
+    p.open.truncate(1)
+    assert !doc.nodes[body].connected
+    assert p.open.len() == 1
+    true
+}
+
+/// In framesets discard all non-space characters, even between two whitespace runs.
+priv fn frame_space(mut p: Parser, mut doc: dom.Document, text: str)
+    fails { Invalid, dom.Invalid } {
+    assert !p.open.is_empty()
+    let kept = ""
+    for b in std.bytes.of_str(text) { if b < 128 && space(b) { kept.push_byte(b) } }
+    assert kept.len() <= text.len()
+    if !kept.is_empty() { append_run(mut p, mut doc, kept)? }
+}
+
+/// A hidden input in a table is inserted without foster parenting.
+priv fn hidden(t: Tag) -> bool {
+    for a in t.attributes {
+        if a.name == "type" {
+            return std.text.ascii_lower_str(std.utf16.utf16_to_utf8_lossy(a.value)) == "hidden"
+        }
+    }
+    false
+}
+
+/// Return false when a table rule consumed or ignored the token.
+priv fn table_token(mut p: Parser, mut doc: dom.Document, name: str, end: bool)
+    -> bool fails { Invalid, dom.Invalid } {
+    if name == "template" || name == "html" { return true }
+    assert !p.open.is_empty()
+    if p.mode == .InColumnGroup {
+        if !end && name == "col" { return true }
+        if end && name == "col" { return false }
+        if !close(mut p, doc, "colgroup", "template html") { return false }
+        p.mode = .InTable
+        if end && name == "colgroup" { return false }
+    }
+    let structure = among(name, "caption col colgroup tbody td tfoot th thead tr")
+    if p.mode == .InCaption && ((!end && structure) || (end && among(name, "caption table"))) {
+        if !close(mut p, doc, "caption", "table template") { return false }
+        clear_marker(mut p)
+        p.mode = .InTable
+        if name == "caption" && end { return false }
+    }
+    if end {
+        if name == "table" || among(name, "tbody thead tfoot tr td th") {
+            if !close(mut p, doc, name, "table template") { return false }
+            if p.mode == .InCell { clear_marker(mut p) }
+            reset_mode(mut p, doc)
+            return false
+        }
+        if structure || (table_mode(p) && name == "body") { return false }
+        return true
+    }
+    if !structure && name != "table" { return true }
+    if name == "table" {
+        if !table_mode(p) { return true }
+        if !close(mut p, doc, "table", "template") { return false }
+        reset_mode(mut p, doc)
+        return true
+    }
+    if p.mode == .InCell {
+        if !close(mut p, doc, "td th", "table template") { return false }
+        clear_marker(mut p)
+        p.mode = .InRow
+    }
+    if !table_mode(p) { return false }
+    if p.mode == .InRow && !among(name, "td th") {
+        if !close(mut p, doc, "tr", "template table") { return false }
+        p.mode = .InTableBody
+    }
+    if p.mode == .InTableBody && !among(name, "tr td th") {
+        if !close(mut p, doc, "tbody tfoot thead", "template table") { return false }
+        p.mode = .InTable
+    }
+    if among(name, "caption colgroup col") {
+        clear_table_context(mut p, doc, name)
+        p.mode = .InCaption
+        if name != "caption" { p.mode = .InColumnGroup }
+        if name == "col" { let _ = insert(mut p, mut doc, "colgroup")? }
+        return true
+    }
+    assert table_mode(p)
+    table_start(mut p, mut doc, name)?
+}
+
+/// The generic end tag algorithm stops at the first special element, even for unknown names.
+priv fn ordinary_end(mut p: Parser, doc: dom.Document, name: str) {
+    assert !p.open.is_empty()
+    for offset in 1..p.open.len() {
+        let pos = p.open.len() - offset
+        if foreign_boundary(doc, p.open[pos]) { break }
+        if doc.nodes[p.open[pos]].ns != .Html { continue }
+        let tag = doc.nodes[p.open[pos]].tag
+        if tag == name {
+            p.open.truncate(pos)
+            break
+        }
+        if special(tag) { break }
+    }
+    assert !p.open.is_empty()
+}

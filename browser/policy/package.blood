@@ -1,0 +1,11 @@
+/// Trusted origin decisions.
+Package {
+    name: "policy"
+    version: "0.0.1"
+    caps: []
+    deps: [
+        Dep { name: "address", caps: [] }
+        Dep { name: "identity", caps: [] }
+        Dep { name: "resources", caps: [] }
+    ]
+}

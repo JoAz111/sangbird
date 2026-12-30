@@ -1,0 +1,158 @@
+/// One in-flight ALPN decision per HTTPS authority. Bind public job identifiers to
+/// connection-local stream numbers only after SETTINGS permits admission.
+namespace network
+
+priv struct Binding { job: Job, stream: u64 = 0 }
+priv linear struct SharedConnection {
+    session: Session
+    jobs: Vec<Binding>
+    since: u64
+}
+
+/// Close even if setup failed before the first submission.
+priv fn release(move conn: SharedConnection) needs { transport.Backend } {
+    let SharedConnection { session, .. } = move conn
+    disconnect(move session)
+}
+
+/// Keep stream ids private to their session.
+priv fn binding(p: Pool, id: u64) -> Option<(u64,u64)> {
+    for i in 0..p.shared.len() {
+        for j in 0..p.shared[i].jobs.len() {
+            if p.shared[i].jobs[j].job.id == id { return .Some((i,j)) }
+        }
+    }
+    .None
+}
+
+/// Keep ports and schemes distinct, even with an identical certificate.
+priv fn shared_index(p: Pool, url: address.Address) -> Option<u64> {
+    if url.scheme() != "https" { return .None }
+    for i in 0..p.shared.len() {
+        if p.shared[i].session.host == url.host() { return .Some(i) }
+    }
+    .None
+}
+
+/// H2 admission spends peer stream credit instead of another connection slot.
+priv fn eligible(p: Pool, job: Job, count: u64) -> bool {
+    if shared_index(p, job.url) is .Some(i) {
+        let m = p.shared[i].session.mux
+        if !p.shared[i].jobs.is_empty() && p.shared[i].jobs[0].stream == 0 { return false }
+        return m.configured && !m.draining && p.shared[i].jobs.len() < m.maximum &&
+            m.output.len() <= 49000
+    }
+    count < 6 && p.shared.len()+p.active.len() < p.limits.connections
+}
+
+/// An existing HTTP/1.1 connection establishes the protocol for additional parallel dials.
+priv fn known_plain(p: Pool, url: address.Address) -> bool {
+    if url.scheme() != "https" { return true }
+    for i in 0..p.active.len() {
+        if p.active[i].job.url.origin() == url.origin() { return true }
+    }
+    for i in 0..p.idle.len() {
+        if p.idle[i].authority == url.host() && p.idle[i].trust is .Secure(_) { return true }
+    }
+    false
+}
+
+/// Preserve the first connection when a server declines HTTP/2.
+priv fn dispatch(mut p: Pool, job: Job)
+    needs { transport.Backend, std.sys.Clock } fails { Failure } {
+    if shared_index(p, job.url) is .Some(i) {
+        let stream = open_lane(mut p.shared[i].session, job.url, job.request)?
+        p.shared[i].jobs.push(Binding { job: job.clone(), stream })
+    } else if known_plain(p, job.url) {
+        let x = if p.single { begin_timed(job.url, p.times)? } else { acquire(mut p, job.url)? }
+        prepare(mut x, job, p.limits)
+        p.active.push(Active { job: job.clone(), exchange: move x })
+    } else {
+        if p.active.len()+p.idle.len()+p.shared.len() >= p.limits.connections {
+            retire(p.idle.pop() ?? fail .Reset)
+        }
+        let s = connect_session(job.url, p.times)?
+        s.limits = p.limits
+        p.shared.push(SharedConnection {
+            session: move s, jobs: [Binding { job: job.clone() }], since: std.sys.Clock.now()
+        })
+    }
+}
+
+/// Transfer the authenticated stream without redialling or sending an h2 preface.
+priv fn fallback(mut p: Pool, move conn: SharedConnection) needs { transport.Backend } {
+    let SharedConnection { session, jobs, .. } = move conn
+    let Session { stream, start, .. } = move session
+    let first = jobs.pop() ?? {
+        transport.close(move stream)
+        return
+    }
+    let text = encode_request(first.job.url, !p.single) ?? {
+        transport.close(move stream)
+        p.errors.push(Event { id: first.job.id, result: .Err(.Invalid) })
+        return
+    }
+    let x = Exchange { stream: move stream, start, secure: true, text, times: p.times }
+    prepare(mut x, first.job, p.limits)
+    p.active.push(Active { job: first.job, exchange: move x })
+}
+
+/// One turn per origin. Expose the initial ALPN result only to the pool.
+priv fn progress_shared(mut c: SharedConnection) -> Option<Event>
+    needs { transport.Backend, std.sys.Clock } fails { Failure } {
+    if !c.session.ready {
+        if std.sys.Clock.now().saturating_sub(c.since) >= c.session.times.connect_ns {
+            fail .Timeout
+        }
+        preface(mut c.session)?
+    }
+    if c.session.mux.configured && !c.jobs.is_empty() && c.jobs[0].stream == 0 {
+        if c.session.mux.maximum != 0 {
+            c.jobs[0].stream = open_lane(mut c.session, c.jobs[0].job.url, c.jobs[0].job.request)?
+        } else if std.sys.Clock.now().saturating_sub(c.since) >= c.session.times.first_byte_ns {
+            fail .Timeout
+        }
+    }
+    let event = pump(mut c.session)? ?? return .None
+    for j in 0..c.jobs.len() {
+        if c.jobs[j].stream != event.id { continue }
+        event.id = c.jobs[j].job.id
+        if event.last {
+            let _ = c.jobs.swap_remove(j) ?? fail .Invalid
+            c.since = std.sys.Clock.now()
+        }
+        return .Some(event)
+    }
+    fail .Invalid
+}
+
+/// A connection failure retires exactly the jobs that were bound to that connection.
+priv fn drive_shared(mut p: Pool) -> Option<Event> needs { transport.Backend, std.sys.Clock } {
+    let count = p.shared.len()
+    for _ in 0..count {
+        let i = p.origin_cursor % p.shared.len()
+        p.origin_cursor = i + 1
+        let full = p.shared.len()+p.active.len() >= p.limits.connections
+        if p.shared[i].jobs.is_empty() && (p.shared[i].session.mux.draining ||
+            (full && !p.waiting.is_empty()) ||
+            std.sys.Clock.now().saturating_sub(p.shared[i].since) >= 5000000000) {
+            release(p.shared.swap_remove(i) ?? break)
+            continue
+        }
+        let event = try { progress_shared(mut p.shared[i])? } catch {
+            e => {
+                if e == .WouldBlock { continue }
+                let c = p.shared.swap_remove(i) ?? break
+                if e == .Unsupported {
+                    fallback(mut p, move c)
+                    continue
+                }
+                for link in c.jobs { p.errors.push(Event { id: link.job.id, result: .Err(e) }) }
+                release(move c)
+                return .Some(p.errors.pop() ?? return .None)
+            }
+        }
+        if event.is_some() { return event }
+    }
+    .None
+}

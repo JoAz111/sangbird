@@ -1,0 +1,161 @@
+/// Device-space polylines. Curves are evaluated after affine projection.
+namespace graphics
+
+@derive(Copy)
+pub struct Point { pub x: f64 = 0.0, pub y: f64 = 0.0 }
+
+@derive(Copy)
+pub struct Matrix {
+    pub a: f64 = 1.0, pub b: f64 = 0.0, pub c: f64 = 0.0
+    pub d: f64 = 1.0, pub tx: f64 = 0.0, pub ty: f64 = 0.0
+}
+
+@derive(Copy)
+priv struct Node { at: Point, start: bool }
+
+pub struct Path {
+    pub matrix: Matrix = Matrix {}
+    priv nodes: Vec<Node> = []
+    priv first: Point = Point {}
+    priv bad: bool = false
+}
+
+priv fn valid(p: Point) -> bool {
+    p.x.abs() <= 1e7 && p.y.abs() <= 1e7
+}
+
+/// Projection is validated at each point, including those supplied by a font.
+pub fn path_with(matrix: Matrix) -> Path {
+    Path { matrix }
+}
+
+priv fn project(mut path: Path, p: Point) -> Point {
+    let m = path.matrix
+    let q = Point { x: m.a*p.x + m.c*p.y + m.tx, y: m.b*p.x + m.d*p.y + m.ty }
+    if !valid(q) {
+        path.bad = true
+        return Point {}
+    }
+    assert q.x.abs() <= 1e7
+    assert q.y.abs() <= 1e7
+    q
+}
+
+priv fn emit(mut path: Path, p: Point, start: bool) {
+    if path.bad || path.nodes.len() >= 524288 || !valid(p) {
+        path.bad = true
+        return
+    }
+    let fresh = start || path.nodes.is_empty()
+    if fresh { path.first = p }
+    path.nodes.push(Node { at: p, start: fresh })
+    assert path.nodes[0].start
+    assert path.nodes.len() <= 524288
+}
+
+pub fn Path.begin(mut path: Path, p: Point) {
+    let q = project(mut path, p)
+    emit(mut path, q, true)
+    if !path.bad {
+        assert path.first.x == q.x
+        assert path.first.y == q.y
+    }
+}
+
+pub fn Path.line(mut path: Path, p: Point) {
+    let q = project(mut path, p)
+    emit(mut path, q, false)
+    if !path.bad {
+        assert !path.nodes.is_empty()
+        assert valid(path.first)
+    }
+}
+
+pub fn Path.close(mut path: Path) {
+    if path.nodes.is_empty() { return }
+    let p = path.first
+    emit(mut path, p, false)
+    if !path.bad {
+        assert path.nodes[path.nodes.len()-1].at.x == p.x
+        assert path.nodes[path.nodes.len()-1].at.y == p.y
+    }
+}
+
+/// Bernstein coefficients with a positive rational denominator for conics.
+priv fn curve(mut path: Path, b: Point, c: Point, d: Point, weight: f64, cubic: bool) {
+    if path.bad { return }
+    if path.nodes.is_empty() || !(weight > 0.0 && weight <= 1024.0) {
+        path.bad = true
+        return
+    }
+    let a = path.nodes[path.nodes.len()-1].at
+    let extent = (a.x-b.x).abs() + (a.y-b.y).abs() + (b.x-c.x).abs() + (b.y-c.y).abs()
+    extent += (c.x-d.x).abs() + (c.y-d.y).abs()
+    let count = 1 + std.f64.min(4095.0, (extent*32.0).sqrt()*weight.max(1.0)).to_u64()
+    assert count > 0
+    assert count <= 4096
+    for i in 1..count {
+        let t = i.to_f64()/count.to_f64()
+        let u = 1.0-t
+        let h = if cubic { u*u*u } else { u*u }
+        let j = if cubic { 3.0*t*u*u } else { 2.0*t*u*weight }
+        let k = if cubic { 3.0*t*t*u } else { 0.0 }
+        let l = if cubic { t*t*t } else { t*t }
+        let den = h+j+k+l
+        assert den >= 0.49
+        assert den <= 1025.0
+        emit(mut path, Point {
+            x: (h*a.x+j*b.x+k*c.x+l*d.x)/den, y: (h*a.y+j*b.y+k*c.y+l*d.y)/den
+        }, false)
+        if path.bad { return }
+    }
+    emit(mut path, d, false)
+}
+
+pub fn Path.conic(mut path: Path, control: Point, end: Point, weight: f64) {
+    let b = project(mut path, control)
+    let d = project(mut path, end)
+    curve(mut path, b, d, d, weight, false)
+    if !path.bad {
+        assert path.nodes.len() >= 2
+        assert !path.nodes[path.nodes.len()-1].start
+    }
+}
+
+pub fn Path.quad(mut path: Path, control: Point, end: Point) {
+    path.conic(control, end, 1.0)
+}
+
+pub fn Path.cubic(mut path: Path, left: Point, right: Point, end: Point) {
+    let b = project(mut path, left)
+    let c = project(mut path, right)
+    let d = project(mut path, end)
+    curve(mut path, b, c, d, 1.0, true)
+    if !path.bad {
+        assert path.nodes.len() >= 2
+        assert !path.nodes[path.nodes.len()-1].start
+    }
+}
+
+/// Signed sweep in radians; start a contour when fresh, otherwise connect with a line.
+pub fn Path.arc(mut path: Path, p: Point, radii: Point, angle: f64, sweep: f64, fresh: bool) {
+    if !(angle.abs() <= 1e6 && sweep.abs() <= 6.284) {
+        path.bad = true
+        return
+    }
+    let n = 1 + (sweep.abs()/1.571).to_u64()
+    let step = sweep/n.to_f64()
+    let w = (step*0.5).cos()
+    assert w > 0.7
+    assert n <= 5
+    for i in 0..(n+1) {
+        let a = angle + step*i.to_f64()
+        let q = Point { x: p.x+radii.x*a.cos(), y: p.y+radii.y*a.sin() }
+        if i == 0 {
+            if fresh { path.begin(q) } else { path.line(q) }
+        } else {
+            let mid = a-step*0.5
+            path.conic(Point { x: p.x+radii.x*mid.cos()/w, y: p.y+radii.y*mid.sin()/w }, q, w)
+        }
+    }
+}

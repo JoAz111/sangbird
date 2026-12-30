@@ -1,0 +1,171 @@
+/// HTML dfb63a41:144454–144753 and Encoding 12e5ae95 shared UTF-16 decoder.
+namespace web_html
+
+@derive(Copy, Eq)
+pub enum Encoding { Utf8, Little, Big, Western }
+pub const PRESCAN_BYTES: u64 = 1024
+
+/// HTML remaps UTF-16 declarations to UTF-8 and x-user-defined to windows-1252.
+priv fn label(value: str) -> Option<Encoding> {
+    let key = stripped(value)
+    if among(key, "unicode-1-1-utf-8 unicode11utf8 unicode20utf8 utf-8 utf8 x-unicode20utf8") ||
+        among(key, "unicodefffe utf-16be csunicode iso-10646-ucs-2 ucs-2 unicode") ||
+        among(key, "unicodefeff utf-16 utf-16le") { return .Some(.Utf8) }
+    if among(key, "ansi_x3.4-1968 ascii cp1252 cp819 csisolatin1 ibm819 iso-8859-1 iso-ir-100") ||
+        among(key, "iso8859-1 iso88591 iso_8859-1 iso_8859-1:1987 l1 latin1 us-ascii") ||
+        among(key, "windows-1252 x-cp1252 x-user-defined") { return .Some(.Western) }
+    .None
+}
+
+/// Read either a quoted or unquoted value from the ASCII projection of the prescan window.
+priv fn scan_value(s: str, mut i: u64, content: bool) -> str {
+    assert i <= s.len()
+    // Ends: each step consumes one ASCII byte.
+    while i < s.len() && space(s.byte(i)) { i += 1 }
+    if i == s.len() { return "" }
+    let quote = s.byte(i)
+    let quoted = quote == '"' || quote == '\''
+    if quoted { i += 1 }
+    let start = i
+    // Ends: advance to the delimiter or the end of the bounded prefix.
+    while i < s.len() {
+        let b = s.byte(i)
+        if quoted && quote == b { break }
+        if !quoted && (space(b) || (content && b == ';') || (!content && b == '>')) { break }
+        i += 1
+    }
+    assert i >= start
+    let value = s[start..i].clone()
+    if quoted && i < s.len() { i += 1 }
+    value
+}
+
+/// A charset inside content requires a content-type pragma on the same element.
+priv fn pragma(s: str) -> Option<Encoding> {
+    for pos in 0..s.len() {
+        if !s[pos..].starts_with("charset") { continue }
+        let i = pos + 7
+        // Ends: the value cannot exceed the prescan window.
+        while i < s.len() && space(s.byte(i)) { i += 1 }
+        if i < s.len() && s.byte(i) == '=' {
+            i += 1
+            return label(scan_value(s, mut i, true))
+        }
+    }
+    .None
+}
+
+/// Consume attributes even for unrelated tags so quoted pseudo-tags cannot declare a codec.
+priv fn scan_tag(s: str, mut i: u64) -> Option<Encoding> {
+    assert i < s.len()
+    assert s.len() <= PRESCAN_BYTES
+    let start = i
+    // Ends: stop at the first tag-name delimiter.
+    while i < s.len() && !space(s.byte(i)) && s.byte(i) != '/' && s.byte(i) != '>' { i += 1 }
+    let meta = s[start..i] == "meta"
+    let attrs: Map<str, str> = Map.new()
+    // Ends: consume one separator or a nonempty attribute including an initial equals sign.
+    while i < s.len() {
+        let b = s.byte(i)
+        i += 1
+        if b == '>' {
+            if !meta { return .None }
+            if attrs.lookup("charset") is .Some(value) { return label(value) }
+            if attrs.lookup("http-equiv") == .Some("content-type") {
+                return pragma(attrs.lookup("content") ?? "")
+            }
+            return .None
+        }
+        if space(b) || b == '/' { continue }
+        let from = i - 1
+        // Ends: consume one name byte per step.
+        while i < s.len() {
+            let c = s.byte(i)
+            if space(c) || c == '=' || c == '/' || c == '>' { break }
+            i += 1
+        }
+        let key = s[from..i].clone()
+        assert !key.is_empty()
+        // Ends: skip the whitespace before an optional equals sign.
+        while i < s.len() && space(s.byte(i)) { i += 1 }
+        let value = ""
+        if i < s.len() && s.byte(i) == '=' {
+            i += 1
+            value = scan_value(s, mut i, false)
+        }
+        if meta && !attrs.contains(key) { attrs.insert(key, value) }
+    }
+    .None
+}
+
+/// Prefer BOM to declarations. UTF-8 is the offline browser's fallback for unlabeled input.
+pub fn sniff(bytes: [u8]) -> Encoding {
+    if bytes.len >= 2 {
+        if bytes[0] == 255 && bytes[1] == 254 { return .Little }
+        if bytes[0] == 254 && bytes[1] == 255 { return .Big }
+    }
+    if bytes.len >= 3 && bytes[0] == 239 && bytes[1] == 187 && bytes[2] == 191 { return .Utf8 }
+    let s = ""
+    for j in 0..std.num.min(bytes.len, PRESCAN_BYTES) {
+        let b = bytes[j]
+        if b < 128 { s.push_byte(b) } else { s.push("?") }
+    }
+    if s.starts_with("<\0?\0x\0") { return .Little }
+    if s.starts_with("\0<\0?\0x") { return .Big }
+    s = std.text.ascii_lower_str(s)
+    assert s.len() <= PRESCAN_BYTES
+    assert s.len() <= bytes.len
+    let i: u64 = 0
+    // Ends: each iteration advances past at least one byte of the 1024-byte prefix.
+    while i + 1 < s.len() {
+        let b = s.byte(i)
+        i += 1
+        if b != '<' { continue }
+        if s[i..].starts_with("!--") {
+            let end = std.bytes.find(s, i, s.len(), "-->")
+            if end == s.len() { break }
+            i = end + 3
+        } else if std.text.is_ascii_alpha(s.byte(i)) {
+            if scan_tag(s, mut i) is .Some(enc) { return enc }
+        } else if s.byte(i) == '?' || s.byte(i) == '!' || s.byte(i) == '/' {
+            i = std.bytes.find_byte(s, i, s.len(), '>')
+        }
+    }
+    .Utf8
+}
+
+/// One source byte emits at most one ASCII delimiter. Keep pending UTF-16 units across calls.
+pub fn push_encoded(mut p: Parser, mut doc: dom.Document, b: u8) -> Event
+    fails { Invalid, dom.Invalid } {
+    if p.encoding == .Utf8 { return push(mut p, mut doc, b)? }
+    let text = ""
+    assert p.encoding != .Utf8
+    if p.encoding == .Western {
+        if b < 128 { return push(mut p, mut doc, b)? }
+        text = std.text.from_windows_1252([b])
+    } else {
+        let .Some(first) = p.first else {
+            p.first = .Some(b)
+            return .More
+        }
+        p.first = .None
+        assert p.first.is_none()
+        let unit = first.to_u16() * 256 + b.to_u16()
+        if p.encoding == .Little { unit = b.to_u16() * 256 + first.to_u16() }
+        if unit >= 0xd800 && unit <= 0xdbff {
+            if p.high.is_some() { text = "�" }
+            p.high = .Some(unit)
+        } else {
+            if p.high is .Some(lead) { text = std.utf16.utf16_to_utf8_lossy([lead, unit]) }
+            else { text = std.utf16.utf16_to_utf8_lossy([unit]) }
+            p.high = .None
+        }
+    }
+    let event = Event.More
+    for byte in std.bytes.of_str(text) {
+        assert event is .More
+        event = push(mut p, mut doc, byte)?
+    }
+    assert text.len() <= 6
+    event
+}

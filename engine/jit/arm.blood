@@ -1,0 +1,98 @@
+/// A64 word-addressed relocations. All machine fields are compiler-owned.
+namespace jit
+
+priv const WORDS_MAX: u64 = 65536
+priv const UNBOUND: u64 = std.u64.MAX
+
+/// B/BL carry imm26, B.cond and LDR literal carry imm19 starting at bit five.
+priv fn relative(base: u32, delta: i64, short: bool) -> Option<u32> {
+    let limit: i64 = if short { 262144 } else { 33554432 }
+    if delta < -limit || delta >= limit { return .None }
+    let bits = delta.to_u32() & (limit * 2 - 1).to_u32()
+    let field = if short { bits << 5 } else { bits }
+    assert (base & field) == 0
+    assert bits < (limit * 2).to_u32()
+    assert (field >> 26) == 0
+    .Some(base | field)
+}
+
+@derive(Copy)
+priv struct Fixup { at: u64, target: u64, short: bool }
+@derive(Copy)
+priv struct Literal { at: u64, bits: u64 }
+priv struct Buffer {
+    code: Vec<u32> = []
+    labels: Vec<u64> = []
+    links: Vec<Fixup> = []
+    pool: Vec<Literal> = []
+    overflow: bool = false
+}
+
+/// A label can denote an instruction boundary exactly once.
+priv fn bind(mut b: Buffer, label: u64) {
+    assert label < b.labels.len()
+    assert b.labels[label] == UNBOUND
+    b.labels[label] = b.code.len()
+}
+
+/// Sticky failure keeps the emission loop bounded even after a failed reservation.
+priv fn emit(mut b: Buffer, word: u32) {
+    assert b.code.len() <= WORDS_MAX
+    if b.code.len() == WORDS_MAX {
+        b.overflow = true
+        return
+    }
+    b.code.push(word)
+    assert b.links.len() + b.pool.len() <= b.code.len()
+}
+
+/// Register fields common to arithmetic, comparison and FP instructions.
+priv fn three(base: u32, d: u32, a: u32, c: u32) -> u32 {
+    assert d < 32
+    assert a < 32
+    assert c < 32
+    assert (base & 0x001f03ff) == 0
+    base | d | (a << 5) | (c << 16)
+}
+
+priv fn branch(mut b: Buffer, base: u32, target: u64, short: bool) {
+    assert target < b.labels.len()
+    assert (base & (if short { 0x00ffffe0u32 } else { 0x03ffffffu32 })) == 0
+    if b.overflow { return }
+    b.links.push(Fixup { at: b.code.len(), target, short })
+    emit(mut b, base)
+}
+
+/// Load a full-width constant without synthesizing executable immediate sequences.
+priv fn literal(mut b: Buffer, d: u32, bits: u64) {
+    assert d < 31
+    assert b.pool.len() <= b.code.len()
+    if b.overflow { return }
+    b.pool.push(Literal { at: b.code.len(), bits })
+    emit(mut b, 0x58000000 | d)
+}
+
+/// Resolve against text first, then append aligned little-endian data after the final RET.
+priv fn finish(mut b: Buffer) -> bool {
+    if b.overflow || b.code.len() % 2 + b.code.len() + 2 * b.pool.len() > WORDS_MAX {
+        return false
+    }
+    for link in b.links {
+        let target = b.labels[link.target]
+        if target >= b.code.len() { return false }
+        let delta = target.to_i64() - link.at.to_i64()
+        let .Some(word) = relative(b.code[link.at], delta, link.short) else { return false }
+        b.code[link.at] = word
+    }
+    if b.code.len() % 2 != 0 { b.code.push(0xd4200000) }
+    for item in b.pool {
+        assert b.code.len() % 2 == 0
+        let delta = (b.code.len() - item.at).to_i64()
+        let .Some(word) = relative(b.code[item.at], delta, true) else { return false }
+        b.code[item.at] = word
+        b.code.push(item.bits.to_u32())
+        b.code.push((item.bits >> 32).to_u32())
+    }
+    assert b.code.len() <= WORDS_MAX
+    true
+}

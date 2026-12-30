@@ -1,0 +1,238 @@
+/// One GET, one connection, no ambient credentials and no automatic redirects.
+namespace network
+
+/// Elapsed nanoseconds without progress. No whole-request deadline.
+@derive(Copy)
+pub struct Timeouts {
+    pub connect_ns: u64 = 5000000000
+    pub first_byte_ns: u64 = 5000000000
+    pub idle_ns: u64 = 5000000000
+}
+
+@derive(Copy, Eq, Show)
+pub enum Failure {
+    Dns, Denied, Refused, Timeout, Reset, Truncated, Certificate, Handshake,
+    Unsupported, WouldBlock, Canceled, Invalid, Limit, Encoding
+}
+
+/// Preserve terminal trust and protocol failures; only Busy permits another attempt.
+priv fn translate(error: transport.Failure) -> Failure {
+    match error {
+        .Dns => .Dns
+        .Denied => .Denied
+        .Refused => .Refused
+        .Timeout => .Timeout
+        .Reset | .Io | .Closed => .Reset
+        .Truncated => .Truncated
+        .Certificate => .Certificate
+        .Handshake => .Handshake
+        .Unsupported => .Unsupported
+        .Busy => .WouldBlock
+        .Cancelled => .Canceled
+        .Invalid => .Invalid
+        .Limit => .Limit
+    }
+}
+
+/// Build origin-form from a checked canonical URL. A fragment never goes on the wire.
+pub fn request(url: address.Address) -> str fails { Failure } {
+    encode_request(url, false)?
+}
+
+/// Only an owner that drains full messages can advertise persistence (RFC 9112 §9.3).
+priv fn encode_request(url: address.Address, persistent: bool) -> str fails { Failure } {
+    if url.scheme() != "http" && url.scheme() != "https" { fail Failure.Unsupported }
+    if !url.username().is_empty() || !url.password().is_empty() { fail Failure.Denied }
+    if url.href().len() > 4096 { fail Failure.Limit }
+    let query = url.search()
+    if query.is_empty() && url.href().split("#")[0].ends_with("?") { query = "?" }
+    let target = "${url.pathname()}$query"
+    for b in std.bytes.of_str(target) {
+        if b <= 32 || b >= 127 { fail Failure.Invalid }
+    }
+    let text = "GET $target HTTP/1.1\r\nHost: ${url.host()}\r\n"
+    text.push("Accept-Encoding: gzip, deflate, br\r\n")
+    if !persistent { text.push("Connection: close\r\n") }
+    text.push("\r\n")
+    text
+}
+
+/// The request owner drives progress and checks the same deadline across every stage.
+pub linear struct Exchange {
+    priv stream: transport.Stream
+    priv start: u64
+    priv times: Timeouts = Timeouts {}
+    priv secure: bool
+    priv text: str
+    priv received: Decoder = Decoder {}
+    priv content: Content = Content {}
+    priv framed: bool = false
+    priv output: Vec<u8> = []
+    priv sent: bool = false
+    priv remaining: u64 = 0
+    priv reused: bool = false
+    priv seen: bool = false
+    priv done: bool = false
+}
+
+/// Open exactly one stream, binding its security mode to the canonical URL.
+pub fn begin(url: address.Address) -> Exchange
+    needs { transport.Backend, std.sys.Clock } fails { Failure } {
+    begin_timed(url, Timeouts {})?
+}
+
+/// HTTP/1.1 standalone and additional pooled connections share connect limits.
+priv fn begin_timed(url: address.Address, times: Timeouts) -> Exchange
+    needs { transport.Backend, std.sys.Clock } fails { Failure } {
+    let text = request(url)?
+    let secure = url.scheme() == "https"
+    let port = if url.port().is_empty() { if secure { 443u16 } else { 80u16 } }
+        else { std.num.parse_u16(url.port()) ?? fail Failure.Denied }
+    let start = std.sys.Clock.now()
+    let alpn = if secure { "http/1.1" } else { "" }
+    let stream = try { transport.open_timed(url.hostname(), port, secure, alpn, times.connect_ns)? }
+        catch { reason => fail translate(reason) }
+    Exchange { stream: move stream, start, text, secure, times }
+}
+
+/// While uploading, a stalled producer or blocked socket uses the idle interval.
+priv fn expired(x: Exchange, now: u64) -> bool {
+    let limit = if !x.sent { x.times.connect_ns }
+        else if x.seen || x.remaining > 0 { x.times.idle_ns } else { x.times.first_byte_ns }
+    now.saturating_sub(x.start) >= limit
+}
+
+/// Progress one send or receive. On true consume with complete; cancel on terminal errors.
+pub fn advance(mut x: Exchange) -> bool
+    needs { transport.Backend, std.sys.Clock } fails { Failure } {
+    let piece = read_piece(mut x)?
+    x.output.append_move(move piece)
+    x.done
+}
+
+/// Pull one response window; callers decide whether to accumulate or deliver it immediately.
+priv fn read_piece(mut x: Exchange) -> Vec<u8>
+    needs { transport.Backend, std.sys.Clock } fails { Failure } {
+    if x.done { return [] }
+    let now = std.sys.Clock.now()
+    if expired(x, now) { fail .Timeout }
+    if !x.sent {
+        match try transport.write(mut x.stream, x.text) {
+            .Ok(_) => {
+                x.sent = true
+                x.start = now
+            }
+            .Err(reason) => fail translate(reason)
+        }
+        return []
+    }
+    if !x.content.drain && !x.framed {
+        read_wire(mut x)?
+        x.start = now
+    }
+    let bytes = pull(mut x.content, x.received.encoding, x.received.body, x.framed)?
+    x.received.body.clear()
+    x.done = x.content.finished
+    bytes
+}
+
+/// Never request another transport window until pending decompression output drains.
+priv fn read_wire(mut x: Exchange) needs { transport.Backend } fails { Failure } {
+    match try transport.read(mut x.stream, WINDOW_BYTES) {
+        // RFC 9112 §9.8: macOS can report an unauthenticated FIN as ordinary EOF.
+        // Explicitly framed responses already completed in feed before reaching here.
+        .Ok(.End) => {
+            if x.secure || !x.seen { fail .Truncated }
+            if x.received.phase != .Close { fail .Truncated }
+            x.framed = true
+        }
+        .Ok(.Bytes(bytes)) => {
+            x.seen = true
+            x.framed = feed(mut x.received, bytes)?
+        }
+        .Err(reason) => fail translate(reason)
+    }
+}
+
+/// Discard partial input and release the connection even with callbacks pending.
+pub fn cancel(move x: Exchange) needs { transport.Backend } {
+    let Exchange { stream, .. } = move x
+    transport.cancel(mut stream)
+    transport.close(move stream)
+}
+
+/// Release on both successful decode and errors, including premature completion.
+pub fn complete(move x: Exchange) -> Response needs { transport.Backend } fails { Failure } {
+    let Exchange { stream, received, done, output, .. } = move x
+    defer transport.close(move stream)
+    if !done { fail .Truncated }
+    response(received, move output)
+}
+
+/// The caller must separately authorize and issue any subsequent redirect hop.
+pub fn fetch(url: address.Address) -> Response
+    needs { transport.Backend, std.sys.Clock } fails { Failure } {
+    fetch_with(url, Limits {}, Timeouts { first_byte_ns: 2000000000 })?
+}
+
+/// Compatibility collection has a separate allocation budget even for unlimited streams.
+pub fn fetch_with(url: address.Address, limits: Limits, times: Timeouts) -> Response
+    needs { transport.Backend, std.sys.Clock } fails { Failure } {
+    let p = client(limits, times)?
+    p.single = true
+    defer shutdown(move p)
+    let id = enqueue(mut p, url, .Document)?
+    let body: Vec<u8> = []
+    // Ends: the sole job completes, fails, or reaches its transport deadline.
+    while true {
+        let event = step(mut p) ?? {
+            transport.Backend.wait(10000000)
+            continue
+        }
+        if event.result is .Err(e) { fail e }
+        let .Ok(page) = event.result else { fail .Invalid }
+        if page.body.len() > limits.buffer_bytes-body.len() { fail .Limit }
+        body.push_bytes(page.body)
+        if event.last {
+            let result = page.clone()
+            result.body = move body
+            return result
+        }
+        if !resume(mut p, id) { fail .Invalid }
+    }
+    fail .Invalid
+}
+
+test "GET drops fragments and rejects unsupported schemes" {
+    let url = address.parse("http://127.0.0.1:8080/path?a=b#private")?
+    assert request(url)?.starts_with("GET /path?a=b HTTP/1.1\r\nHost: 127.0.0.1:8080\r\n")
+    let secure = address.parse("https://127.0.0.1:8443/")?
+    assert request(secure)?.starts_with("GET / HTTP/1.1\r\nHost: 127.0.0.1:8443\r\n")
+    assert (try request(address.parse("file:///local")?)) is .Err(.Unsupported)
+}
+
+test "gzip and zlib bodies decode at completion, including a split inside the coding" {
+    let plain = "chunk boundary"
+    for kind in ["deflate", "gzip"] {
+        let wire = if kind == "deflate" { std.compress.deflate.deflate_zlib(plain) }
+            else { std.compress.gzip.compress(plain) }
+        let d = Decoder {}
+        assert !feed(mut d, "HTTP/1.1 200 OK\r\nContent-Encoding: $kind\r\n\r\n")?
+        for b in wire { assert !feed(mut d, [b])? }
+        assert finish(move d)?.body == std.bytes.of_str(plain)
+    }
+}
+
+test "aggregate headers and expansion are independently bounded" {
+    let d = Decoder {}
+    let field = "A: "
+    for _ in 0..1024 { field.push("x") }
+    assert !feed(mut d, "HTTP/1.1 200 OK\r\n")?
+    for _ in 0..63 { assert !feed(mut d, "$field\r\n")? }
+    assert (try feed(mut d, "$field\r\n")) is .Err(.Limit)
+    let bomb = std.compress.gzip.compress(Vec.filled<u8>(BODY_BYTES_MAX + 1, 0))
+    let compressed = Decoder {}
+    assert !feed(mut compressed, "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\n\r\n")?
+    assert !feed(mut compressed, bomb)?
+    assert (try finish(move compressed)) is .Err(.Encoding)
+}

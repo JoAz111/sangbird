@@ -1,0 +1,12 @@
+/// Validate and rasterize a display list in memory.
+Package {
+    name: "compositor"
+    version: "0.0.1"
+    caps: []
+    deps: [
+        Dep { name: "display", caps: [] }
+        Dep { name: "font_store", caps: [] }
+        Dep { name: "fonts", caps: [] }
+        Dep { name: "graphics", caps: [] }
+    ]
+}

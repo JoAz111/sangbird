@@ -1,0 +1,133 @@
+/// System-only, non-recursive macOS broker. Read metadata by range; cache files on demand.
+namespace fonts_macos
+
+priv const ROOT: str = "/System/Library/Fonts"
+priv const TABLES_MAX: u64 = 16777216
+
+priv fn field(bytes: [u8], at: u64) -> u64 {
+    assert at+4 <= bytes.len
+    std.bytes.load_u32_be(bytes,at).to_u64()
+}
+
+/// Inspect a directory without materializing glyph data. Check the range before every read.
+priv fn inspect(fd: std.os.Fd, size: u64, base: u64, index: u64, id: u64)
+    -> Option<font_store.Record> needs { std.sys.Fs } {
+    if base+12 > size { return .None }
+    let header = std.sys.Fs.read_exact_at(fd,base,12) ?? return .None
+    let kind = field(header,0)
+    if kind != 65536 && kind != 0x74727565 { return .None }
+    let count = std.bytes.load_u16_be(header,4).to_u64()
+    if count == 0 || count > 128 || base+12+16*count > size { return .None }
+    let entries = std.sys.Fs.read_exact_at(fd,base+12,16*count) ?? return .None
+    let result = font_store.Record { id, index }
+    let outlines = false
+    for i in 0..count {
+        let tag = field(entries,i*16)
+        let at = field(entries,i*16+8)
+        let len = field(entries,i*16+12)
+        if at+len > size { return .None }
+        if tag == 0x676c7966 { outlines = true }
+        if tag == 0x66766172 { result.variable = true }
+        if tag == 0x6e616d65 {
+            if len > 262144 || !result.names.is_empty() { return .None }
+            result.names = std.sys.Fs.read_exact_at(fd,at,len) ?? return .None
+        }
+        if tag == 0x68656164 && len >= 54 {
+            result.head = std.sys.Fs.read_exact_at(fd,at,54) ?? return .None
+        }
+        if tag == 0x4f532f32 && len >= 64 {
+            result.os = std.sys.Fs.read_exact_at(fd,at,64) ?? return .None
+        }
+    }
+    if !outlines || result.names.is_empty() || result.head.is_empty() { return .None }
+    .Some(result)
+}
+
+priv fn scan(path: str, mut catalog: font_store.Catalog, mut files: Vec<Location>) -> bool
+    needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(path,.ReadNonBlockNoFollow) ?? return false
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd) ?? return false
+    if !(st.kind is .File) || st.len < 12 || st.len > FILE_MAX { return false }
+    let header = std.sys.Fs.read_exact_at(fd,0,12) ?? return false
+    let collection = field(header,0) == 0x74746366
+    let n = if collection { field(header,8) } else { 1u64 }
+    if n == 0 || n > 256 { return false }
+    let offsets: Vec<u8> = []
+    if collection {
+        let v = field(header,4)
+        if v != 65536 && v != 131072 { return false }
+        offsets = std.sys.Fs.read_exact_at(fd,12,n*4) ?? return false
+    }
+    let hash = std.hash.fnv1a(path) & 0x00ffffffffffffff
+    for file in files { if file.id/256 == hash { return false } }
+    for i in 0..n {
+        if files.len() >= 4096 { return false }
+        let base = if collection { field(offsets,i*4) } else { 0u64 }
+        let id = hash*256+i
+        let .Some(r) = inspect(fd,st.len,base,i,id) else {
+            catalog.skipped += 1
+            continue
+        }
+        let bytes = r.head.cap()+r.names.cap()+r.os.cap()
+        if bytes+catalog.table_bytes > TABLES_MAX { return false }
+        catalog.table_bytes += bytes
+        catalog.faces.push(r)
+        files.push(Location { id, path: path.clone(), size: st.len })
+    }
+    true
+}
+
+priv fn discover(mut store: Store) -> Option<font_store.Catalog> needs { std.sys.Fs } {
+    let result = font_store.Catalog {
+        serif: "Times", sans: "Helvetica", mono: "Menlo", system: "System Font",
+        fallback: ["Helvetica","Times","Arial Unicode MS","Apple Symbols"]
+    }
+    let files: Vec<Location> = []
+    for dir in [ROOT,"$ROOT/Supplemental"] {
+        let listing = std.sys.Fs.list(dir) ?? return .None
+        if listing.len() > 4096 { return .None }
+        let paths: Vec<str> = []
+        for e in listing {
+            if e.name.len() > 255 || e.name.contains("/") { continue }
+            let name = std.text.ascii_lower_str(e.name)
+            if name.ends_with(".ttf") || name.ends_with(".ttc") { paths.push("$dir/${e.name}") }
+        }
+        paths.sort()
+        for p in paths {
+            if !scan(p,mut result,mut files) { result.skipped += 1 }
+        }
+    }
+    store.files = files
+    store.blobs = []
+    store.retained = 0
+    .Some(result)
+}
+
+priv fn fetch(mut state: Store, id: u64) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    for i in 0..state.files.len() {
+        if state.files[i].id != id { continue }
+        let path = state.files[i].path.clone()
+        if lookup(mut state,path) is .Some(cached) { return .Some(cached) }
+        let fd = std.sys.Fs.open(path,.ReadNonBlockNoFollow) ?? return .None
+        defer std.sys.Fs.close_quiet(move fd)
+        let st = std.sys.Fs.stat_fd(fd) ?? return .None
+        if !(st.kind is .File) || st.len != state.files[i].size { return .None }
+        let bytes = std.sys.Fs.read_exact_at(fd,0,st.len) ?? return .None
+        remember(mut state,path,bytes,CACHE_MAX)
+        return .Some(bytes)
+    }
+    .None
+}
+
+priv fn empty() -> Mutex<Store> { Mutex.new(Store {}) }
+
+pub layer System: font_store.Installed needs { std.sys.Fs } {
+    let state: Mutex<Store> = empty()
+    fn list() -> Option<font_store.Catalog> {
+        state.with { mut s: Store => discover(mut s) }
+    }
+    fn read(id: u64) -> Option<Vec<u8>> {
+        state.with { mut s: Store => fetch(mut s,id) }
+    }
+}

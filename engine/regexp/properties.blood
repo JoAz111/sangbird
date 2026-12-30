@@ -1,0 +1,44 @@
+/// Exact property aliases; ECMAScript deliberately excludes loose Unicode matching.
+namespace regexp
+
+/// Read the braced property expression. Only v supports positive string properties.
+priv fn property(s: [u16], mut p: Parser, negative: bool) -> Node fails { Error } {
+    if at(s, p.i) != 123 { fail Error { at: p.i } }
+    p.i += 1
+    let key = ""
+    // Ends: the longest property name is bounded by the alias tables.
+    for _ in 0..96 {
+        let c = at(s, p.i)
+        if c == 125 { break }
+        if c >= 128 { fail Error { at: p.i } }
+        key.push(std.text.from_scalar(c))
+        p.i += 1
+    }
+    if at(s, p.i) != 125 { fail Error { at: p.i } }
+    p.i += 1
+    let multi = match key {
+        "Basic_Emoji" | "Emoji_Keycap_Sequence" | "RGI_Emoji_Modifier_Sequence"
+            | "RGI_Emoji_Flag_Sequence" | "RGI_Emoji_Tag_Sequence" | "RGI_Emoji_ZWJ_Sequence"
+            | "RGI_Emoji" => true
+        _ => false
+    }
+    if multi {
+        if negative || !p.out.flags.sets { fail Error { at: p.i } }
+    } else if !valid_property(key) { fail Error { at: p.i } }
+    assert p.i <= s.len()
+    assert !key.is_empty()
+    let value = p.out.text.len().to_u32()
+    p.out.text.push(key)
+    Node { kind: .Property, value, negative, strings: multi, modes: p.modes }
+}
+
+/// General category values may stand alone. Script aliases require a property name.
+priv fn valid_property(key: str) -> bool {
+    let pair = key.splitn("=", 2)
+    if pair.len() == 1 { return category(key) || binary(key) }
+    match pair[0] {
+        "gc" | "General_Category" => category(pair[1])
+        "sc" | "scx" | "Script" | "Script_Extensions" => script(pair[1])
+        _ => false
+    }
+}

@@ -1,0 +1,156 @@
+/// A retained document can own multiple fragment entries but only one renderer lease.
+namespace browser_navigation
+
+/// HTML dfb63a41 apply the history step. Cold traversal and reload (delta zero)
+/// require a new document; leave the active index unchanged until readiness.
+pub fn restore_entry(mut s: State, mut ids: navigation.Routes, sender: navigation.SenderId,
+    delta: i64) -> Vec<Command> fails { navigation.Exhausted }
+    requires aligned(s)
+    ensures { commands => commands.len() <= 2 }
+{
+    if s.closed || s.history.is_empty() { return [] }
+    if delta < -s.cursor.to_i64() || delta >= (s.history.len() - s.cursor).to_i64() { return [] }
+    let index = (s.cursor.to_i64() + delta).to_u64()
+    let url = s.history[index].url.clone()
+    let commands = start_navigation(mut s, mut ids, sender, url, true, .None)?
+    if commands.is_empty() { return [] }
+    let pending = s.pending.take() ?? return []
+    pending.destination = .Some(index)
+    s.pending = .Some(move pending)
+    let last = commands.len() - 1
+    if commands[last] is .Start(request) {
+        let next = request.clone()
+        next.replace = true
+        commands[last] = .Start(move next)
+    }
+    assert valid(s)
+    commands
+}
+
+/// Reloading from the middle does not discard forward entries or release shared leases.
+priv fn replace_entry(mut s: State, c: Committed, index: u64, mut out: Vec<Command>)
+    requires aligned(s)
+    requires index < s.history.len()
+{
+    let previous = s.documents[index].doc_id
+    let live = s.documents[index].live
+    s.documents[index] = c.clone()
+    s.history[index] = navigation.HistoryEntry {
+        url: c.url.clone(), doc_id: c.doc_id.id, origin_serialized: policy.serialize(c.origin),
+        title: ""
+    }
+    s.committed = .Some(c.clone())
+    s.cursor = index
+    assert valid(s)
+    for row in s.documents { if row.doc_id == previous { return } }
+    if live { out.push(.Release(previous)) }
+}
+
+/// Only the active document may update its title after commit.
+pub fn set_title(mut s: State, doc: navigation.Document, title: str) -> bool {
+    let .Some(c) = s.committed else { return false }
+    if !c.live || c.doc_id != doc || title.len() > 1024 { return false }
+    assert s.cursor < s.history.len()
+    assert s.history[s.cursor].doc_id == doc.id
+    s.history[s.cursor].title = title.clone()
+    true
+}
+
+/// Verify the transport endpoint independently of the claimed route and final URL.
+pub fn acknowledge(mut s: State, mut ids: navigation.Routes, sender: navigation.SenderId,
+    ack: navigation.ReadyAck) -> Vec<Command> fails { navigation.Exhausted }
+    requires aligned(s)
+    ensures { result => result.len() <= HISTORY_MAX + 1 }
+{
+    if sender != ack.sender || s.frame.id != ack.frame { return [] }
+    let .Some(p) = s.pending else { return [] }
+    if p.url.href() != ack.final_url.href() { return [] }
+    let nav = navigation.LoadId { id: ack.nav_id }
+    handle_ready(mut s, mut ids, sender, nav, navigation.Document { id: ack.doc_id })?
+}
+
+/// Compare serializations before the first hash, including bare query delimiters.
+pub fn navigate_fragment(mut s: State, new_url: address.Address) -> Vec<Command>
+    requires aligned(s)
+    ensures { result => result.len() <= HISTORY_MAX + 2 }
+{
+    let .Some(current) = s.committed else { return [] }
+    if s.closed || !current.live { return [] }
+    let old = current.url.href()
+    let next = new_url.href()
+    if old == next || old.split("#")[0] != next.split("#")[0] { return [] }
+    let c = current.clone()
+    c.url = new_url.clone()
+    let out = revoke(mut s, .Superseded)
+    push(mut s, c, mut out)
+    out.push(.Activate(c.doc_id))
+    assert valid(s)
+    assert s.history[s.cursor].doc_id == c.doc_id.id
+    out
+}
+
+/// Only retained live snapshots can be activated. No new generation is minted.
+pub fn traverse_history(mut s: State, mut _ids: navigation.Routes, delta: i64) -> Vec<Command>
+    requires aligned(s)
+    ensures { result => result.len() <= 2 }
+{
+    if s.closed || s.history.is_empty() || delta == 0 { return [] }
+    if delta < -s.cursor.to_i64() || delta >= (s.history.len() - s.cursor).to_i64() { return [] }
+    let index = (s.cursor.to_i64() + delta).to_u64()
+    let target = s.documents[index].clone()
+    if !target.live { return [] }
+    let out = revoke(mut s, .Superseded)
+    out.push(.Activate(target.doc_id))
+    s.cursor = index
+    s.committed = .Some(move target)
+    assert valid(s)
+    out
+}
+
+/// Revoke each distinct live document once, retaining inert history metadata for display.
+priv fn retire(mut s: State, sender: Option<navigation.SenderId>, mut out: Vec<Command>)
+    requires aligned(s)
+    requires out.len() <= 1
+{
+    let released: Vec<navigation.Document> = []
+    for i in 0..s.documents.len() {
+        if !s.documents[i].live { continue }
+        if sender is .Some(owner) && owner != s.documents[i].sender { continue }
+        let id = s.documents[i].doc_id
+        s.documents[i].live = false
+        if !released.contains(id) {
+            out.push(.Release(id))
+            released.push(id)
+        }
+    }
+    if !s.documents.is_empty() { s.committed = .Some(s.documents[s.cursor].clone()) }
+    assert valid(s)
+    assert released.len() <= s.history.len()
+}
+
+/// A crash only revokes routes belonging to this endpoint generation.
+pub fn handle_renderer_crash(mut s: State, sender: navigation.SenderId) -> Vec<Command>
+    requires aligned(s)
+    ensures { result => result.len() <= HISTORY_MAX + 1 }
+{
+    if s.closed { return [] }
+    let out: Vec<Command> = []
+    if s.pending is .Some(p) && p.sender == sender {
+        out = revoke(mut s, .RendererCrashed)
+    }
+    retire(mut s, .Some(sender), mut out)
+    out
+}
+
+/// Closing is absorbing, including for repeated control messages.
+pub fn close_frame(mut s: State) -> Vec<Command>
+    requires aligned(s)
+    ensures { result => result.len() <= HISTORY_MAX + 1 }
+{
+    if s.closed { return [] }
+    let out = revoke(mut s, .FrameClosed)
+    s.closed = true
+    retire(mut s, .None, mut out)
+    assert s.pending.is_none()
+    out
+}

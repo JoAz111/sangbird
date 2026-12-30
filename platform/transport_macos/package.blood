@@ -1,0 +1,22 @@
+/// macOS transport host, only linked by the offline test driver.
+Package {
+    name: "transport_macos"
+    version: "0.0.1"
+    caps: []
+    ffi: Ffi {
+        symbols: [
+            "bt_start", "bt_poll", "bt_receive", "bt_send", "bt_cancel", "bt_close",
+            "bt_count", "bt_pending",
+            "CFDataCreate", "CFRelease", "SecCertificateCreateWithData", "CFArrayCreate",
+            "SecTrustSetAnchorCertificates"
+        ]
+        macos: Link {
+            c_sources: ["blocks.m"]
+            c_flags: ["-fobjc-arc"]
+            frameworks: ["Network", "Security", "Foundation", "CoreFoundation"]
+        }
+    }
+    deps: [
+        Dep { name: "transport", caps: [] }
+    ]
+}

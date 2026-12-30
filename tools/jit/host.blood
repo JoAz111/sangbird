@@ -1,0 +1,17 @@
+/// Pair the selected machine ABI with the publication provider at the executable boundary.
+namespace jitlab
+
+priv fn build_image(ops: [jit.Op]) -> Option<Vec<u8>> {
+    jit.compile(jit.Arm64.Darwin, ops)
+}
+
+/// Unsupported hosts and refused publications use exactly the reference semantics.
+priv fn evaluate(ops: [jit.Op], arg: u64, fuel: u64) -> Option<(u64, u64)>
+    needs { codemem.Memory } {
+    if codemem.Memory.available() {
+        if build_image(ops) is .Some(image) {
+            if codemem.Memory.invoke(image, arg, fuel) is .Some(answer) { return .Some(answer) }
+        }
+    }
+    jit.interpret(ops, arg, fuel)
+}

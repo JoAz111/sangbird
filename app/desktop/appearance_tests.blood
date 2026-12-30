@@ -1,0 +1,167 @@
+/// Cra d0fc6914 SpaceTheme.swift and Theme.swift: check the rendered theme and its persistence.
+namespace desktop
+
+/// Independent Cra SpaceGradient oracle for the two sampled bands of the 1x window.
+/// 60% of #C7CAFF and #FFE5E5 plus 40% of grey 233 gives the two sRGB endpoints.
+/// Their cube-root LMS triples are (.880572,.887575,.939929), (.946694,.937112,.931101).
+/// Oklab is linear in these triples: interpolate at k/8, cube, convert LMS to sRGB
+/// and round. Below are stops 1,2 and 4,5 in backing-buffer BGR order.
+priv fn lavender_pixel(data: [u8], x: u64, y: u64) -> bool {
+    // Project the pixel center at 45 degrees. The two samples land at 1.8472 and 4.8026.
+    let p = (x + y + 1).to_f64() * 8.0 / (0.76 * (1280.0 + 800.0))
+    let k = p.to_u64()
+    if k != 1 && k != 4 { return false }
+    let a: Vec<f64> = if k == 1 { [244.0, 216.0, 217.0] } else { [239.0, 223.0, 229.0] }
+    let b: Vec<f64> = if k == 1 { [243.0, 219.0, 221.0] } else { [237.0, 225.0, 234.0] }
+    let t = p - k.to_f64()
+    let offset = (1280 * y + x) * 4
+    for i in 0..3 {
+        // All channels are above the sRGB toe. Interpolate in linear light.
+        let lo = ((a[i] / 255.0 + 0.055) / 1.055).pow(2.4)
+        let hi = ((b[i] / 255.0 + 0.055) / 1.055).pow(2.4)
+        let linear = lo * (1.0 - t) + hi * t
+        let expected = (255.0 * (1.055 * linear.pow(1.0 / 2.4) - 0.055)).round()
+        if (data[offset + i].to_f64() - expected).abs() > 1.0 { return false }
+    }
+    data[offset + 3] == 255
+}
+
+test "reopening a window with the original three-field theme preserves its flat pixel" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Net.Live, ui.WindowHost } {
+        let ids = navigation.Routes.open()
+        defer navigation.Routes.dispose(move ids)
+        let r = ui.app.Runner.open_headless<ui.app.Main, Msg>(.Scale1x)
+        defer r.close()
+        r.set_idle_wait_ms(0)
+        let s = start(.None)
+        let saved = SavedWindow { model: s.model.clone(), histories: [] }
+        let old = "{\"base_rgb\":2303807,\"accent_rgb\":4804480,\"dark\":true}"
+        let payload = std.json.encode(saved).replace(std.json.encode(s.snap.space.theme), old)
+        assert payload.contains(old)
+        storage.save("/legacy", payload)?
+        let restored = reopen("/legacy", mut ids) ?? fail navigation.Exhausted {}
+        assert turn(mut restored, mut r, mut ids)
+        assert turn(mut restored, mut r, mut ids)
+        assert pixel(pixels(mut r), 360, 4) == 0x23273fff
+    }
+}
+
+test "new windows use the light lavender space" {
+    let s = start(.None)
+    assert !s.snap.space.theme.dark
+    assert s.snap.space.theme.base_rgb == 0xc7caff
+    assert s.snap.space.theme.end_rgb == .Some(0xffe5e5)
+}
+
+test "Ink space selects without a light shadow and uses the blank tile fallback" {
+    let ink = session.Theme { base_rgb: 0x1c242b, end_rgb: .Some(0x3a3660), dark: true }
+    let selected = row_style(ink, true)
+    assert selected.shadow_alpha == 0.0
+    assert selected.bg == .Some(ui.Color.from_rgb(0xffffff, 0.13))
+    assert row_style(ink, false).hover_bg == .Some(ui.Color.from_rgb(0xffffff, 0.07))
+    assert favorite_style(ink, true).bg == .Some(ui.Color.from_rgb(0xffffff, 0.51))
+    assert favorite_style(ink, false).bg == .Some(ui.Color.from_rgb(0xffffff, 0.095))
+    assert title_ink(ink) == ui.Color.from_rgb(0xffffff, 0.92)
+}
+
+test "native history buttons and dock dispatch only available actions" {
+    provide { std.sys.Host, ui.WindowHost, std.Unsafe, sandbox_macos.Host } {
+        let pool = Vec.new_linear<renderers.Live>()
+        defer shutdown(move pool)
+        let ids = navigation.Routes.open()
+        defer navigation.Routes.dispose(move ids)
+        let r = ui.app.Runner.open_headless<ui.app.Main, Msg>(.Scale1x)
+        defer r.close()
+        r.set_idle_wait_ms(0)
+        let s = start(.None)
+        assert settle(mut s, mut r, mut ids, mut pool)
+        assert !enabled(s, .NavBack)
+        assert !enabled(s, .NavForward)
+        assert enabled(s, .NavReload)
+        assert inject(mut r, mut s, .Down { x: 238.0, y: 23.0 })
+        assert inject(mut r, mut s, .Up { x: 238.0, y: 23.0 })
+        assert s.request.is_none()
+        act(mut s, .Navigate { url: ORDER })
+        assert settle(mut s, mut r, mut ids, mut pool)
+        assert enabled(s, .NavBack)
+        assert inject(mut r, mut s, .Down { x: 238.0, y: 23.0 })
+        assert inject(mut r, mut s, .Up { x: 238.0, y: 23.0 })
+        assert settle(mut s, mut r, mut ids, mut pool)
+        assert enabled(s, .NavForward)
+        assert address(s.snap.space) == WELCOME
+        assert shell.hit_test(s.view, s.snap, 302.0, 776.0) == .DockPlus
+        assert inject(mut r, mut s, .Down { x: 302.0, y: 776.0 })
+        assert inject(mut r, mut s, .Up { x: 302.0, y: 776.0 })
+        assert s.view.bar.is_some()
+    }
+}
+
+test "five favorites share the same half-point grid for drawing and activation" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let ids = navigation.Routes.open()
+        defer navigation.Routes.dispose(move ids)
+        let r = ui.app.Runner.open_headless<ui.app.Main, Msg>(.Scale1x)
+        defer r.close()
+        r.set_idle_wait_ms(0)
+        let s = start(.None)
+        for i in 0..3 { open(mut s, .Favorite, ORDER, "Item $i") }
+        open(mut s, .Today, WELCOME, "Welcome")
+        assert turn(mut s, mut r, mut ids)
+        assert turn(mut s, mut r, mut ids)
+        let target = shell.hit_test(s.view, s.snap, 165.0, 174.0)
+        let .FavoriteTile { item } = target else { fail navigation.Exhausted {} }
+        assert inject(mut r, mut s, .Down { x: 165.0, y: 174.0 })
+        assert inject(mut r, mut s, .Up { x: 165.0, y: 174.0 })
+        assert s.snap.space.selected == .Some(item)
+    }
+}
+
+test "selected row has Cra's light outside shadow and translucent white fill" {
+    let style = row_style(session.Theme {}, true)
+    assert style.shadow_blur == 0.8
+    assert style.shadow_dy == 1.0
+    assert style.shadow_alpha == 0.16
+    assert style.bg == .Some(ui.Color.from_rgb(0xffffff, 0.74))
+    let rest = row_style(session.Theme {}, false)
+    assert rest.shadow_alpha == 0.0
+    assert rest.hover_bg == .Some(ui.Color.from_rgb(0, 0.045))
+}
+
+test "flat session theme remains readable and gradient colors round trip" {
+    let old = "{\"base_rgb\":2303807,\"accent_rgb\":4804480,\"dark\":true}"
+    let flat = std.json.decode<session.Theme>(old)?
+    assert flat.dark
+    assert flat.end_rgb == .None
+    assert flat.overlay_rgb == .None
+    let tint = session.Theme { end_rgb: .Some(0xffe5e5), overlay_rgb: .Some(0xff0000) }
+    assert std.json.decode<session.Theme>(std.json.encode(tint))? == tint
+}
+
+test "a native hover reveals the close mark and the matching hit closes the selected row" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let ids = navigation.Routes.open()
+        defer navigation.Routes.dispose(move ids)
+        let r = ui.app.Runner.open_headless<ui.app.Main, Msg>(.Scale1x)
+        defer r.close()
+        r.set_idle_wait_ms(0)
+        let s = start(.None)
+        assert turn(mut s, mut r, mut ids)
+        assert turn(mut s, mut r, mut ids)
+        let id = s.snap.space.selected ?? fail navigation.Exhausted {}
+        assert shell.hit_test(s.view, s.snap, 306.0, 355.0) == .TabClose { item: id }
+        let before = pixels(mut r)
+        assert inject(mut r, mut s, .Move { x: 100.0, y: 355.0 })
+        assert turn(mut s, mut r, mut ids)
+        let after = pixels(mut r)
+        let changed = false
+        for y in 344..365 {
+            for x in 298..314 {
+                if pixel(before, x, y) != pixel(after, x, y) { changed = true }
+            }
+        }
+        assert changed
+        assert inject(mut r, mut s, .Down { x: 306.0, y: 355.0 })
+        assert inject(mut r, mut s, .Up { x: 306.0, y: 355.0 })
+        assert s.snap.space.selected != .Some(id)
+    }
+}

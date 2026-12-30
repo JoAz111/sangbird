@@ -1,0 +1,15 @@
+/// A synchronous publication lease. No mapping, address, or OS handle crosses this API.
+namespace codemem
+
+/// Only accept trusted code for the selected host ABI. None declines native execution.
+/// Serialize writes, revoke all writable access before entry, retire after return.
+pub service Memory {
+    fn available() -> bool;
+    fn invoke(image: [u8], arg: u64, fuel: u64) -> Option<(u64, u64)>;
+}
+
+/// A port without executable memory can supply this layer without any OS effects.
+pub layer Disabled: Memory {
+    fn available() -> bool { false }
+    fn invoke(_image: [u8], _arg: u64, _fuel: u64) -> Option<(u64, u64)> { .None }
+}

@@ -1,0 +1,292 @@
+/// Explicit ordered backtracking VM. Register changes are undone to a choice's watermark.
+namespace regexp
+
+pub const NONE: u64 = std.u64.MAX
+pub enum Outcome { Hit(Vec<(u64, u64)>), Miss, Exhausted }
+
+/// Refill steps or raise the live byte ceiling and retry with the same program and input.
+pub struct Budget {
+    steps: u64
+    bytes: u64
+    threshold: u64 = 1024
+    switched: bool = false
+    state: Machine = Machine {}
+}
+
+@derive(Copy)
+priv struct Choice {
+    pc: u32
+    pos: u64
+    mark: u64
+    limit: u32
+    outer: u64
+    fence: bool
+}
+
+/// One machine per in-flight execution. No source or program borrow survives suspension.
+priv struct Machine {
+    prepaid: u64 = 0
+    running: bool = false
+    search: bool = true
+    run: u32 = 0
+    failures: u64 = 0
+    linear: bool = false
+    sparse: bool = false
+    trie: Vec<(u32, u32)> = []
+    seen: Vec<u64> = []
+    failed: bool = false
+    start: u64 = 0
+    pos: u64 = 0
+    pc: u32 = 0
+    limit: u32 = END
+    fence: u64 = NONE
+    regs: Vec<(u64, u64)> = []
+    undo: Vec<(u64, (u64, u64))> = []
+    choices: Vec<Choice> = []
+    bits: Vec<bool> = []
+    word: Vec<u32> = []
+}
+
+/// Capture slots precede the loop-local count and progress pairs.
+priv fn reg(p: Program, n: Node) -> u64 {
+    assert n.kind == .Repeat
+    assert n.slot < p.loops
+    (p.captures + 1 + n.slot).to_u64()
+}
+
+/// Dead old values need no log entry until a choice or assertion can restore them.
+priv fn save(mut m: Machine, index: u64, value: (u64, u64)) {
+    assert index < m.regs.len()
+    assert m.running
+    if !m.choices.is_empty() { m.undo.push((index, m.regs[index])) }
+    m.regs[index] = value
+}
+
+/// A fence records the parent assertion and atomic cut point for lookaround.
+priv fn fork(mut m: Machine, pc: u32, limit: u32, fence: bool) {
+    assert m.running
+    assert m.fence == NONE || m.fence < m.choices.len()
+    let frame = Choice { pc, limit, fence, mark: m.undo.len(), pos: m.pos, outer: m.fence }
+    if fence { m.fence = m.choices.len() }
+    m.choices.push(frame)
+}
+
+/// Undo a single mutation or restore a choice, charging a step for each operation.
+priv fn rollback(p: Program, s: [u16], mut m: Machine) -> bool {
+    if m.choices.is_empty() {
+        if p.flags.sticky || m.start >= s.len() { return false }
+        let _ = point(s, mut m.start, p.flags.unicode)
+        m.search = true
+        m.pos = m.start
+        m.pc = p.entry
+        m.limit = END
+        m.undo.clear()
+        for i in 0..m.regs.len() { m.regs[i] = (NONE, NONE) }
+        m.failed = false
+        return true
+    }
+    let f = m.choices[m.choices.len() - 1]
+    if m.undo.len() > f.mark {
+        let (index, old) = m.undo.pop() ?? return false
+        m.regs[index] = old
+        return true
+    }
+    let _ = m.choices.pop() ?? return false
+    m.fence = f.outer
+    m.pos = f.pos
+    m.pc = f.pc
+    m.limit = f.limit
+    m.failed = false
+    if f.fence {
+        let enter = p.code[f.pc]
+        m.failed = !p.nodes[enter.id].negative
+        m.pc = enter.other
+    }
+    true
+}
+
+/// Decide a repetition in priority order and prevent optional zero-progress iterations.
+priv fn repeat(p: Program, ins: Inst, n: Node, mut m: Machine) {
+    let slot = reg(p, n)
+    let (count, start) = m.regs[slot]
+    assert n.high >= n.value
+    assert slot > p.captures.to_u64()
+    match ins.op {
+        .Init => save(mut m, slot, (0, m.pos))
+        .Decide => {
+            if count < n.value.to_u64() { m.pc = ins.other }
+            else if count < n.high.to_u64() {
+                if n.negative { fork(mut m, ins.other, END, false) }
+                else {
+                    fork(mut m, ins.next, END, false)
+                    m.pc = ins.other
+                }
+            }
+            return
+        }
+        .Clear => {
+            save(mut m, slot, (count, m.pos))
+            if n.first != END {
+                for j in n.first.to_u64()..(n.last.to_u64() + 1) {
+                    save(mut m, j, (NONE, NONE))
+                }
+            }
+        }
+        _ => {
+            m.failed = count >= n.value.to_u64() && start == m.pos
+            save(mut m, slot, (count + 1, start))
+        }
+    }
+    m.pc = ins.next
+}
+
+/// Execute one instruction. A successful assertion discards its private choices.
+priv fn step(p: Program, s: [u16], mut m: Machine) {
+    let ins = p.code[m.pc]
+    let n = p.nodes[ins.id]
+    assert m.pos <= s.len()
+    assert ins.op != .Accept
+    match ins.op {
+        .Test => m.failed = !test_atom(p, s, ins, mut m)
+        .Split => fork(mut m, ins.other, END, false)
+        .Save => {
+            let index = n.value.to_u64()
+            let (a, b) = m.regs[index]
+            let pair = if ins.other == 0 {
+                if ins.back { (NONE, m.pos) } else { (m.pos, NONE) }
+            } else if ins.back { (m.pos, b) } else { (a, m.pos) }
+            save(mut m, index, pair)
+        }
+        .Enter => fork(mut m, m.pc, END, true)
+        .Leave => {
+            let f = m.choices[m.fence]
+            m.choices.truncate(m.fence)
+            m.fence = f.outer
+            m.pos = f.pos
+            m.failed = n.negative
+        }
+        _ => {
+            m.pc = ins.next
+            repeat(p, ins, n, mut m)
+            return
+        }
+    }
+    m.pc = ins.next
+}
+
+/// Pessimistically reserve enough logical stack space for the next atomic instruction.
+priv fn required(p: Program, m: Machine) -> u64 {
+    let ins = p.code[m.pc]
+    let n = p.nodes[ins.id]
+    let clear = if ins.op == .Clear && n.first != END { n.last + 1 - n.first } else { 0u32 }
+    assert n.start <= ins.id
+    assert m.running
+    // Include retained vector capacity after a long branch rolls back to a short one.
+    let width = std.num.max(n.width.to_u64() * 2, m.word.cap())
+    let undo = std.num.max(m.undo.cap(), (m.undo.len() + clear.to_u64() + 1) * 2)
+    let choices = std.num.max(m.choices.cap(), (m.choices.len() + 1) * 2)
+    let trie = std.num.max(m.trie.cap(), m.trie.len() * 2)
+    let bits = std.num.max(m.bits.cap(), p.nodes.len() * 2)
+    (m.seen.cap() + trie) * 8 + m.regs.cap() * 32 + undo * 24 + choices * 40 + bits + width * 4
+}
+
+/// Execute or resume a match. last_index is a UTF-16 offset, ignored without g or y.
+pub fn exec(p: Program, s: [u16], last_index: u64, mut budget: Budget) -> Outcome {
+    let count = p.captures.to_u64() + 1
+    if !budget.state.running {
+        let start = if p.flags.sticky || p.flags.global { last_index } else { 0u64 }
+        if start > s.len() { return .Miss }
+        if p.flags.unicode && start > 0 && start < s.len() && s[start] >= 56320
+            && s[start] < 57344 && s[start - 1] >= 55296 && s[start - 1] < 56320 { start -= 1 }
+        let size = count + p.loops.to_u64()
+        if size * 32 > budget.bytes { return .Exhausted }
+        budget.state = Machine { running: true, pos: start, start, pc: p.entry,
+            regs: Vec.filled(size, (NONE, NONE)) }
+    }
+    assert budget.state.regs.len() == count + p.loops.to_u64()
+    assert budget.state.start <= s.len()
+    // Ends: every VM or rollback step consumes one credit before doing any work.
+    while budget.steps > 0 {
+        if budget.state.search { seek(p, s, mut budget.state, mut budget.steps) }
+        if budget.steps == 0 { break }
+        budget.steps -= 1
+        if budget.state.failed {
+            budget.state.failures += 1
+            if rollback(p, s, mut budget.state) { continue }
+            budget.state = Machine {}
+            return .Miss
+        }
+        if p.code[budget.state.pc].op == .Accept {
+            let ranges = std.slice.to_vec(budget.state.regs[0..count])
+            ranges[0] = (budget.state.start, budget.state.pos)
+            budget.state = Machine {}
+            return .Hit(ranges)
+        }
+        if required(p, budget.state) > budget.bytes { return .Exhausted }
+        let cost = work(p, budget.state)
+        let due = cost - budget.state.prepaid
+        if due > budget.steps {
+            budget.state.prepaid += budget.steps + 1
+            budget.steps = 0
+            return .Exhausted
+        }
+        budget.steps -= due
+        budget.state.prepaid = 0
+        if !dispatch(p, s, mut budget) { return .Exhausted }
+    }
+    .Exhausted
+}
+
+/// Precharge variable work before entering an atomic operation. Preserve partial payment
+/// across yields so even one-credit replenishments can eventually execute a large atom.
+priv fn work(p: Program, m: Machine) -> u64 {
+    let ins = p.code[m.pc]
+    let n = p.nodes[ins.id]
+    assert m.running
+    assert n.start <= ins.id
+    if ins.op == .Clear && n.first != END { return (n.last - n.first + 1).to_u64() }
+    if ins.op != .Test { return 0 }
+    if n.kind is .Named | .Reference {
+        let index = n.value
+        let cost: u64 = 0
+        if n.kind == .Named {
+            index = 0
+            cost = p.names.len()
+            for pair in p.names {
+                if pair.0 == p.text[n.value] && m.regs[pair.1].1 != NONE {
+                    index = pair.1
+                    break
+                }
+            }
+        }
+        let (a, b) = m.regs[index]
+        if a != NONE && b != NONE { cost += b - a }
+        return cost
+    }
+    let size = (ins.id - n.start).to_u64()
+    if n.strings { return (n.width.to_u64() + 1) * (size + p.words.len() + 1) }
+    size
+}
+
+/// Preserve the ordered VM's pending paths across the switch to duplicate suppression.
+priv fn dispatch(p: Program, s: [u16], mut budget: Budget) -> bool {
+    let op = p.code[budget.state.pc].op
+    assert op != .Accept
+    assert !budget.state.failed
+    if !budget.state.linear && p.stride > 0 && budget.state.failures >= budget.threshold {
+        activate(p, s.len(), mut budget.state, budget.bytes)
+        budget.switched = budget.state.linear
+    }
+    if op == .Init && fast_run(p, s, mut budget.state, mut budget.steps) { return true }
+    if op == .Decide && budget.state.linear {
+        if budget.state.sparse {
+            let extra = 1 + 32 * (3 + p.loops.to_u64())
+            if extra + budget.state.trie.len() >= END.to_u64()
+                || required(p, budget.state) + extra * 16 > budget.bytes { return false }
+            budget.state.failed = sparse_visit(p, mut budget.state)
+        } else { budget.state.failed = visited(p, mut budget.state) }
+        if budget.state.failed { return true }
+    }
+    step(p, s, mut budget.state)
+    true
+}

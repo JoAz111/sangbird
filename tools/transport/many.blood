@@ -1,0 +1,181 @@
+/// Blood owns workload generation, assertions, scheduling and measurements. The independent
+/// peer uses Node's installed HTTP/1.1 and nghttp2 servers with a response timer per GET.
+namespace transport_tests
+
+/// Supply only the generated leaf and key to a numeric loopback listener.
+priv fn many_peer(root: str, port: u16, h2: bool) -> std.sys.IoChild
+    needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("node")
+    cmd.cwd = root.clone()
+    cmd.timeout_ns = 60000000000
+    let js = "const fs=require('fs'),read=fs.readFileSync;"
+    js.push("const opts={key:read('leaf.key'),cert:read('valid.pem')};")
+    if h2 { js.push("const peer=require('http2').createSecureServer(opts);") }
+    else { js.push("const peer=require('https').createServer(opts);") }
+    js.push("peer.on('sessionError',e=>console.error(e));")
+    if h2 {
+        js.push("peer.on('stream',(r,h)=>{const q=r,url=h[':path'],method=h[':method'];")
+    } else { js.push("peer.on('request',(q,r)=>{const url=q.url,h=q.headers,method=q.method;") }
+    js.push("const [_,kind,n]=url.split('/');")
+    js.push("if(kind==='large'||kind==='small'){q.resume();let left=kind==='large'?1e8:32;")
+    js.push("const head={'content-length':left,'x-test':'small response'};")
+    if h2 { js.push("r.respond(head);") } else { js.push("r.writeHead(200,head);") }
+    js.push("const chunk=Buffer.alloc(Math.min(left,65536),65);function write(){")
+    js.push("while(left>0){let n=Math.min(chunk.length,left);left-=n;")
+    js.push("if(!r.write(chunk.subarray(0,n)))return r.once('drain',write)}r.end()}")
+    js.push("write();return}")
+    js.push("if(kind==='upload'){let at=0,ok=method==='POST'&&!h.expect&&h['x-test']==='ok';")
+    js.push("q.on('data',b=>{q.pause();for(const v of b)if(v!==(at++%251))ok=false;")
+    js.push("setTimeout(()=>q.resume(),1)});q.on('end',()=>{")
+    js.push("r.end(ok&&at===10000000?'ok':'bad')});return}q.resume();")
+    js.push("let data=kind==='page'?Array.from({length:+n},(_,i)=>")
+    js.push("'<img src=\"/asset/'+i+'\">').join(''):Buffer.alloc(32768,+n);")
+    js.push("const z=require('zlib'),c=kind==='page'?0:(+n%4);")
+    js.push("if(c)data=[null,z.gzipSync,z.deflateSync,z.brotliCompressSync][c](data);")
+    js.push("const hds={'content-length':data.length};")
+    js.push("if(c)hds['content-encoding']=['','gzip','deflate','br'][c];")
+    js.push("setTimeout(()=>{")
+    if h2 { js.push("r.respond(hds);") }
+    else { js.push("r.writeHead(200,hds);") }
+    js.push("r.end(data)},20)});")
+    js.push("peer.listen($port,'127.0.0.1',()=>process.stdout.write('ready'));")
+    cmd.args = ["-e", js]
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+}
+
+/// Check every delivered byte before granting the next receive window.
+priv fn check_event(event: network.Event, count: u64, mut offsets: Vec<u64>)
+    -> bool fails { transport.Failure } {
+    let .Ok(response) = event.result else { fail .Io }
+    if response.status != 200 || response.body.len() > 16384 { fail .Limit }
+    let index = event.id - 1
+    if index > count { fail .Invalid }
+    if index == 0 {
+        let page = ""
+        for i in 0..count { page.push("<img src=\"/asset/$i\">") }
+        let end = offsets[0] + response.body.len()
+        if end > page.len() || !std.bytes.eq(response.body, page[offsets[0]..end]) {
+            fail .Invalid
+        }
+        offsets[0] = end
+        if event.last && end != page.len() { fail .Truncated }
+    } else {
+        for b in response.body { if b.to_u64() != index - 1 { fail .Invalid } }
+        offsets[index] += response.body.len()
+        if event.last && offsets[index] != 32768 { fail .Truncated }
+    }
+    event.last
+}
+
+/// Start subresources only after accepting the complete parent. Both engines share the
+/// same deadline and validation. Each loop performs at most one owner turn per connection.
+priv fn workload(base: str, alternate: str, count: u64)
+    needs { transport.Backend, std.sys.Clock, std.sys.Stdio } fails { transport.Failure } {
+    let page = address.parse("$base/page/$count") ?? fail .Invalid
+    let offsets = Vec.filled<u64>(count + 1, 0)
+    let start = std.sys.Clock.now()
+    let done: u64 = 0
+    if count > 0 {
+        let p = network.pool()
+        defer network.shutdown(move p)
+        let _ = network.enqueue(mut p, page, .Document) ?? fail .Io
+        for _ in 0..100000 {
+            if std.sys.Clock.now().saturating_sub(start) > 10000000000 { fail .Timeout }
+            if network.step(mut p) is .Some(event) {
+                if event.result is .Err(e) { std.sys.Stdio.eprintln("job ${event.id}: $e") }
+                if check_event(event, count, mut offsets)? { done += 1 }
+                else if !network.resume(mut p, event.id) { fail .Io }
+                if event.id == 1 && event.last {
+                    for i in 0..count {
+                        let host = if (i/4)%2 == 0 { base } else { alternate }
+                        let url = address.parse("$host/asset/$i") ?? fail .Invalid
+                        let _ = network.enqueue(mut p, url, .Image) ?? fail .Io
+                    }
+                }
+                if done == count + 1 { return }
+            } else { transport.Backend.wait(1000000) }
+        }
+    }
+    fail .Timeout
+}
+
+/// Time only the fetch. Report the process high-water mark including earlier trials.
+priv fn many(root: str) needs {
+    std.sys.Net, std.sys.Clock, std.sys.Process, transport.Backend,
+    transport_macos.Native, std.sys.Stdio
+} fails { transport.Failure, std.sys.IoError } {
+    for label in ["http/1.1", "h2", "mixed"] {
+        let h2 = label == "h2"
+        let port = free_port()?
+        let child = many_peer(root, port, h2)?
+        defer child.abort()
+        let signal = std.bytes.Bytes.new()
+        if child.read_stdout_within(mut signal, 3000000000)? != 5 { fail transport.Failure.Io }
+        let other = free_port()?
+        let peer = many_peer(root, other, true)?
+        defer peer.abort()
+        if peer.read_stdout_within(mut signal, 3000000000)? != 5 { fail transport.Failure.Io }
+        let base = "https://local.test:$port"
+        if label != "mixed" {
+            speeds(root, port, label)?
+            post(base)?
+            drain()?
+            std.sys.Stdio.eprintln("$label slow POST bytes=10000000 exact")
+        }
+        let alternate = if label == "mixed" { "https://local.test:$other" } else { base }
+        for count in [25u64, 50u64, 100u64] {
+            let before = transport_macos.started()
+            let start = std.sys.Clock.now()
+            if (try workload(base, alternate, count)) is .Err(reason) {
+                let err = std.bytes.Bytes.new()
+                let _ = child.read_stderr_within(mut err, 100000000) ?? 0
+                std.sys.Stdio.eprintln(err.to_str() ?? "error")
+                fail reason
+            }
+            let ms = std.sys.Clock.now().saturating_sub(start) / 1000000
+            let connections = transport_macos.started() - before
+            let peak = (std.perf.peak_rss_bytes() ?? fail transport.Failure.Io) / 1024
+            let msg = "$label n=$count connections=$connections ms=$ms peak_kib=$peak"
+            std.sys.Stdio.eprintln(msg)
+            let expected: u64 = if h2 { 1 } else if label == "mixed" { 7 } else { 6 }
+            if connections != expected { fail transport.Failure.Limit }
+            drain()?
+        }
+    }
+}
+
+/// Refill a single window only after its previous contents have been fully accepted.
+priv fn post(base: str) needs { transport.Backend, std.sys.Clock, std.sys.Stdio }
+    fails { transport.Failure } {
+    let p = network.pool()
+    defer network.shutdown(move p)
+    let url = address.parse("$base/upload") ?? fail .Invalid
+    let request = network.Request {
+        method: .Post, body_bytes: 10000000,
+        headers: [network.Header { name: "X-Test", value: "ok" }]
+    }
+    let id = network.schedule(mut p, url, .Document, request) ?? fail .Io
+    let data: Vec<u8> = []
+    for i in 0..16384 { data.push((i%251).to_u8()) }
+    let sent: u64 = 0
+    let reply: Vec<u8> = []
+    let start = std.sys.Clock.now()
+    for _ in 0..100000 {
+        if std.sys.Clock.now().saturating_sub(start) > 30000000000 { fail .Timeout }
+        let offset = sent%251
+        let end = std.num.min(data.len(), offset+10000000-sent)
+        let n = network.upload(mut p, id, data[offset..end]) ?? fail .Io
+        sent += n
+        if network.step(mut p) is .Some(event) {
+            if event.result is .Err(e) { std.sys.Stdio.eprintln("POST $sent $e") }
+            let .Ok(response) = event.result else { fail .Io }
+            reply.push_bytes(response.body)
+            if event.last {
+                if sent != 10000000 || reply != std.bytes.of_str("ok") { fail .Invalid }
+                return
+            }
+            if !network.resume(mut p, id) { fail .Io }
+        } else if n == 0 { transport.Backend.wait(1000000) }
+    }
+    fail .Timeout
+}

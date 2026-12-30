@@ -1,0 +1,85 @@
+/// ECMA-262 db75a09a FunctionDeclarationInstantiation: elide unobservable activation objects
+/// only for simple parameter lists without captures, local declarations or special bindings.
+namespace js
+
+/// Fall back for any dynamic lookup that could expose the missing environment.
+priv fn direct_candidate(body: Body) -> bool {
+    if !body.name.is_empty() || !body.declarations.is_empty() || !body.vars.is_empty() {
+        return false
+    }
+    if body.blocks.len() != 1 || !body.blocks[0].is_empty() { return false }
+    for i in 0..body.params.len() {
+        for j in 0..i { if body.params[i] == body.params[j] { return false } }
+    }
+    for op in body.ops {
+        match op {
+            .Load { name } | .Store { name } => {
+                if name == "this" || name == "arguments" || name == "eval" { return false }
+            }
+            .Closure { .. } | .TypeOf { .. } | .Catch { .. } | .Enter { .. } |
+            .Initialize { .. } | .Renew => return false
+            _ => {}
+        }
+    }
+    true
+}
+
+/// Rewrite only proven local references. Remaining names resolve in the captured chain.
+priv fn resolve_parameters(mut body: Body) {
+    if !direct_candidate(body) { return }
+    body.direct = true
+    assert body.params.len() <= ARGS_MAX
+    assert body.declarations.is_empty()
+    for pc in 0..body.ops.len() {
+        let op = body.ops[pc]
+        let name = match op {
+            .Load { name } | .Store { name } => name.clone()
+            _ => continue
+        }
+        for i in 0..body.params.len() {
+            if body.params[i] != name { continue }
+            body.ops[pc] = .Parameter { index: i, write: op is .Store { .. } }
+            break
+        }
+    }
+}
+
+/// Keep the callee and exact-arity arguments in the traced stack below the operand base.
+priv fn direct_call(mut vm: Realm, start: u64, count: u64) -> bool fails { Fault } {
+    assert start > 0
+    assert start + count == vm.stack.len()
+    let .Function { serial } = vm.stack[start - 1] else { return false }
+    let i = slot(vm, serial)?
+    let body = vm.heap.values_view()[i].function_body
+    let scope = vm.heap.values_view()[i].parent ?? fail Fault { reason: "expired closure" }
+    if body >= vm.code.len() || !vm.code[body].direct { return false }
+    if count != vm.code[body].params.len() { return false }
+    if vm.frames.len() >= FRAMES_MAX { fail Fault { reason: "call frames" } }
+    vm.frames.push(Frame { body, scope, base: start + count, prefix: count + 1 })
+    true
+}
+
+/// Host callbacks, method calls, construction and arity mismatches still bind by name.
+priv fn parameter(mut vm: Realm, index: u64, write: bool) fails { Fault } {
+    let top = vm.frames.len() - 1
+    let base = vm.frames[top].base
+    let prefix = vm.frames[top].prefix
+    if prefix == 0 {
+        let name = vm.code[vm.frames[top].body].params[index].clone()
+        if write { store(mut vm, name, false)? } else { load(mut vm, name, false)? }
+        return
+    }
+    assert index + 1 < prefix
+    assert prefix <= base
+    let at = base - prefix + index + 1
+    assert vm.stack[base - prefix] is .Function { .. }
+    assert at < base
+    if write {
+        assert vm.stack.len() > base
+        let value = vm.stack.pop() ?? fail Fault { reason: "parameter operand" }
+        vm.stack[at] = value
+    } else {
+        let value = vm.stack[at]
+        vm.stack.push(value)
+    }
+}

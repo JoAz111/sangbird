@@ -1,0 +1,54 @@
+/// DOM b86566b9 dom.bs:5021–5186. Copies have no listeners or wrapper state.
+namespace dom
+
+/// Only elements and fragments can receive children in this arena.
+pub fn container(doc: Document, id: u64) -> bool {
+    occupied(doc, id) && (!doc.nodes[id].tag.starts_with("#") || doc.nodes[id].tag == "#fragment")
+}
+
+/// Fragment insertion moves its children, leaving the wrapper detached.
+pub fn fragment(mut doc: Document) -> u64 fails { Invalid } {
+    let id = insert(mut doc, .None, "#fragment", "")?
+    doc.nodes[id].connected = false
+    assert doc.nodes[id].parent.is_none()
+    assert doc.nodes[id].first_child.is_none()
+    id
+}
+
+/// Preorder makes parent translations available before each copy. Preserve raw DOMStrings.
+pub fn clone_node(mut doc: Document, original: u64, deep: bool) -> u64 fails { Invalid } {
+    if !occupied(doc, original) { fail Invalid { reason: "NotFoundError" } }
+    let ids: Vec<u64> = [original]
+    if deep { ids = subtree(doc, original) }
+    let copies: Map<u64, u64> = Map.new()
+    for old in ids {
+        let tag = doc.nodes[old].tag.clone()
+        let id = if tag == "#pi" {
+            let name = target(doc, old)
+            instruction(mut doc, .None, name, "")?
+        } else if tag.starts_with("#") { insert(mut doc, .None, tag, "")? }
+        else { create_element(mut doc, "x".repeat(tag.len()))? }
+        doc.nodes[id].connected = false
+        doc.nodes[id].tag = tag.clone()
+        doc.nodes[id].ns = doc.nodes[old].ns
+        if tag.starts_with("#") {
+            let slot = doc.nodes[id].payload
+            let units = doc.characters[doc.nodes[old].payload].clone()
+            charge_text(mut doc, 0, units.len())?
+            doc.characters[slot] = units
+        } else {
+            let attrs = doc.attributes[doc.nodes[old].payload].clone()
+            for i in 0..attrs.len() { set_attribute(mut doc, id, "attr-$i", attrs[i].value)? }
+            token_names(mut doc, id, attrs)?
+        }
+        copies.insert(old, id)
+        if old != original {
+            let parent = doc.nodes[old].parent ?? fail Invalid { reason: "clone parent" }
+            let p = copies.lookup(parent) ?? fail Invalid { reason: "clone parent" }
+            assert p < doc.nodes.len()
+            link(mut doc, p, id, .None)
+        }
+        assert doc.nodes[id].tag == doc.nodes[old].tag
+    }
+    copies.lookup(original) ?? fail Invalid { reason: "clone root" }
+}

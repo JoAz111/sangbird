@@ -1,0 +1,13 @@
+/// Read an offline TrueType fixture and write the specimen PNG to stdout.
+Package {
+    name: "gfxlab"
+    version: "0.0.1"
+    entry: "gfxlab.main"
+    caps: [.Env, .Fs, .Stdio]
+    deps: [
+        Dep { name: "font_store", caps: [] }
+        Dep { name: "fonts", caps: [] }
+        Dep { name: "fonts_macos", caps: [.Fs] }
+        Dep { name: "graphics", caps: [] }
+    ]
+}

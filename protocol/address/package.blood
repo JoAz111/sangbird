@@ -1,0 +1,6 @@
+/// Bounded WHATWG URL and domain conversion.
+Package {
+    name: "address"
+    version: "0.0.1"
+    caps: []
+}

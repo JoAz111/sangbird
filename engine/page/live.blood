@@ -1,0 +1,199 @@
+/// Deterministic input and rendering. The embedder supplies viewport, coordinates and time.
+namespace page
+
+pub const TIMER_BYTES_MAX: u64 = 33554432
+pub const TIMERS_MAX: u64 = TIMER_BYTES_MAX / 256
+priv struct Timer {
+    id: u64
+    due: u64
+    job: js.Value
+    period: u64
+    argument: Option<js.Value>
+    bytes: u64
+}
+
+/// Check addition before committing either a handle or a deadline.
+priv fn schedule(mut state: Page, job: js.Value, delay: u64, repeat: bool,
+    argument: Option<js.Value>) -> u64 fails { Problem } {
+    let bytes: u64 = 256
+    if argument is .Some(.Text { units }) { bytes += 2 * units.len() }
+    if bytes > TIMER_BYTES_MAX - state.timer_bytes || delay > std.u64.MAX - state.now_ms {
+        fail Problem { reason: "timer capacity" }
+    }
+    state.timer_bytes += bytes
+    state.timer_id += 1
+    let id = state.timer_id
+    let due = state.now_ms + delay
+    let period = if repeat { std.num.max(1u64, delay) } else { 0u64 }
+    state.timers.insert(id, Timer {
+        id, due, job: job.clone(), period, argument: argument.clone(), bytes,
+    })
+    state.deadlines.insert((due, id), true)
+    assert state.timers.len() <= TIMERS_MAX
+    assert state.timers.len() <= id
+    id
+}
+
+/// Embedders repaint only after script or parsing changed the document.
+pub fn revision(state: Page) -> u64 { state.doc.revision }
+
+/// Tell the embedder when to call tick next, if any timer is pending.
+pub fn deadline(state: Page) -> Option<u64> {
+    if state.failed { return .None }
+    let frame: Option<u64> = .None
+    if !state.frames.is_empty() { frame = .Some(state.frame_due) }
+    let ((due, id), _) = state.deadlines.first_key_value_cloned() ?? return frame
+    assert state.timers.contains(id)
+    assert state.timers.len() == state.deadlines.len()
+    .Some(std.num.min(due, frame ?? due))
+}
+
+/// Both indices own the same live set. A canceled ID leaves no stale deadline.
+priv fn take_timer(mut state: Page, id: u64) -> Option<Timer> {
+    let timer = state.timers.remove(id) ?? return .None
+    assert timer.bytes <= state.timer_bytes
+    state.timer_bytes -= timer.bytes
+    let removed = state.deadlines.remove((timer.due, id))
+    assert removed.is_some()
+    assert state.timers.len() == state.deadlines.len()
+    .Some(timer)
+}
+
+/// Stable removal preserves registration order for equal deadlines. Timers registered during
+/// this call wait for the next one, so a callback cannot keep the host inside a single turn.
+pub fn tick(mut state: Page, now_ms: u64) -> u64 fails { Problem } {
+    if !state.loaded || state.failed || now_ms < state.now_ms {
+        fail Problem { reason: "invalid tick" }
+    }
+    state.now_ms = now_ms
+    state.failed = true
+    let fired: u64 = 0
+    let last = state.timer_id
+    try {
+        // Ends: each iteration removes one of the finitely many timers with id at most last.
+        while true {
+            let ((due, id), _) = state.deadlines.first_key_value_cloned() ?? break
+            if id > last || due > now_ms { break }
+            let timer = take_timer(mut state, id) ?? fail Problem { reason: "timer" }
+            if timer.period > 0 && timer.period <= std.u64.MAX - now_ms {
+                timer.due = now_ms + timer.period
+                state.timer_bytes += timer.bytes
+                state.deadlines.insert((timer.due, id), true)
+                state.timers.insert(id, timer.clone())
+            }
+            if timer.argument is .Some(value) { invoke_one(mut state, timer.job, value)? }
+            else { invoke(mut state, timer.job)? }
+            checkpoint(mut state)?
+            fired += 1
+            assert state.jobs.is_empty()
+            assert state.dispatches.is_empty()
+        }
+    } catch {
+        bindings.Rejected { reason } => fail Problem { reason }
+        _ => ?
+    }
+    state.failed = false
+    assert fired <= state.timer_id
+    if !state.frames.is_empty() && state.frame_due <= now_ms {
+        let _ = animation_frame(mut state, now_ms)?
+    }
+    fired
+}
+
+/// Commit dimensions together only after display validation.
+pub fn resize(mut state: Page, width: u64, height: u64) fails { Problem } {
+    try {
+        display.validate(display.Frame { width, height })?
+    } catch {
+        display.Invalid { reason } => fail Problem { reason }
+    }
+    assert width > 0
+    assert height > 0
+    state.options.width = width
+    state.options.height = height
+}
+
+/// Mirror layout.tree's subtree suppression to map emitted boxes to stable IDs.
+priv fn arrange(mut state: Page) -> (layout.Scene, Vec<u64>) fails { Problem } {
+    if state.failed || !state.loaded { fail Problem { reason: "inactive page" } }
+    if state.options.stress { assert dom.check_tree_invariants(state.doc) }
+    let (doc, ids) = dom.snapshot_preorder(state.doc)
+    let styles = style.rebuild(doc, state.rules)
+    let boxes: Vec<u64> = []
+    let skip = Vec.filled(ids.len(), false)
+    for i in 0..ids.len() {
+        skip[i] = styles[i].hidden || styles[i].display == "none"
+        if doc.nodes[i].parent is .Some(p) {
+            assert p < i
+            if skip[p] { skip[i] = true }
+        }
+        if !skip[i] { boxes.push(ids[i]) }
+    }
+    let size = state.options
+    try {
+        let natural = intrinsic_sizes(state, ids)
+        let scene = layout.flow_fonts(doc, styles, size.width, size.height, natural,mut state.book)?
+        assert boxes.len() == scene.boxes.len()
+        assert scene.revision == state.doc.revision
+        (scene, boxes)
+    } catch {
+        layout.Invalid { reason } => fail Problem { reason }
+    }
+}
+
+/// Paint only a scene derived from the current revision.
+priv fn draw(state: Page, scene: layout.Scene) -> display.Frame fails { Problem } {
+    assert scene.revision == state.doc.revision
+    try {
+        let image = paint.resources(scene, state.options.width, state.options.height,
+            state.viewport.y, state.media.sources)?
+        if state.media.exhausted { image.truncated = true }
+        assert image.width == state.options.width
+        assert image.height == state.options.height
+        image
+    } catch {
+        display.Invalid { reason } => fail Problem { reason }
+    }
+}
+
+/// Offset changes reuse the current scene and only rebuild visible display commands.
+pub fn frame(mut state: Page) -> display.Frame fails { Problem } {
+    synchronize(mut state)?
+    draw(state, state.viewport.scene)?
+}
+
+/// Reverse paint order selects the topmost visible clipped border box.
+pub fn click(mut state: Page, x: u64, y: u64) -> bool fails { Problem } {
+    if x >= state.options.width || y >= state.options.height { return false }
+    synchronize(mut state)?
+    let target = hit(state.viewport, x, y.saturating_add(state.viewport.y)) ?? return false
+    assert state.doc.nodes[target].connected
+    state.failed = true
+    try {
+        deliver(mut state, target)?
+    } catch {
+        bindings.Rejected { reason } => fail Problem { reason }
+        _ => ?
+    }
+    state.failed = false
+    true
+}
+
+/// Release the scene borrow before handing the winning stable ID to guest callbacks.
+priv fn hit(port: Viewport, x: u64, y: u64) -> Option<u64> {
+    assert port.ids.len() == port.scene.boxes.len()
+    assert y < port.scene.scroll_height
+    for offset in 0..port.ids.len() {
+        let i = port.ids.len() - offset - 1
+        let box = port.scene.boxes[i]
+        if !box.visible || x < box.x || y < box.y { continue }
+        if x - box.x >= box.width || y - box.y >= box.height { continue }
+        return .Some(port.ids[i])
+    }
+    .None
+}
+
+/// A detached title no longer contributes to browser chrome.
+pub fn title(state: Page) -> str {
+    std.utf16.utf16_to_utf8_lossy(bindings.title(state.doc))
+}

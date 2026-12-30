@@ -1,0 +1,120 @@
+/// DOM b86566b9: listener identity excludes once; detached paths end at the local root.
+namespace dom
+
+pub const LISTENER_BYTES_MAX: u64 = 67108864
+pub const LISTENERS_MAX: u64 = LISTENER_BYTES_MAX / 512
+@derive(Eq)
+pub struct Listener {
+    pub event_type: str
+    pub listener_id: u64
+    pub capture: bool = false
+    pub once: bool = false
+}
+
+/// Charge both stored names and reserve space for the callback, registration and indexes.
+pub fn listener_cost(kind: str) -> u64 { 512 + 2 * kind.len() }
+
+/// The scheduler can collect conditional roots before the next registration fails.
+pub fn listener_room(doc: Document) -> u64 { LISTENER_BYTES_MAX - doc.listener_bytes }
+
+/// Snapshot matching IDs before reentry, without cloning event strings.
+pub fn listener_ids(doc: Document, node: u64, kind: str, capture: bool) -> Vec<u64> {
+    let ids: Vec<u64> = []
+    let entries = doc.listeners.get_view(node) ?? return []
+    for entry in entries {
+        if entry.capture == capture && entry.event_type == kind { ids.push(entry.listener_id) }
+    }
+    assert ids.len() <= entries.len()
+    assert ids.len() <= LISTENERS_MAX
+    ids
+}
+
+/// Ignore duplicate registrations even at capacity.
+pub fn add_listener(mut doc: Document, node: u64, entry: Listener) -> bool fails { Invalid } {
+    // Document and Window occupy the two non-arena event target IDs.
+    if !occupied(doc, node) && node != NODES_MAX && node != NODES_MAX + 1 {
+        fail Invalid { reason: "listener target" }
+    }
+    if doc.listeners.get_view(node) is .Some(entries) {
+        for old in entries {
+            if old.event_type == entry.event_type && old.capture == entry.capture
+                && old.listener_id == entry.listener_id { return false }
+        }
+    }
+    let cost = listener_cost(entry.event_type)
+    if cost > listener_room(doc) { fail Invalid { reason: "listener bytes" } }
+    doc.listener_bytes += cost
+    let list = doc.listeners.remove(node) ?? []
+    list.push(entry.clone())
+    doc.listeners.insert(node, list)
+    changed(mut doc, node, .Listener)
+    assert doc.listeners.len() <= LISTENERS_MAX
+    assert doc.nodes.len() <= NODES_MAX
+    true
+}
+
+/// Release exactly one registration, leaving the other phase alone.
+pub fn remove_listener(mut doc: Document, node: u64, kind: str, id: u64, capture: bool) -> bool {
+    let list = doc.listeners.remove(node) ?? return false
+    for i in 0..list.len() {
+        let old = list[i]
+        if old.event_type != kind || old.listener_id != id || old.capture != capture { continue }
+        let removed = list.remove(i) ?? return false
+        assert removed.listener_id == id
+        assert removed.capture == capture
+        doc.listener_bytes -= listener_cost(kind)
+        if !list.is_empty() { doc.listeners.insert(node, list) }
+        changed(mut doc, node, .Listener)
+        return true
+    }
+    doc.listeners.insert(node, list)
+    false
+}
+
+/// Freeze the inclusive ancestor path before any listener can move the target.
+pub fn event_path(doc: Document, target: u64) -> Vec<u64> requires target < doc.nodes.len()
+    ensures { result => result.len() > 0 } {
+    let path: Vec<u64> = []
+    let id = target
+    for _ in 0..doc.nodes.len() {
+        path.push(id)
+        id = doc.nodes[id].parent ?? break
+    }
+    assert doc.nodes[id].parent.is_none()
+    path.reverse()
+    assert path[path.len() - 1] == target
+    path
+}
+
+/// Walk every forest root independently of preorder, rejecting repeated visits and orphans.
+pub fn check_tree_invariants(doc: Document) -> bool {
+    let n = doc.nodes.len()
+    let seen = Vec.filled(n, false)
+    let stack: Vec<u64> = []
+    for i in 0..n {
+        let node = doc.nodes[i]
+        if node.parent.is_some() { continue }
+        if node.prev_sibling.is_some() || node.next_sibling.is_some() { return false }
+        stack.push(i)
+        seen[i] = true
+    }
+    for _ in 0..n {
+        let id = stack.pop() ?? return false
+        let node = doc.nodes[id]
+        let child = node.first_child
+        let prev: Option<u64> = .None
+        // Ends: a repeated sibling fails the seen check.
+        while child is .Some(i) {
+            if i >= n || seen[i] || node.tag == "#text" { return false }
+            let c = doc.nodes[i]
+            if c.parent != .Some(id) || c.prev_sibling != prev { return false }
+            if c.connected != node.connected { return false }
+            seen[i] = true
+            stack.push(i)
+            prev = child
+            child = c.next_sibling
+        }
+        if node.last_child != prev { return false }
+    }
+    stack.is_empty()
+}

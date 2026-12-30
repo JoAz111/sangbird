@@ -1,0 +1,23 @@
+/// A synthetic cmap covering U+0041, and a second one also covering its combining acute.
+namespace fonts
+
+test "clusters choose one covering family and preserve UTF-8 byte offsets" {
+    let data = fixture()
+    std.bytes.store_u32_be_slice(mut data,572,65)
+    std.bytes.store_u32_be_slice(mut data,576,65)
+    let maps: Vec<Coverage> = [coverage(parse(data)?,Choice { id: 1, index: 0 })]
+    std.bytes.store_u32_be_slice(mut data,560,40)
+    std.bytes.store_u32_be_slice(mut data,568,2)
+    std.bytes.store_u32_be_slice(mut data,584,769)
+    std.bytes.store_u32_be_slice(mut data,588,769)
+    std.bytes.store_u32_be_slice(mut data,592,1)
+    maps.push(coverage(parse(data)?,Choice { id: 2, index: 0 }))
+    let result = runs("AÁAΩ",maps)?
+    assert result.len() == 4
+    assert result[0].choice.id == 1
+    assert result[1].choice.id == 2
+    assert result[1].start == 1
+    assert result[1].end == 4
+    assert result[3].missing
+    assert result[3].end == 7
+}

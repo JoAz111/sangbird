@@ -1,0 +1,21 @@
+/// Cra d0fc6914 CommandBarTonesTests.swift measured sRGB targets (MIT, NOTICE.md).
+namespace shell
+
+/// Compare visible channels on the measured 28-grey panel, allowing Cra's eight levels.
+priv fn on_panel(c: Rgba, red: f64, green: f64, blue: f64) {
+    assert c.a == 0.86
+    let actual = [c.r, c.g, c.b]
+    let target = [red, green, blue]
+    for i in 0..3 {
+        let value = (28.0*(1.0-c.a)+255.0*c.a*actual[i]).round()
+        assert (value-target[i]).abs() <= 8.0
+    }
+}
+
+test "Cra gold and default selected command row measured over dark paper" {
+    on_panel(focus_color(Rgba { r: 0.4369, g: 0.3362, b: -0.0802 }, true), 121.0, 104.0, 33.0)
+    let indigo = Rgba { r: 33.0/255.0, g: 42.0/255.0, b: 251.0/255.0 }
+    on_panel(focus_color(indigo, true), 70.0, 77.0, 219.0)
+    on_panel(command_selection(session.Theme { accent_rgb: 0xf8d558, dark: true }),
+        121.0, 104.0, 33.0)
+}

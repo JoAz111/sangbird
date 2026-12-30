@@ -1,0 +1,141 @@
+/// Independent slow oracle: walk lexical parents and scan all declarations on every read.
+namespace syntax
+
+priv fn slow(t: Tree, node: Node) -> u64 {
+    let scope = node.scope.to_u64()
+    for _ in 0..t.scopes.len() {
+        for i in 0..t.bindings.len() {
+            let b = t.bindings[i]
+            if b.scope == scope && b.name == node.name.to_u64() { return i }
+        }
+        scope = t.scopes[scope].parent
+        if scope == NONE { break }
+    }
+    NONE
+}
+
+test "name stacks agree with lexical search" (seed: u64, mut t: std.Tape) {
+    let src = "function f(a){var v;"
+    let depth = t.uint_span(1, 8)
+    let letters: Vec<str> = ["a", "b", "c", "d", "e", "v"]
+    for i in 0..depth {
+        let key = letters[t.pick(5)]
+        if t.bool() { src.push("function g$i(){") } else { src.push("{") }
+        let use_name = letters[t.pick(6)]
+        src.push("$use_name;let $key=$i; $key; ()=>[$use_name, $key, v, missing];")
+    }
+    for _ in 0..depth { src.push("}") }
+    src.push("}")
+    let tree = parse(std.utf16.utf8_to_utf16(src), .Script)?
+    for node in tree.nodes {
+        if node.kind == .Identifier && node.role == .Read {
+            let predicted = slow(tree, node)
+            if predicted == NONE { assert node.binding == NO_ID }
+            else { assert node.binding.to_u64() == predicted }
+            if node.binding == NO_ID { assert node.storage == .Global }
+        }
+    }
+}
+
+priv fn reads(source: str, key: str) -> Vec<Storage> fails { Error } {
+    let t = parse(std.utf16.utf8_to_utf16(source), .Script)?
+    let out: Vec<Storage> = []
+    for n in t.nodes {
+        if n.role == .Read && n.kind == .Identifier && spelling(t, n) == key {
+            out.push(n.storage)
+        }
+    }
+    out
+}
+
+test "hoisting defaults shadowing dynamic barriers and implicit arguments" {
+    assert reads("function f(){x;var x}", "x")? == [.Local]
+    assert reads("function f(a=x){var x; x}", "x")? == [.Global, .Local]
+    assert reads("function f(){let x; {let x; ()=>x} x}", "x")? == [.Captured, .Local]
+    assert reads("function f(){with(obj) {x} x}", "x")? == [.Dynamic, .Global]
+    assert reads("function f(){eval(s);x}", "x")? == [.Dynamic]
+    assert reads("function f(){'use strict';eval(s);x}", "x")? == [.Global]
+    assert reads("function f(){()=>arguments}", "arguments")? == [.Captured]
+    assert reads("(function x(){let x; x})", "x")? == [.Local]
+}
+
+test "only captured loop lexicals require fresh slots" {
+    let s = "for(let i=0;i<5;i++) {()=>i} for(let j=0;j<5;j++){j}"
+    let t = parse(std.utf16.utf8_to_utf16(s), .Script)?
+    let count: u64 = 0
+    for scope in t.scopes {
+        if scope.fresh {
+            assert scope.kind == .Loop
+            count += 1
+        }
+    }
+    assert count == 1
+    assert t.bindings[0].captured
+    assert t.bindings[0].tdz
+    assert !t.bindings[1].captured
+}
+
+test "with lookup retains local fallback and arrow this has an owner" {
+    let src = "function f(x){with(o) x; return ()=>this}"
+    let t = parse(std.utf16.utf8_to_utf16(src), .Script)?
+    assert t.scopes[1].uses_this
+    assert t.bindings[1].storage == .Captured
+    assert reads(src, "x")? == [.Dynamic]
+}
+
+test "sloppy block functions copy into eligible variable scopes" {
+    assert reads("function f(){ {function g(){}} g }", "g")? == [.Local]
+    assert reads("function f(){'use strict';{function g(){}} g}", "g")? == [.Global]
+    assert reads("function f(){ {let g;{function g(){}}} g}", "g")? == [.Global]
+    assert reads("function f(){ {async function g(){}} g}", "g")? == [.Global]
+    assert reads("function f(){if(1) function g(){} g}", "g")? == [.Local]
+}
+
+test "class methods capture the immutable inner class name" {
+    assert reads("class C { m(){return C} } C", "C")? == [.Captured, .Global]
+    assert reads("const x=class C {m(){return C}}; C", "C")? == [.Captured, .Global]
+}
+
+test "arguments uses respect parameters and variable redeclarations" {
+    for src in ["function f(arguments){return arguments}", "function f(){let arguments;arguments}",
+        "function f(){function arguments(){} arguments}",
+        "function f(){ {let arguments;arguments} }"] {
+        let t = parse(std.utf16.utf8_to_utf16(src), .Script)?
+        assert !t.scopes[1].uses_arguments
+    }
+    let v = parse(std.utf16.utf8_to_utf16("function f(){var arguments;return arguments}"), .Script)?
+    assert v.scopes[1].uses_arguments
+    assert v.bindings.len() == 2
+    assert v.bindings[1].role == .Arguments
+}
+
+test "label heads restore across functions and disjoint statements" {
+    assert !rejects("a:b:while(true){continue a} a: {function f(){a:break a;} break a;}")
+    assert rejects("a: {function f(){break a}}")
+    assert rejects("a:b:{continue a}")
+    assert rejects("a: {a:while(1){}}")
+}
+
+test "parameter expressions copy arguments before body execution" {
+    let source = "function f(x=()=>arguments){ var arguments; return arguments }"
+    let t = parse(std.utf16.utf8_to_utf16(source), .Script)?
+    let src = t.scopes[1].arguments_binding
+    let dst = t.scopes[1].arguments_copy
+    assert src != NONE
+    assert dst != NONE
+    assert src != dst
+    assert t.bindings[src].captured
+    assert t.bindings[dst].role == .Var
+    assert reads(source, "arguments")? == [.Captured, .Local]
+}
+
+test "Annex B records copy targets only when unblocked" {
+    for src in ["function f(g){{function g(){}}}", "function f(){let g;{function g(){}}}"] {
+        let t = parse(std.utf16.utf8_to_utf16(src), .Script)?
+        for b in t.bindings { assert b.annex_target == NONE }
+    }
+    let t = parse(std.utf16.utf8_to_utf16("function f(){{function g(){}} return g}"), .Script)?
+    let target = t.bindings[1].annex_target
+    assert target != NONE
+    assert t.bindings[target].role == .Var
+}

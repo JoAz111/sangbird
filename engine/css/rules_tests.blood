@@ -1,0 +1,76 @@
+/// Invalid values must not silently turn into zero-sized boxes.
+namespace css
+
+test "long unknown property and color names recover without affecting adjacent winners" {
+    let input = "div{color:green;border-bottom-left-radius:4px;--very-long-custom-property-name:1;"
+    input.push("color:definitelynotarealcolorname;width:7px}")
+    let rules = parse(input)?
+    assert rules.len() == 1
+    assert rules[0].properties.len() == 2
+    assert rules[0].properties[0].value.rgb == 0x008000
+    assert rules[0].properties[1].value.amount == 7000
+}
+
+test "a later smaller selector stays less specific and lengths are bounded" {
+    let rules = parse("div[a='b'] {width:12px} div{width:0; background-color:#abc}")?
+    assert rules.len() == 2
+    assert rules[0].selector.rank > rules[1].selector.rank
+    assert rules[1].properties.len() == 2
+    assert rules[1].properties[1].value.rgb == 0xaabbcc
+}
+
+test "escaped strings, comments and nested at-rules preserve token boundaries" {
+    let source = "@keyframes x{from{color:red}to{color:black}}"
+    source.push("[data-name='\\41 BC']{w\\69 dth:/**/+.5e2px;--x:f([;]);height:0}")
+    let rules = parse(source)?
+    assert rules.len() == 1
+    assert rules[0].selector.chain[0].tests[0].value == "ABC"
+    assert rules[0].properties.len() == 2
+    assert rules[0].properties[0].value.amount == 50000
+}
+
+test "declaration validity is atomic and priorities belong to individual longhands" {
+    let rules = parse("div{margin:1px auto 3px!important;padding:1px -1px;border:2px solid red}")?
+    let values = rules[0].properties
+    assert values.len() == 16
+    assert values[3].important
+    assert values[3].value.unit == "auto"
+    assert !values[4].important
+    assert values[6].value.rgb == 0xff0000
+}
+
+test "named, hexadecimal and functional colors preserve alpha" {
+    let source = "a{color:#abcd;color:#11223344;color:rgb(100% 0% 0% / 50%);"
+    source.push("color:rgba(1,2,3,.25);color:hsl(120,100%,50%);color:rebeccapurple}")
+    let rules = parse(source)?
+    let declarations = rules[0].properties
+    assert declarations.len() == 6
+    assert declarations[0].value.alpha == 221
+    assert declarations[1].value.rgb == 0x112233
+    assert declarations[2].value.alpha == 128
+    assert declarations[3].value.rgb == 0x010203
+    assert declarations[3].value.alpha == 64
+    assert declarations[4].value.rgb == 0x00ff00
+    assert declarations[5].value.rgb == 0x663399
+}
+
+test "nesting, bytes and rule count fail closed even for unsupported rules" {
+    let nested = "@media "
+    for _ in 0..65 { nested.push("(") }
+    assert (try parse(nested)) is .Err(Invalid { .. })
+    let many = ""
+    for _ in 0..RULES_MAX + 1 { many.push("*{}") }
+    assert (try parse(many)) is .Err(Invalid { .. })
+    let large = ""
+    for _ in 0..65537 { large.push("0123456789abcdef") }
+    assert (try parse(large)) is .Err(Invalid { .. })
+}
+
+test "syntax recovery retains surrounding declarations and rules" {
+    let source = "@charset 'utf-8';@media all{a{width:0}} bad:,d\\69 v{z:x;width:1em;"
+    source.push("width:\u{b}5px;height:2e1px}/*")
+    let rules = parse(source)?
+    assert rules.len() == 1
+    assert rules[0].properties.len() == 2
+    assert rules[0].properties[1].value.amount == 20000
+}

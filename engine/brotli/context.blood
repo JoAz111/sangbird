@@ -1,0 +1,107 @@
+/// RFC 7932 §§6–7. Block switching and literal/distance context maps.
+namespace web_brotli
+
+priv struct Group {
+    types: u64 = 1
+    current: u64 = 0
+    previous: u64 = 1
+    left: u64 = 16777216
+    type_code: Code = Code {}
+    len_code: Code = Code {}
+    map: Vec<u8> = []
+    count: u64 = 0
+    trees: Vec<Code> = []
+}
+
+/// Number of block types or context trees, in 1..=256.
+priv fn types(src: [u8], mut pos: u64) -> u64 fails { Error } {
+    if bits(src, mut pos, 1)? == 0 { return 1 }
+    let width = bits(src, mut pos, 3)?
+    assert width <= 7
+    assert pos >= 4
+    if width == 0 { return 2 }
+    (1u64 << width) + 1 + bits(src, mut pos, width)?
+}
+
+/// Decode a positive run of symbols belonging to a single block type.
+priv fn run(src: [u8], mut pos: u64, c: Code) -> u64 fails { Error } {
+    let id = symbol(src, mut pos, c)?
+    assert id < BLOCK_OFF.len
+    assert BLOCK_EXTRA[id] <= 24
+    BLOCK_OFF[id].to_u64() + bits(src, mut pos, BLOCK_EXTRA[id].to_u64())?
+}
+
+/// Single-type groups cannot switch; a multi-type group has two switching trees.
+priv fn group(src: [u8], mut pos: u64) -> Group fails { Error } {
+    let g = Group { types: types(src, mut pos)? }
+    assert g.types > 0
+    assert g.types <= 256
+    if g.types > 1 {
+        g.type_code = tree(src, mut pos, g.types + 2)?
+        g.len_code = tree(src, mut pos, 26)?
+        g.left = run(src, mut pos, g.len_code)?
+    }
+    g
+}
+
+/// Commit a switch separately so a short following symbol cannot apply it twice.
+priv fn switch_type(src: [u8], mut pos: u64, mut g: Group) fails { Error } {
+    if g.types < 2 { fail .Invalid }
+    assert g.current < g.types
+    assert g.previous < g.types
+    let id = symbol(src, mut pos, g.type_code)?
+    let len = run(src, mut pos, g.len_code)?
+    let next = if id == 0 { g.previous } else if id == 1 { (g.current+1)%g.types }
+        else { id-2 }
+    g.previous = g.current
+    g.current = next
+    g.left = len
+}
+
+/// Decode exactly `size` selectors and optionally reverse move-to-front coding.
+priv fn context_map(src: [u8], mut pos: u64, size: u64, count: u64)
+    -> Vec<u8> fails { Error } {
+    let map = Vec.filled<u8>(size, 0)
+    assert size <= 16384
+    assert count <= 256
+    assert count > 0
+    if count == 1 { return map }
+    let rle = if bits(src, mut pos, 1)? == 0 { 0 } else { bits(src, mut pos, 4)? + 1 }
+    let code = tree(src, mut pos, count + rle)?
+    let at: u64 = 0
+    for _ in 0..size {
+        if at == size { break }
+        let value = symbol(src, mut pos, code)?
+        if value > 0 && value <= rle {
+            at += (1u64 << value) + bits(src, mut pos, value)?
+            if at > size { fail .Invalid }
+        } else {
+            map[at] = value.saturating_sub(rle).to_u8()
+            at += 1
+        }
+    }
+    if bits(src, mut pos, 1)? == 1 {
+        let order = [0u8; 256]
+        for i in 0..256 { order[i] = i.to_u8() }
+        for i in 0..size {
+            let index = map[i].to_u64()
+            map[i] = order[index]
+            for j in 0..index { order[index-j] = order[index-j-1] }
+            order[0] = map[i]
+        }
+    }
+    map
+}
+
+/// A literal's two preceding bytes are zero before the beginning of the stream.
+priv fn context(mode: u8, a: u8, b: u8) -> u64 {
+    assert mode < 4
+    assert LUT2[a] < 8
+    assert LUT2[b] < 8
+    match mode {
+        0 => (a & 63).to_u64()
+        1 => (a >> 2).to_u64()
+        2 => (LUT0[a] | LUT1[b]).to_u64()
+        _ => (LUT2[a] * 8 + LUT2[b]).to_u64()
+    }
+}

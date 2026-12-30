@@ -1,0 +1,122 @@
+/// RFC 7541 Appendix B, each code prefixed with a sentinel 1 to preserve leading zeroes.
+namespace network
+
+priv const CODES: [u32; 257] = [
+    16376, 16777176, 536870882, 536870883, 536870884, 536870885, 536870886, 536870887,
+    536870888, 33554410, 2147483644, 536870889, 536870890, 2147483645, 536870891, 536870892,
+    536870893, 536870894, 536870895, 536870896, 536870897, 536870898, 2147483646, 536870899,
+    536870900, 536870901, 536870902, 536870903, 536870904, 536870905, 536870906, 536870907,
+    84, 2040, 2041, 8186, 16377, 85, 504, 4090, 2042, 2043, 505, 4091, 506, 86, 87, 88,
+    32, 33, 34, 89, 90, 91, 92, 93, 94, 95, 220, 507, 65532, 96, 8187, 2044,
+    16378, 97, 221, 222, 223, 224, 225, 226, 227, 228, 229, 230, 231, 232, 233, 234,
+    235, 236, 237, 238, 239, 240, 241, 242, 508, 243, 509, 16379, 1048560, 16380, 32764, 98,
+    65533, 35, 99, 36, 100, 37, 101, 102, 103, 38, 244, 245, 104, 105, 106, 39,
+    107, 246, 108, 40, 41, 109, 247, 248, 249, 250, 251, 65534, 4092, 32765, 16381, 536870908,
+    2097126, 8388562, 2097127, 2097128, 8388563, 8388564, 8388565, 16777177,
+    8388566, 16777178, 16777179, 16777180, 16777181, 16777182, 33554411, 16777183,
+    33554412, 33554413, 8388567, 16777184, 33554414, 16777185, 16777186, 16777187,
+    16777188, 4194268, 8388568, 16777189, 8388569, 16777190, 16777191, 33554415,
+    8388570, 4194269, 2097129, 8388571, 8388572, 16777192, 16777193, 4194270,
+    16777194, 8388573, 8388574, 33554416, 4194271, 8388575, 16777195, 16777196,
+    4194272, 4194273, 8388576, 4194274, 16777197, 8388577, 16777198, 16777199,
+    2097130, 8388578, 8388579, 8388580, 16777200, 8388581, 8388582, 16777201,
+    134217696, 134217697, 2097131, 1048561, 8388583, 16777202, 8388584, 67108844,
+    134217698, 134217699, 134217700, 268435422, 268435423, 134217701, 33554417, 67108845,
+    1048562, 4194275, 134217702, 268435424, 268435425, 134217703, 268435426, 33554418,
+    4194276, 4194277, 134217704, 134217705, 536870909, 268435427, 268435428, 268435429,
+    2097132, 33554419, 2097133, 4194278, 8388585, 4194279, 4194280, 16777203,
+    8388586, 8388587, 67108846, 67108847, 33554420, 33554421, 134217706, 16777204,
+    134217707, 268435430, 134217708, 134217709, 268435431, 268435432, 268435433, 268435434,
+    268435435, 536870910, 268435436, 268435437, 268435438, 268435439, 268435440, 134217710,
+    2147483647,
+]
+
+/// A full binary tree with 257 leaves has 256 internal nodes. Leaves start at 256.
+priv fn build_tree() -> [u64; 512] {
+    let edges = [0u64; 512]
+    let next: u64 = 1
+    for symbol in 0..257 {
+        let code = CODES[symbol].to_u64()
+        let node: u64 = 0
+        let started = false
+        for i in 0..31 {
+            let bit = (code >> (30 - i)) & 1
+            if !started {
+                started = bit == 1
+                continue
+            }
+            let edge = node * 2 + bit
+            if i == 30 { edges[edge] = 256 + symbol }
+            else if edges[edge] == 0 {
+                edges[edge] = next
+                next += 1
+            }
+            node = edges[edge]
+        }
+    }
+    edges
+}
+
+priv const TREE: [u64; 512] = build_tree()
+
+/// Resolve up to eight leading bits in one lookup. Long codes continue from the saved node.
+priv fn prefixes() -> [u64; 256] {
+    let entries = [0u64; 256]
+    for i in 0..256 {
+        let node: u64 = 0
+        for j in 0..8 {
+            node = TREE[node*2+((i>>(7-j))&1)]
+            if node >= 256 {
+                entries[i] = (node<<4) | (j+1)
+                break
+            }
+        }
+        if node < 256 { entries[i] = (node<<4) | 8 }
+    }
+    entries
+}
+
+priv const PREFIX: [u64; 256] = prefixes()
+
+/// RFC 7541 §5.2 rejects explicit EOS and padding beyond seven one bits.
+priv fn huffman(src: [u8]) -> str fails { Failure } {
+    let bytes: Vec<u8> = []
+    let node: u64 = 0
+    let word: u64 = 0
+    let count: u64 = 0
+    let depth: u64 = 0
+    for b in src {
+        word = (word << 8) | b.to_u64()
+        count += 8
+        // Consume prefixes while at least one full octet is available for lookahead.
+        for _ in 0..15 {
+            if count < 8 { break }
+            if node == 0 {
+                let entry = PREFIX[(word >> (count-8)) & 255]
+                count -= entry & 15
+                depth = entry & 15
+                node = entry >> 4
+            } else {
+                count -= 1
+                node = TREE[node*2+((word>>count)&1)]
+                depth += 1
+            }
+            if node == 512 { fail .Invalid }
+            if node < 256 { continue }
+            bytes.push((node-256).to_u8())
+            node = 0
+            depth = 0
+        }
+    }
+    for i in 0..count {
+        node = TREE[node*2+((word>>(count-1-i))&1)]
+        depth += 1
+        if node == 512 { fail .Invalid }
+        if node < 256 { continue }
+        bytes.push((node-256).to_u8())
+        node = 0
+        depth = 0
+    }
+    if depth > 7 || (word & ((1u64 << depth)-1)) != (1u64 << depth)-1 { fail .Invalid }
+    isomorphic(bytes)
+}

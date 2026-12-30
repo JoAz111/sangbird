@@ -1,0 +1,59 @@
+/// One local document owns its request namespace and at most one active file read.
+namespace resources
+
+pub const REQUESTS_MAX: u64 = 1024
+pub const BODY_BYTES_MAX: u64 = 4 << 20
+pub const DOCUMENT_BYTES_MAX: u64 = 32 << 20
+@derive(Copy, Eq)
+pub enum Destination { Script, Style, Image }
+pub struct Demand {
+    pub slot: u64
+    pub reference: str
+    pub kind: Destination
+}
+pub struct Asset { pub url: str, pub bytes: std.bytes.Bytes }
+
+/// The browser supplies the checked URL; a slot is unique only within this document.
+pub fn local_request(slot: u64, url: address.Address) -> Option<ResourceRequest> {
+    if slot >= REQUESTS_MAX || url.scheme() != "file" { return .None }
+    let id = identity.RequestId.from_raw(slot + 1) ?? return .None
+    assert id.raw() <= REQUESTS_MAX
+    assert id.raw() != 0
+    .Some(ResourceRequest { id, url: url.clone(), method: .Get, headers: [] })
+}
+
+/// Reserve the worst-case read before crossing the host boundary.
+pub fn begin_read(remaining: u64) -> Option<StreamBudget> {
+    let bytes = std.num.min(remaining, BODY_BYTES_MAX)
+    let stream = StreamBudget.new(bytes, 1, bytes)
+    if !headers(mut stream) || !reserve(mut stream, bytes) { return .None }
+    assert stream.credit_bytes == 0
+    assert stream.in_flight == 1
+    .Some(move stream)
+}
+
+/// Settle success or cancellation after the producer stops. Oversized replies are discarded.
+pub fn end_read(mut stream: StreamBudget, received: Option<u64>) -> bool {
+    if stream.in_flight != 1 { return false }
+    let accepted = false
+    if received is .Some(n) { accepted = account(mut stream, n, n, n) }
+    let status: StreamState = if accepted { .Done } else { .Canceled }
+    let _ = finish(mut stream, status)
+    let reserved = stream.retained_bytes
+    let _ = stopped(mut stream)
+    let _ = release(mut stream, reserved)
+    assert can_free(stream)
+    assert stream.credit_bytes == stream.capacity
+    accepted
+}
+
+test "canceled and oversized local replies both settle their producer exactly once" {
+    let sizes: Vec<Option<u64>> = [.None, .Some(4), .Some(3)]
+    for size in sizes {
+        let stream = begin_read(3) ?? fail std.Malformed { at: 0 }
+        assert end_read(mut stream, size) == (size == .Some(3))
+        assert !end_read(mut stream, size)
+        assert can_free(stream)
+    }
+    assert begin_read(0).is_none()
+}

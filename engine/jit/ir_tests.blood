@@ -1,0 +1,32 @@
+/// Invalid programs are declined before emission, even in unreachable blocks.
+namespace jit
+
+test "shape slot type and branch errors fail closed" {
+    assert compile(Arm64.Darwin, []).is_none()
+    assert compile(Arm64.Darwin, [Op { kind: .Const }]).is_none()
+    for bad in [
+        Op { kind: .Add, a: 4 }, Op { kind: .Less, imm: 2 },
+        Op { kind: .SelfCall, d: 4 }, Op { kind: .Jump, imm: std.u64.MAX },
+        Op { kind: .Return, a: 4 }, Op { kind: .Div }, Op { kind: .Const, d: 8 },
+    ] {
+        let ops = [bad, Op { kind: .Return }]
+        assert compile(Arm64.Darwin, ops).is_none()
+        assert interpret(ops, 1, 2).is_none()
+    }
+    let full: Vec<Op> = []
+    for _ in 0..4095 { full.push(Op { kind: .Const, imm: std.u64.MAX }) }
+    full.push(Op { kind: .Return })
+    assert compile(Arm64.Darwin, full).is_some()
+    full.push(Op { kind: .Return })
+    assert compile(Arm64.Darwin, full).is_none()
+}
+
+test "branch validation agrees with the allowed interval" (seed: u64, mut t: std.Tape) {
+    let n = t.uint_span(2, 64)
+    let target = t.pick(2 * n)
+    let ops: Vec<Op> = [Op { kind: .Jump, imm: target }]
+    for _ in 1..n { ops.push(Op { kind: .Return }) }
+    assert compile(Arm64.Darwin, ops).is_some() == (target < n)
+    if target == 0 { assert interpret(ops, seed, 3) == .Some((1, 0)) }
+    if target > 0 && target < n { assert interpret(ops, seed, 3) == .Some((0, seed)) }
+}

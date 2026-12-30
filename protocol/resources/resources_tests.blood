@@ -1,0 +1,78 @@
+/// A terminal reply bypasses the full queue without forgiving outstanding work.
+namespace resources
+
+test "cancel survives exhausted credit and waits for disposal and stop" {
+    let b = StreamBudget.new(5, 1, 10)
+    assert headers(mut b)
+    assert reserve(mut b, 5)
+    assert !reserve(mut b, 1)
+    assert finish(mut b, .Canceled)
+    assert !finish(mut b, .Done)
+    assert release(mut b, 5)
+    assert !can_free(b)
+    assert stopped(mut b)
+    assert can_free(b)
+}
+
+test "header injection and non-token names never reach transport" {
+    for name in ["", "a b", ":authority", "a\nb", "a\tb", "a/b"] {
+        assert Header.new(name, "ok").is_none()
+    }
+    for value in ["one\r\ntwo", "one\ntwo", "\r", "a\x00b"] {
+        assert Header.new("X-Test", value).is_none()
+    }
+    let field = Header.new("Content-Type", "text/html") ?? fail std.Malformed { at: 0 }
+    assert field.parts().1 == "text/html"
+    assert valid_headers([field])
+}
+
+test "stage limits and item credit reject atomically" {
+    let b = StreamBudget.new(100, 1, 8)
+    assert !reserve(mut b, 1)
+    assert headers(mut b)
+    assert !headers(mut b)
+    assert reserve(mut b, 10)
+    assert !reserve(mut b, 1)
+    assert b.credit_bytes == 90
+    assert account(mut b, 1, 5, 8)
+    assert !account(mut b, 1, 2, 1)
+    assert !account(mut b, std.u64.MAX, 0, 0)
+    assert b.compressed_bytes == 1
+    assert b.decompressed_bytes == 5
+    assert b.decoded_bytes == 8
+    assert !release(mut b, 9)
+    assert stopped(mut b)
+    assert !stopped(mut b)
+    assert finish(mut b, .Done)
+    assert !can_free(b)
+    assert release(mut b, 10)
+    assert !release(mut b, 10)
+    assert can_free(b)
+}
+
+test "zero capacity accepts failure before headers" {
+    let b = StreamBudget.new(0, 0, 0)
+    assert !finish(mut b, .Done)
+    assert finish(mut b, .Failed)
+    assert !headers(mut b)
+    assert !finish(mut b, .Canceled)
+    assert can_free(b)
+}
+
+test "reservation conservation" (seed: u64, mut t: std.Tape) {
+    let b = StreamBudget.new(seed % 64 + 1, 4, 128)
+    assert headers(mut b)
+    for _ in 0..32 {
+        let size = t.pick(12) + 1
+        let credit = b.credit_bytes
+        if t.pick(2) == 0 {
+            let ok = reserve(mut b, size)
+            if ok { assert stopped(mut b) }
+            assert b.credit_bytes == (if ok { credit - size } else { credit })
+        } else {
+            let ok = release(mut b, size)
+            assert b.credit_bytes == (if ok { credit + size } else { credit })
+        }
+        assert balanced(b)
+    }
+}

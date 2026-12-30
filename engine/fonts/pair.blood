@@ -1,0 +1,143 @@
+/// OpenType 1.9.1 kern format 0 and GPOS PairPos 1/2, first glyph XAdvance.
+namespace fonts
+
+/// Lower bound on big-endian keys shared by sorted glyph, range and pair records.
+priv fn find(data: [u8], at: u64, n: u64, stride: u64, key: u64, wide: bool) -> u64
+    fails { Invalid } {
+    let lo = 0u64
+    let hi = n
+    // Ends: each comparison removes at least half the remaining candidate records.
+    while lo < hi {
+        let mid = (lo+hi)/2
+        let p = at+mid*stride
+        let v = if wide { long(data,p)? } else { word(data,p)? }
+        if v < key { lo = mid+1 } else { hi = mid }
+    }
+    assert lo == hi
+    assert lo <= n
+    lo
+}
+
+priv fn legacy(data: [u8], a: u64, b: u64) -> i64 fails { Invalid } {
+    if data.len == 0 || word(data,0)? != 0 { return 0 }
+    let n = word(data,2)?
+    if n > 32 { fail Invalid {} }
+    let pos = 4u64
+    let value = 0i64
+    for _ in 0..n {
+        let size = word(data,pos+2)?
+        let flags = word(data,pos+4)?
+        if size < 6 || pos+size > data.len { fail Invalid {} }
+        if flags == 1 || flags == 9 {
+            let count = word(data,pos+6)?
+            if 14+6*count > size { fail Invalid {} }
+            let key = a*65536+b
+            let first = pos+14
+            let i = find(data,first,count,6,key,true)?
+            if i < count && long(data,first+i*6)? == key {
+                if flags == 9 { value = 0 }
+                value += signed(data,first+i*6+4)?
+            }
+        }
+        pos += size
+    }
+    assert value >= -1048576
+    assert value <= 1048576
+    value
+}
+
+priv fn index_of(d: [u8], at: u64, id: u64, classes: bool) -> Option<u64> fails { Invalid } {
+    let kind = word(d,at)?
+    let n = word(d,at+2)?
+    if kind == 1 {
+        if classes {
+            if id < n || id >= n+word(d,at+4)? { return .None }
+            return .Some(word(d,at+6+2*(id-n))?)
+        }
+        let i = find(d,at+4,n,2,id,false)?
+        if i == n || word(d,at+4+2*i)? != id { return .None }
+        return .Some(i)
+    }
+    if kind != 2 { fail Invalid {} }
+    let i = find(d,at+6,n,6,id,false)?
+    if i == n { return .None }
+    let p = at+4+6*i
+    let start = word(d,p)?
+    if start > id { return .None }
+    let base = word(d,p+4)?
+    assert i < n
+    assert start <= id
+    if classes { .Some(base) } else { .Some(base+id-start) }
+}
+
+priv fn pair(d: [u8], p: u64, a: u64, b: u64) -> Option<i64> fails { Invalid } {
+    let kind = word(d,p)?
+    if word(d,p+4)? != 4 || word(d,p+6)? != 0 { return .None }
+    let cov = p+word(d,p+2)?
+    let idx = index_of(d,cov,a,false)? ?? return .None
+    if kind == 1 {
+        if idx >= word(d,p+8)? { fail Invalid {} }
+        let set = p+word(d,p+10+2*idx)?
+        let count = word(d,set)?
+        let k = find(d,set+2,count,4,b,false)?
+        if k == count || word(d,set+2+4*k)? != b { return .None }
+        return .Some(signed(d,set+4+4*k)?)
+    }
+    if kind != 2 { return .None }
+    let row = index_of(d,p+word(d,p+8)?,a,true)? ?? 0
+    let col = index_of(d,p+word(d,p+10)?,b,true)? ?? 0
+    let rows = word(d,p+12)?
+    let cols = word(d,p+14)?
+    if row >= rows || col >= cols { fail Invalid {} }
+    assert row*cols+col < rows*cols
+    assert rows*cols <= 4294836225
+    .Some(signed(d,p+16+2*(row*cols+col))?)
+}
+
+priv fn positioning(d: [u8], a: u64, b: u64) -> Option<i64> fails { Invalid } {
+    if d.len == 0 || word(d,0)? != 1 { return .None }
+    let features = word(d,6)?
+    let list = word(d,8)?
+    let count = word(d,features)?
+    if count > 256 { fail Invalid {} }
+    for i in 0..count {
+        let rec = features+2+6*i
+        if long(d,rec)? != 0x6b65726e { continue }
+        let feature = features+word(d,rec+4)?
+        let n = word(d,feature+2)?
+        if n > 32 { fail Invalid {} }
+        let sum = 0i64
+        let budget = 64u64
+        for j in 0..n {
+            let id = word(d,feature+4+2*j)?
+            if id >= word(d,list)? { fail Invalid {} }
+            let lookup = list+word(d,list+2+2*id)?
+            if word(d,lookup)? != 2 { continue }
+            let m = word(d,lookup+4)?
+            if m > budget { fail Invalid {} }
+            budget -= m
+            for k in 0..m {
+                let sub = lookup+word(d,lookup+6+2*k)?
+                if pair(d,sub,a,b)? is .Some(value) {
+                    sum += value
+                    break
+                }
+            }
+        }
+        assert sum >= -1048576
+        assert sum <= 1048576
+        return .Some(sum)
+    }
+    .None
+}
+
+/// A malformed optional positioning table cannot prevent reading the text.
+pub fn kerning(face: Face, a: u64, b: u64) -> i64 {
+    if a >= face.advances.len() || b >= face.advances.len() { return 0 }
+    assert a < 65535
+    assert b < 65535
+    try {
+        if positioning(face.gpos,a,b)? is .Some(value) { return value }
+        legacy(face.kern,a,b)?
+    } catch { Invalid {} => 0i64 }
+}

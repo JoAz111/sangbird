@@ -1,0 +1,265 @@
+/// A parser-blocking script and its FIFO checkpoint finish before the next input byte.
+namespace page
+
+priv const JOBS_MAX: u64 = 1024
+priv const TRACE_BYTES_MAX: u64 = 131072
+
+/// Keep control bytes, unpaired surrogates and quotes out of terminal output.
+priv fn escaped(units: Vec<u16>) -> str {
+    let text = ""
+    for u in units {
+        if u >= 32 && u <= 126 && u != 34 && u != 92 {
+            text.push_byte(u.to_u8())
+        } else {
+            text.push("\\u")
+            std.text.push_hex_u64(mut text, u.to_u64(), 4)
+        }
+    }
+    assert text.len() >= units.len()
+    assert text.len() <= 6 * units.len()
+    text
+}
+
+/// Stable labels make insertions and writes comparable across replays.
+priv fn label(doc: dom.Document, node: u64) -> str {
+    assert node < doc.nodes.len()
+    let tag = doc.nodes[node].tag
+    assert tag != "#text"
+    if dom.attribute(doc, node, "id") is .Some(id) { return "$tag#${escaped(id)}" }
+    "$tag[$node]"
+}
+
+/// Diagnostics stop at their byte limit; they never decide whether a page renders.
+priv fn record(mut state: Page, line: str) {
+    assert state.trace.len() <= TRACE_BYTES_MAX
+    if state.muted || line.len() >= TRACE_BYTES_MAX - state.trace.len() {
+        state.muted = true
+        return
+    }
+    state.trace.push(line)
+    state.trace.push("\n")
+    assert state.trace.len() <= TRACE_BYTES_MAX
+}
+
+/// A dispatch has no answer yet: its call stays pending until the last listener returns.
+priv fn answer(mut state: Page, call: js.Call) -> Option<js.Value> fails {
+    Problem, bindings.Rejected, dom.Invalid, js.Fault
+} {
+    let value = js.Value.Undefined
+    if call.receiver is .Host { id: 0 } && call.kind is .Method && call.name == "write" {
+        write_input(mut state, call.args)?
+        return .Some(.Undefined)
+    }
+    let reply = bindings.handle(mut state.platform, mut state.doc, mut state.vm, call)?
+    match reply {
+        .Result { value: found } => { value = found.clone() }
+        .Mutation { node, name } => {
+            assert node < state.doc.nodes.len()
+            let target = label(state.doc, node)
+            let units = dom.attribute(state.doc, node, name) ?? fail Problem { reason: "write" }
+            record(mut state, "set $target $name=\"${escaped(units)}\"")
+        }
+        .Enqueue { job } => {
+            if state.queued == JOBS_MAX { fail Problem { reason: "microtask count" } }
+            state.jobs.push(job.clone())
+            state.queued += 1
+            assert state.jobs.len() <= state.queued
+        }
+        .Timer { job, delay, repeat, argument } => {
+            let id = schedule(mut state, job, delay, repeat, argument)?
+            value = .Number { value: id.to_f64() }
+        }
+        .Animation { job } => {
+            value = .Number { value: request_frame(mut state, job)?.to_f64() }
+        }
+        .Cancel { id, animation } => cancel(mut state, id, animation)
+        .Query { selector, all, root, mode } => {
+            value = query(mut state, selector, all, root, mode)?
+        }
+        .Markup { node, outer, input, position } => {
+            value = markup(mut state, node, outer, input, position)?
+        }
+        .Dispatch { target, event } => {
+            begin_dispatch(mut state, target, event)?
+            return .None
+        }
+        .Log { text } => record(mut state, "console ${escaped(text)}")
+    }
+    if call.kind is .Set { result } { value = result.clone() }
+    .Some(value)
+}
+
+/// Mark a whole detached tree: parents, siblings and children are all observable.
+priv fn mark_tree(doc: dom.Document, mut live: Vec<bool>, node: u64) {
+    assert live.len() == doc.nodes.len()
+    if live[node] { return }
+    let path = dom.event_path(doc, node)
+    let stack: Vec<u64> = [path[0]]
+    for _ in 0..live.len() {
+        let id = stack.pop() ?? break
+        live[id] = true
+        if !doc.contents.is_empty() {
+            if doc.contents.lookup(id) is .Some(root) { stack.push(root) }
+        }
+        let child = doc.nodes[id].first_child
+        // Ends: the sibling list visits each child once.
+        while child is .Some(c) {
+            stack.push(c)
+            child = doc.nodes[c].next_sibling
+        }
+    }
+    assert stack.is_empty()
+    assert live[node]
+}
+
+/// A connected template retains its disconnected contents, including nested templates.
+priv fn connected_trees(doc: dom.Document) -> Vec<bool> {
+    let live: Vec<bool> = []
+    for node in doc.nodes { live.push(node.connected) }
+    assert doc.nodes.len() == live.len()
+    for id in doc.contents.keys_view() {
+        if !live[id] { continue }
+        let root = doc.contents.lookup(id) ?? continue
+        assert doc.nodes[root].tag == "#fragment"
+        mark_tree(doc, mut live, root)
+    }
+    live
+}
+
+/// Detached listeners are conditional roots. A wrapper discovered via a closure can
+/// expose another tree, so postpone sweeping until neither heap discovers another root.
+priv fn collect(mut state: Page) fails { bindings.Rejected } {
+    assert state.platform.callbacks.len() == state.platform.positions.len()
+    assert state.first_job <= state.jobs.len()
+    let roots = state.jobs.slice(state.first_job, state.jobs.len())
+    for timer in state.timers.values_view() {
+        roots.push(timer.job.clone())
+        if timer.argument is .Some(value) { roots.push(value.clone()) }
+    }
+    for job in state.frames.values_view() { roots.push(job.clone()) }
+    let count = state.platform.callbacks.len()
+    let retained = Vec.filled(count, false)
+    let live = connected_trees(state.doc)
+    if !state.loaded {
+        for id in web_html.roots(state.parser) { mark_tree(state.doc, mut live, id) }
+    }
+    if state.navigation is .Some(request) { mark_tree(state.doc, mut live, request.source) }
+    for dispatch in state.dispatches {
+        for id in dispatch.path {
+            if id < bindings.DOCUMENT { mark_tree(state.doc, mut live, id) }
+        }
+    }
+    let owners = js.property_hosts(state.vm)
+    let preserved = Vec.filled(owners.len(), false)
+    for _ in 0..count + owners.len() + 1 {
+        let changed = false
+        for i in 0..owners.len() {
+            if preserved[i] { continue }
+            let id = owners[i]
+            if id != 0 {
+                let node = bindings.owner(state.doc, id) ?? continue
+                if !live[node] { continue }
+            }
+            roots.push(.Host { id })
+            preserved[i] = true
+        }
+        for i in 0..count {
+            if retained[i] { continue }
+            let c = state.platform.callbacks[i]
+            if c.node < bindings.DOCUMENT && !live[c.node] { continue }
+            roots.push(c.job.clone())
+            retained[i] = true
+        }
+        for id in js.host_roots(state.vm, roots) {
+            if id == 0 { continue }
+            let node: u64 = 0
+            if id >= bindings.EVENT_BASE {
+                let event = state.platform.events[id - bindings.EVENT_BASE]
+                node = event.target ?? continue
+            } else { node = bindings.owner(state.doc, id) ?? continue }
+            if node >= bindings.DOCUMENT || live[node] { continue }
+            mark_tree(state.doc, mut live, node)
+            changed = true
+        }
+        if !changed { break }
+    }
+    for offset in 0..count {
+        let i = count - offset - 1
+        if !retained[i] { bindings.forget(mut state.platform, mut state.doc, i)? }
+    }
+    assert roots.len() <= JOBS_MAX + dom.LISTENERS_MAX + 3 * TIMERS_MAX + owners.len()
+    let used = Vec.filled(state.platform.events.len(), false)
+    for dispatch in state.dispatches { used[dispatch.event] = true }
+    for id in js.host_roots(state.vm, roots) {
+        if id >= bindings.EVENT_BASE { used[id - bindings.EVENT_BASE] = true }
+    }
+    bindings.reclaim(mut state.platform, used)
+    dom.sweep(mut state.doc, live)
+    let _ = js.collect(mut state.vm, roots)
+}
+
+/// Resume the same JS continuation across host operations and yields. When stress testing,
+/// trace the live environments after every instruction, including the host's retained jobs.
+priv fn turn(mut state: Page) fails { Problem, bindings.Rejected, js.Fault } {
+    let slice: u64 = if state.options.stress { 1 } else { 256 }
+    assert slice > 0
+    // Ends: each run spends at least one of the realm's finite instruction credits.
+    while true {
+        match js.run(mut state.vm, slice)? {
+            .Yield => {}
+            .Request { call } => host(mut state, call)?
+            .Done => break
+        }
+        if js.suspended(state.vm) {
+            assert !state.dispatches.is_empty()
+            if !advance(mut state)? {
+                let success = end_dispatch(mut state)?
+                js.resume(mut state.vm, .Boolean { value: success })?
+            }
+        }
+        if js.idle(state.vm) { break }
+        if state.options.stress || js.pressed(state.vm) || dom.pressed(state.doc) {
+            collect(mut state)?
+        }
+    }
+    for text in js.take_reports(mut state.vm) { complain(mut state, "uncaught $text") }
+    assert state.jobs.len() <= JOBS_MAX
+    let pending = state.jobs.len() - state.first_job
+    record(mut state, "return pending=$pending")
+}
+
+/// Dequeue before invoking. Cleanup during an active drain must never start another drain.
+priv fn checkpoint(mut state: Page) fails { Problem, bindings.Rejected } {
+    if state.draining { return }
+    assert state.first_job == 0
+    state.draining = true
+    for _ in 0..JOBS_MAX {
+        if state.first_job == state.jobs.len() { break }
+        let job = state.jobs[state.first_job].clone()
+        state.first_job += 1
+        invoke(mut state, job)?
+    }
+    assert state.first_job == state.jobs.len()
+    assert state.queued <= JOBS_MAX
+    state.jobs.clear()
+    state.first_job = 0
+    state.queued = 0
+    state.draining = false
+    collect(mut state)?
+}
+
+/// The pre-script checkpoint is empty for this inline-only host. Cleanup drains new work.
+priv fn execute(mut state: Page, source: str) fails { Problem, bindings.Rejected } {
+    assert !state.draining
+    checkpoint(mut state)?
+    record(mut state, "script")
+    try {
+        js.start(mut state.vm, source)?
+        turn(mut state)?
+    } catch {
+        js.Fault { reason, .. } => recover(mut state, reason, 0)?
+        _ => ?
+    }
+    checkpoint(mut state)?
+    assert state.jobs.is_empty()
+}

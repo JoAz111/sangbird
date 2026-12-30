@@ -1,0 +1,12 @@
+/// Parent-side process supervision.
+Package {
+    name: "renderers"
+    version: "0.0.1"
+    caps: [.Process]
+    deps: [
+        Dep { name: "channel", caps: [] }
+        Dep { name: "display", caps: [] }
+        Dep { name: "resources", caps: [] }
+        Dep { name: "sandbox", caps: [] }
+    ]
+}

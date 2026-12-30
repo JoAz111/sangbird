@@ -1,0 +1,83 @@
+/// Replay nghttp2 1.70.0's server frames for /page/1, captured after TLS decryption.
+/// SETTINGS, ACK, compressed HEADERS, and one DATA frame with END_STREAM.
+namespace transport_tests
+
+priv const RECORD: str = "00000004000000000000000004010000000000001e010400000001880f0d023230"
+priv const FIELDS: str = "6196e4593e94640a5f29141004e28105c13971b794c5a37f"
+priv const DATA: str = "0000140001000000013c696d67207372633d222f61737365742f30223e"
+
+/// The raw TLS peer writes a different prefix on every connection. A second series sends
+/// random frames with a declared 16 KiB payload and at most 256 actual bytes.
+priv fn hostile_peer(root: str, port: u16) -> std.sys.IoChild
+    needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("node")
+    cmd.cwd = root.clone()
+    cmd.timeout_ns = 60000000000
+    let js = "const read=require('fs').readFileSync;let i=0;"
+    js.push("const wire=Buffer.from('$RECORD$FIELDS$DATA','hex');")
+    js.push("require('tls').createServer({ALPNProtocols:['h2'],")
+    js.push("key:read('leaf.key'),cert:read('valid.pem')},s=>{")
+    js.push("s.on('error',()=>{});const n=i++;let k=0;")
+    // Preface (24), SETTINGS (21) and the connection WINDOW_UPDATE (13).
+    js.push("s.on('data',b=>{k+=b.length;if(k<b.length+58&&k>=58){")
+    js.push("if(n<9)return s.end(wire.subarray(0,n));s.write(wire.subarray(0,9))}")
+    js.push("if(k>=76&&!s.writableEnded){if(n<=wire.length)return s.end(wire.subarray(9,n));")
+    js.push("const x=require('crypto').randomBytes(265);x.writeUIntBE(16384,0,3);s.end(x)}")
+    js.push("})}).listen($port,'127.0.0.1',()=>process.stdout.write('ready'))")
+    cmd.args = ["-e", js]
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+}
+
+/// Every prefix except the full recording must fail before returning a complete body.
+priv fn replay(url: address.Address, complete: bool)
+    needs { transport.Backend, std.sys.Clock } fails { transport.Failure } {
+    let s = network.session(url) ?? fail .Io
+    defer network.disconnect(move s)
+    let sent = false
+    let start = std.sys.Clock.now()
+    for _ in 0..5000 {
+        if std.sys.Clock.now().saturating_sub(start) > 2000000000 { fail .Timeout }
+        if !sent {
+            match try network.submit(mut s, url) {
+                .Ok(_) => sent = true
+                .Err(.WouldBlock) => {}
+                .Err(_) => fail .Io
+            }
+        }
+        match try network.pump(mut s) {
+            .Ok(.Some(event)) => {
+                if !complete || !event.last { fail .Invalid }
+                let .Ok(response) = event.result else { fail .Invalid }
+                if response.body != std.bytes.of_str("<img src=\"/asset/0\">") { fail .Invalid }
+                return
+            }
+            .Ok(.None) => {}
+            .Err(.WouldBlock) => transport.Backend.wait(10000000)
+            .Err(.Truncated) => if !complete { return } else { fail .Truncated }
+            .Err(_) => fail .Io
+        }
+    }
+    fail .Timeout
+}
+
+/// Each truncation gets its own real handshake and a bounded native drain.
+priv fn hostile(root: str) needs {
+    std.sys.Net, std.sys.Clock, std.sys.Process, transport.Backend,
+    transport_macos.Native, std.sys.Stdio
+} fails { transport.Failure, std.sys.IoError } {
+    let port = free_port()?
+    let child = hostile_peer(root, port)?
+    defer child.abort()
+    let signal = std.bytes.Bytes.new()
+    if child.read_stdout_within(mut signal, 3000000000)? != 5 { fail transport.Failure.Io }
+    let url = address.parse("https://local.test:$port/page/1") ?? fail transport.Failure.Invalid
+    let length = (RECORD.len() + FIELDS.len() + DATA.len()) / 2
+    for i in 0..length+33 {
+        if (try replay(url, i == length)) is .Err(reason) {
+            std.sys.Stdio.eprintln("replay $i $reason")
+            fail reason
+        }
+        drain()?
+    }
+    std.sys.Stdio.eprintln("h2: $length truncated prefixes, complete control, 32 random cuts")
+}

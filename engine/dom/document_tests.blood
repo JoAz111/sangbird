@@ -1,0 +1,86 @@
+/// Verify DOM tree order, missing values and identity across attribute changes.
+namespace dom
+
+test "coalescing after a lone surrogate retains the exact units" {
+    let doc = document()
+    let id = create_text(mut doc, "")?
+    set_text_content(mut doc, id, [0xd800u16])?
+    append_data(mut doc, id, "é")?
+    assert text_content(doc, id) == [0xd800u16, 0xe9u16]
+    assert data(doc, id) == "�é"
+}
+
+test "mutations preserve the forest and preorder" (seed: u64, mut t: std.Tape) {
+    let doc = document()
+    let _ = insert(mut doc, .None, "html", "")?
+    for _ in 0..32 {
+        let n = doc.nodes.len()
+        let p = t.pick(n)
+        let c = t.pick(n)
+        let first = doc.nodes[p].first_child
+        let old = first ?? t.pick(n)
+        let action = t.pick(7)
+        let before = doc.clone()
+        try {
+            if action == 0 { let _ = create_element(mut doc, "p")? }
+            if action == 1 { let _ = create_text(mut doc, "x")? }
+            if action == 2 { let _ = append_child(mut doc, p, c)? }
+            if action == 3 { let _ = insert_before(mut doc, p, c, first)? }
+            if action == 4 { let _ = remove_child(mut doc, p, old)? }
+            if action == 5 { let _ = replace_child(mut doc, p, c, old)? }
+            if action == 6 { set_text_content(mut doc, p, [t.pick(65536).to_u16()])? }
+        } catch {
+            Invalid { .. } => { assert doc == before }
+        }
+        assert check_tree_invariants(doc)
+        let (view, ids) = snapshot_preorder(doc)
+        assert check_tree_invariants(view)
+        let count: u64 = 0
+        for node in doc.nodes { if node.connected { count += 1 } }
+        assert ids.len() == count
+        for i in 0..ids.len() {
+            assert doc.nodes[ids[i]].connected
+            if view.nodes[i].parent is .Some(parent) {
+                assert parent < i
+                assert doc.nodes[ids[i]].parent == .Some(ids[parent])
+            }
+        }
+    }
+}
+
+test "preorder follows moves and detachment preserves stable wrappers" {
+    let doc = document()
+    let root = insert(mut doc, .None, "html", "")?
+    let a = insert(mut doc, .Some(root), "p", "")?
+    let b = insert(mut doc, .Some(root), "p", "")?
+    let key: Vec<u16> = [120u16]
+    for id in [a, b] { set_attribute(mut doc, id, "id", key)? }
+    let _ = insert_before(mut doc, root, b, .Some(a))?
+    assert by_id(doc, key) == .Some(b)
+    let _ = append_child(mut doc, b, a)?
+    let (view, ids) = snapshot_preorder(doc)
+    assert ids == [root, b, a]
+    assert view.nodes[2].parent == .Some(1)
+    let _ = remove_child(mut doc, root, b)?
+    assert by_id(doc, key).is_none()
+    assert event_path(doc, a) == [b, a]
+    assert check_tree_invariants(doc)
+}
+
+test "duplicate IDs return the first descendant until it is renamed" {
+    let doc = Document {}
+    let first = insert(mut doc, .None, "div", "")?
+    let second = insert(mut doc, .Some(first), "div", "")?
+    let key = std.utf16.utf8_to_utf16("box")
+    for i in [first, second] { set_attribute(mut doc, i, "ID", key)? }
+    assert by_id(doc, key) == .Some(first)
+    assert attribute(doc, first, "data-x").is_none()
+    set_attribute(mut doc, first, "data-x", [])?
+    assert attribute(doc, first, "DATA-X") == .Some([])
+    set_attribute(mut doc, first, "id", [0xd800u16])?
+    assert by_id(doc, key) == .Some(second)
+    assert by_id(doc, [0xd800u16]) == .Some(first)
+    assert by_id(doc, []).is_none()
+    assert attributes(doc, first).len() == 2
+    assert doc.revision == 6
+}

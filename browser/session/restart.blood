@@ -1,0 +1,106 @@
+/// Version-one window snapshot admission. Never expose unchecked rows to shell assertions.
+namespace session
+
+/// Exclude the whole window if it contains even one private profile.
+pub fn persistable(s: Session) -> bool {
+    for p in s.spaces { if p.profile.is_private { return false } }
+    true
+}
+
+/// Check structural bounds before looking up any parent, selected row or split member.
+priv fn valid_space(p: Space, revision: u64, limit: u64) -> bool {
+    if p.items.len() > 512 || p.panes.len() > limit || p.panes.len() == 1 { return false }
+    if p.name.is_empty() || p.name.len() > 256 || p.batches.len() > 512 { return false }
+    if p.theme.base_rgb > 0xffffff || p.theme.accent_rgb > 0xffffff { return false }
+    for row in p.items {
+        if row.tab.value == 0 || row.tab.value > revision { return false }
+        if row.id.value == 0 || row.id.value > revision { return false }
+        if row.title.len() > 1024 || row.live_url.len() > 4096 { return false }
+        if row.saved_url.len() > 4096 || row.opened_items.len() > 512 { return false }
+        if row.kind == .Folder && (row.loaded || row.archived != 0) { return false }
+        if row.archived > revision || row.shown > revision { return false }
+        if row.loaded && row.archived != 0 || row.audible && !row.loaded { return false }
+        if !row.back.is_empty() || !row.forward.is_empty() { return false }
+    }
+    if p.selected is .Some(id) {
+        let i = find(p, id) ?? return false
+        if !p.items[i].loaded { return false }
+    }
+    let focus: Option<PaneId> = .None
+    for i in 0..p.panes.len() {
+        let pane = p.panes[i]
+        if pane.id.value == 0 || pane.id.value > revision { return false }
+        for j in 0..i {
+            if pane.id == p.panes[j].id || pane.item == p.panes[j].item { return false }
+        }
+        let k = find(p, pane.item) ?? return false
+        if !p.items[k].loaded { return false }
+        if p.selected == .Some(pane.item) { focus = .Some(pane.id) }
+    }
+    for b in p.batches {
+        if b.revision == 0 || b.revision > revision { return false }
+        for row in p.items {
+            if row.archived == b.revision && row.kind != .Today { return false }
+        }
+    }
+    focus == p.focused_pane
+}
+
+/// Memoize completed chains so a deep folder tree visits each parent edge once.
+priv fn folder_tree(p: Space) -> bool {
+    let done = Vec.filled(p.items.len(), false)
+    for i in 0..p.items.len() {
+        if done[i] { continue }
+        let chain: Vec<u64> = []
+        let k = i
+        for _ in 0..p.items.len() {
+            if done[k] { break }
+            if chain.contains(k) { return false }
+            chain.push(k)
+            let parent = p.items[k].parent ?? break
+            if p.items[k].kind != .Pinned && p.items[k].kind != .Folder { return false }
+            k = find(p, parent) ?? return false
+            if p.items[k].kind != .Folder || chain.contains(k) { return false }
+        }
+        for index in chain { done[index] = true }
+    }
+    true
+}
+
+/// Recheck unique identities across all spaces.
+pub fn restorable(s: Session, window: WindowId) -> bool {
+    if s.window != window || s.active >= s.spaces.len() || s.spaces.len() > 32 { return false }
+    if !persistable(s) || s.revision == std.u64.MAX { return false }
+    let tabs = std.BTreeSet.new<u64>()
+    let items = std.BTreeSet.new<u64>()
+    let limit: u64 = if s.extra { 8 } else { 4 }
+    for i in 0..s.spaces.len() {
+        let p = s.spaces[i]
+        if p.id.value > s.revision || !valid_space(p, s.revision, limit) { return false }
+        for j in 0..i {
+            let other = s.spaces[j]
+            if p.id == other.id { return false }
+            if p.profile.id == other.profile.id && p.profile != other.profile { return false }
+        }
+        for row in p.items {
+            if !items.insert(row.id.value) || !tabs.insert(row.tab.value) { return false }
+        }
+        if !folder_tree(p) { return false }
+    }
+    true
+}
+
+/// The executable validates every saved URL against its offline policy before mounting.
+pub fn destinations(s: Session) -> Vec<str> {
+    let result: Vec<str> = []
+    for p in s.spaces {
+        assert p.items.len() <= 512
+        for row in p.items {
+            if row.kind == .Folder { continue }
+            result.push(row.saved_url.clone())
+            result.push(row.live_url.clone())
+        }
+    }
+    assert result.len() <= 32 * 512 * 2
+    result
+}

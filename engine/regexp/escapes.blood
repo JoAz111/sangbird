@@ -1,0 +1,175 @@
+/// Pattern escapes, including Annex B decimal fallback and UTF-16 group names.
+namespace regexp
+
+/// Decode fixed or braced escapes speculatively; a legacy identity escape consumes no digits.
+priv fn hex(s: [u16], mut i: u64, width: u64, braces: bool) -> u32 {
+    let j = i
+    let value: u32 = 0
+    assert width == 2 || width == 4
+    if braces && at(s, j) == 123 {
+        j += 1
+        // Ends: one hex digit per iteration; the accumulator never exceeds 21 bits.
+        while digit(at(s, j)) < 16 {
+            value = value * 16 + digit(at(s, j))
+            if value > 1114111 { return END }
+            j += 1
+        }
+        if j == i + 1 || at(s, j) != 125 { return END }
+        i = j + 1
+    } else {
+        for k in 0..width {
+            let d = digit(at(s, j + k))
+            if d == 16 { return END }
+            value = value * 16 + d
+        }
+        i += width
+    }
+    assert i <= s.len()
+    value
+}
+
+/// Only adjacent fixed-width Unicode escapes form a supplementary code point.
+priv fn escaped_point(s: [u16], mut i: u64, unicode: bool) -> u32 {
+    let fixed = at(s, i) != 123
+    let a = hex(s, mut i, 4, unicode)
+    if !unicode || !fixed || a < 55296 || a >= 56320 { return a }
+    assert i >= 4
+    if at(s, i) != 92 || at(s, i + 1) != 117 { return a }
+    let j = i + 2
+    let b = hex(s, mut j, 4, false)
+    if b < 56320 || b >= 57344 { return a }
+    assert j <= s.len()
+    i = j
+    65536 + (a - 55296) * 1024 + (b - 56320)
+}
+
+/// Both named declarations and references use Unicode identifiers even in legacy patterns.
+priv fn group_name(s: [u16], mut i: u64) -> str fails { Error } {
+    if at(s, i) != 60 { fail Error { at: i } }
+    i += 1
+    let name = ""
+    // Ends: consume one character or one full identifier escape.
+    while i < s.len() {
+        let c = point(s, mut i, true)
+        if c == 62 && !name.is_empty() { return name }
+        if c == 92 && at(s, i) == 117 {
+            i += 1
+            c = escaped_point(s, mut i, true)
+        }
+        if !ident(c, name.is_empty()) { fail Error { at: i } }
+        assert c <= 1114111
+        assert i <= s.len()
+        name.push(std.text.from_scalar(c))
+    }
+    fail Error { at: i }
+}
+
+/// Legacy octal consumes at most three digits and never exceeds a byte.
+priv fn octal(s: [u16], mut i: u64) -> u32 {
+    let value = digit(at(s, i))
+    assert value < 8
+    i += 1
+    for _ in 0..2 {
+        let d = digit(at(s, i))
+        if value >= 32 || d >= 8 { break }
+        value = value * 8 + d
+        i += 1
+    }
+    assert value <= 255
+    value
+}
+
+/// Handle escapes yielding a single character. Failed legacy control escapes preserve '\'.
+priv fn character(s: [u16], mut p: Parser, class: bool) -> u32 fails { Error } {
+    let c = at(s, p.i)
+    if c == END { fail Error { at: p.i } }
+    p.i += 1
+    let u = p.out.flags.unicode
+    let d = at(s, p.i)
+    match c {
+        98 => return 8
+        116 => return 9
+        110 => return 10
+        118 => return 11
+        102 => return 12
+        114 => return 13
+        99 => {
+            let lower = d | 32
+            if (lower >= 97 && lower <= 122) || (!u && class && (digit(d) < 10 || d == 95)) {
+                p.i += 1
+                return d % 32
+            }
+            if !u {
+                p.i -= 1
+                return 92
+            }
+        }
+        117 | 120 => {
+            let value = if c == 117 { escaped_point(s, mut p.i, u) }
+                else { hex(s, mut p.i, 2, false) }
+            if value != END { return value }
+        }
+        48 => if digit(d) >= 10 { return 0 }
+        _ => {}
+    }
+    assert p.i > 0
+    assert p.i <= s.len()
+    if !u {
+        if digit(c) < 8 {
+            p.i -= 1
+            return octal(s, mut p.i)
+        }
+        if c == 107 && p.named { fail Error { at: p.i } }
+        return c
+    }
+    if c < 128 {
+        let key = std.text.from_scalar(c)
+        if "^$\\.*+?()[]{}|/".contains(key) || (class && c == 45)
+            || (class && p.out.flags.sets && "&!#%,:;<=>@`~".contains(key)) { return c }
+    }
+    fail Error { at: p.i }
+}
+
+/// Use the census for forward numeric references. Named references resolve after the last group.
+priv fn escape(s: [u16], mut p: Parser, class: bool) -> Node fails { Error } {
+    let c = at(s, p.i)
+    let opts = p.out.flags
+    assert p.i > 0
+    assert p.i <= s.len()
+    if !class {
+        if opts.unicode && (c == 65 || c == 90 || c == 122) {
+            p.i += 1
+            return Node { kind: .Boundary, value: c }
+        }
+        if c == 98 || c == 66 {
+            p.i += 1
+            return Node { kind: .Boundary, negative: c == 66, modes: p.modes }
+        }
+        if c == 107 && (opts.unicode || p.named) {
+            p.i += 1
+            let name = group_name(s, mut p.i)?
+            let id = p.out.text.len().to_u32()
+            p.out.text.push(name)
+            return Node { kind: .Named, value: id, modes: p.modes }
+        }
+        if c >= 49 && c <= 57 {
+            let j = p.i
+            let index = decimal(s, mut j)
+            if index <= p.total {
+                p.i = j
+                return Node { kind: .Reference, value: index, modes: p.modes }
+            }
+        }
+    }
+    let lower = c | 32
+    if lower == 100 || lower == 115 || lower == 119 {
+        p.i += 1
+        return Node { kind: .Builtin, value: lower, negative: c != lower, modes: p.modes }
+    }
+    if opts.unicode && lower == 112 {
+        p.i += 1
+        return property(s, mut p, c != lower)?
+    }
+    let value = character(s, mut p, class)?
+    Node { kind: .Char, value, modes: p.modes }
+}

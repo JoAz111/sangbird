@@ -1,0 +1,6 @@
+/// Device geometry and software painting.
+Package {
+    name: "graphics"
+    version: "0.0.1"
+    caps: []
+}

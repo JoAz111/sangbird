@@ -1,0 +1,98 @@
+/// Host property identities are derived from the owning node generation, never a raw slot.
+namespace bindings
+
+/// Resolve the owning node of a wrapper or one of its three associated objects.
+pub fn owner(doc: dom.Document, id: u64) -> Option<u64> {
+    if id == 0 || id >= EVENT_BASE { return .None }
+    let key = (id - 1) % dom.HANDLE_MAX + 1
+    assert key <= dom.HANDLE_MAX
+    assert key > 0
+    dom.resolve(doc, key)
+}
+
+/// JS arrays are static snapshots until the VM supplies indexed collection traps.
+priv fn children(doc: dom.Document, mut vm: js.Realm, id: u64, elements: bool)
+    -> Reply fails { js.Fault } {
+    let values: Vec<js.Value> = []
+    let child = doc.nodes[id].first_child
+    // Ends: advance to the next sibling, at most the live node count.
+    while child is .Some(i) {
+        assert doc.nodes[i].parent == .Some(id)
+        if !elements || !doc.nodes[i].tag.starts_with("#") { values.push(wrapper(doc, child)) }
+        child = doc.nodes[i].next_sibling
+    }
+    assert values.len() <= doc.nodes.len()
+    .Result { value: js.array_result(mut vm, values)? }
+}
+
+/// Retain arbitrary guest values without converting objects to strings.
+priv fn property(mut doc: dom.Document, mut vm: js.Realm, call: js.Call)
+    -> Reply fails { Rejected, dom.Invalid, js.Fault } {
+    let node = if call.receiver is .Host { id: 0 } { DOCUMENT }
+        else { node_id(doc, call.receiver)? }
+    let name = call.name
+    let setting = call.kind is .Set { .. }
+    assert node == DOCUMENT || dom.occupied(doc, node)
+    if node < DOCUMENT && setting && (name == "style" || name == "classList") &&
+        !doc.nodes[node].tag.starts_with("#") {
+        // CSSOM a4b56897:2213 and DOM b86566b9:6958 forward setters to cssText/value.
+        let key = if name == "style" { "style" } else { "class" }
+        let units = js.stringify(call.args.get(0) ?? fail Rejected {})?
+        dom.set_attribute(mut doc, node, key, units)?
+        assert dom.attribute(doc, node, key) == .Some(units)
+        return .Result {}
+    }
+    if node < DOCUMENT && !setting && (name == "children" || name == "childNodes") {
+        return children(doc, mut vm, node, name == "children")?
+    }
+    if listed(name, ["innerHTML", "outerHTML", "textContent", "className", "id", "title"]) &&
+        (name != "title" || node == DOCUMENT) { return dispatch(mut doc, call)? }
+    if !setting { return dispatch(mut doc, call)? }
+    let .Host { id } = call.receiver else { fail Rejected {} }
+    assert id == 0 || dom.resolve(doc, id) == .Some(node)
+    let value = call.args.get(0) ?? fail Rejected {}
+    js.set_host_property(mut vm, id, name, value)?
+    .Result {}
+}
+
+/// DOM b86566b9 ParentNode and ChildNode: strings become text, existing nodes move.
+priv fn adjacent(mut doc: dom.Document, id: u64, call: js.Call)
+    -> Reply fails { Rejected, dom.Invalid, js.Fault } {
+    let name = call.name
+    let parent = id
+    let before: Option<u64> = .None
+    if name == "prepend" { before = doc.nodes[id].first_child }
+    if name == "before" || name == "after" || name == "remove" {
+        parent = doc.nodes[id].parent ?? return .Result {}
+        if name == "remove" {
+            let _ = dom.remove_child(mut doc, parent, id)?
+            assert doc.nodes[id].parent.is_none()
+            return .Result {}
+        }
+        before = if name == "before" { .Some(id) } else { doc.nodes[id].next_sibling }
+    }
+    let ids: Vec<u64> = []
+    for arg in call.args {
+        if arg is .Host { .. } {
+            let child = node_id(doc, arg)?
+            if dom.event_path(doc, parent).contains(child) {
+                fail dom.Invalid { reason: "HierarchyRequestError" }
+            }
+            ids.push(child)
+        } else {
+            let child = dom.create_text(mut doc, "")?
+            dom.set_text_content(mut doc, child, js.stringify(arg)?)?
+            ids.push(child)
+        }
+    }
+    // Ends: skip each moving sibling at most once.
+    while before is .Some(next) {
+        if !ids.contains(next) { break }
+        before = doc.nodes[next].next_sibling
+    }
+    for child in ids {
+        let _ = dom.insert_before(mut doc, parent, child, before)?
+        assert doc.nodes[child].parent == .Some(parent) || doc.nodes[child].tag == "#fragment"
+    }
+    .Result {}
+}

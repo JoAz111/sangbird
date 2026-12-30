@@ -1,0 +1,252 @@
+/// Array operations preserve holes and bound sparse expansion independently of heap size.
+namespace js
+
+priv const ITEMS_MAX: u64 = 65536
+
+/// Normalize relative integer offsets without converting large doubles to host integers.
+priv fn position(value: Value, size: u64, fallback: u64, relative: bool) -> u64 {
+    assert size <= ITEMS_MAX
+    assert fallback <= size
+    if value is .Undefined { return fallback }
+    let n = number(value).trunc()
+    if n.is_nan() { return 0 }
+    if relative && n < 0.0 { n += size.to_f64() }
+    if n <= 0.0 { return 0 }
+    if n >= size.to_f64() { return size }
+    n.to_u64()
+}
+
+/// Limit work before touching any indices of a potentially sparse receiver.
+priv fn array_size(vm: Realm, receiver: Value) -> u64 fails { Fault } {
+    let n = number(get(vm, receiver, "length"))
+    if n > ITEMS_MAX.to_f64() { fail Fault { reason: "array work" } }
+    if n.is_nan() || n <= 0.0 { return 0 }
+    assert n.is_finite()
+    assert n.trunc() <= ITEMS_MAX.to_f64()
+    n.to_u64()
+}
+
+/// Snapshot existence separately from value; undefined properties differ from holes.
+priv fn snapshot(vm: Realm, receiver: Value, size: u64) -> Vec<Option<Value>> {
+    assert size <= ITEMS_MAX
+    let items: Vec<Option<Value>> = []
+    for i in 0..size {
+        let key = "$i"
+        if property(vm, receiver, key, false).is_some() {
+            items.push(.Some(get(vm, receiver, key)))
+        } else { items.push(.None) }
+    }
+    assert items.len() == size
+    items
+}
+
+/// Apply a bounded replacement, removing stale properties at holes and beyond length.
+priv fn write_items(mut vm: Realm, receiver: Value, items: Vec<Option<Value>>) fails { Fault } {
+    if items.len() > ITEMS_MAX { fail Fault { reason: "array work" } }
+    for i in 0..items.len() {
+        if items[i] is .Some(value) { put(mut vm, receiver, "$i", value)? }
+        else { let _ = erase(mut vm, receiver, "$i")? }
+    }
+    put(mut vm, receiver, "length", .Number { value: items.len().to_f64() })?
+    assert items.len() <= ITEMS_MAX
+    assert is_array(vm, receiver) || object_like(receiver)
+}
+
+/// Shared splice algorithm also handles shift and unshift.
+priv fn splice(mut vm: Realm, receiver: Value, name: str, args: Vec<Value>,
+    items: Vec<Option<Value>>) -> Value fails { Fault } {
+    let n = items.len()
+    let a = args.get(0) ?? Value.Undefined
+    let b = args.get(1) ?? Value.Undefined
+    let start: u64 = 0
+    let count: u64 = 0
+    let first: u64 = 0
+    let remove = name == "Array.shift"
+    if remove {
+        if n == 0 { return .Undefined }
+        count = 1
+        first = args.len()
+    } else if name == "Array.splice" {
+        start = position(a, n, 0, true)
+        count = if args.len() == 1 { n - start } else { position(b, n - start, 0, false) }
+        first = if args.len() < 2 { args.len() } else { 2 }
+    }
+    assert start + count <= n
+    assert first <= args.len()
+    let output = items.slice(0, start)
+    for i in first..args.len() { output.push(.Some(args[i].clone())) }
+    output.append_move(items.slice(start + count, n))
+    write_items(mut vm, receiver, output)?
+    if remove { return items[start].clone() ?? .Undefined }
+    if name != "Array.splice" { return .Number { value: output.len().to_f64() } }
+    let deleted = create(mut vm, true)?
+    write_items(mut vm, deleted, items.slice(start, start + count))?
+    deleted
+}
+
+/// ECMA-262 Array.prototype.push and pop touch only the tail of the receiver.
+priv fn tail(mut vm: Realm, receiver: Value, name: str, args: Vec<Value>, n: u64)
+    -> Value fails { Fault } {
+    assert n <= ITEMS_MAX
+    if name == "Array.push" {
+        if args.len() > ITEMS_MAX - n { fail Fault { reason: "array work" } }
+        for j in 0..args.len() { put(mut vm, receiver, "${n + j}", args[j])? }
+        let size = Value.Number { value: (n + args.len()).to_f64() }
+        put(mut vm, receiver, "length", size)?
+        return size
+    }
+    assert name == "Array.pop"
+    let last = Value.Undefined
+    let size = n.saturating_sub(1)
+    if n > 0 {
+        last = get(vm, receiver, "$size")
+        let _ = erase(mut vm, receiver, "$size")?
+    }
+    put(mut vm, receiver, "length", .Number { value: size.to_f64() })?
+    last
+}
+
+/// Search and copying methods distinguish strict equality from SameValueZero.
+priv fn array_method(mut vm: Realm, name: str, receiver: Value, args: Vec<Value>)
+    -> Value fails { Fault } {
+    let n = array_size(vm, receiver)?
+    if name == "Array.push" || name == "Array.pop" {
+        return tail(mut vm, receiver, name, args, n)?
+    }
+    spend(mut vm, n)
+    let a = args.get(0) ?? Value.Undefined
+    let b = args.get(1) ?? Value.Undefined
+    let items = snapshot(vm, receiver, n)
+    assert n == items.len()
+    assert args.len() <= ARGS_MAX
+    if name == "Array.indexOf" || name == "Array.includes" {
+        let includes = name == "Array.includes"
+        for i in position(b, n, 0, true)..n {
+            let item = items[i].clone() ?? Value.Undefined
+            if includes && same(item, a, true) { return .Boolean { value: true } }
+            if !includes && items[i].is_some() && equal(item, a, true) {
+                return .Number { value: i.to_f64() }
+            }
+        }
+        if includes { return .Boolean { value: false } }
+        return .Number { value: -1.0 }
+    }
+    if name == "Array.reverse" {
+        let reversed: Vec<Option<Value>> = []
+        for i in 0..n { reversed.push(items[n - i - 1].clone()) }
+        write_items(mut vm, receiver, reversed)?
+        return receiver.clone()
+    }
+    if name == "Array.slice" || name == "Array.concat" {
+        let result = create(mut vm, true)?
+        if name == "Array.slice" {
+            let start = position(a, n, 0, true)
+            let end = position(b, n, n, true)
+            if start < end { write_items(mut vm, result, items.slice(start, end))? }
+        } else {
+            for arg in args {
+                if is_array(vm, arg) { items.append_move(snapshot(vm, arg, array_size(vm, arg)?)) }
+                else { items.push(.Some(arg.clone())) }
+                if items.len() > ITEMS_MAX { fail Fault { reason: "array work" } }
+            }
+            write_items(mut vm, result, items)?
+        }
+        return result
+    }
+    splice(mut vm, receiver, name, args, items)?
+}
+
+/// Parent frames own callback continuations and remain traceable during user calls.
+priv struct Iteration {
+    name: str
+    receiver: Value
+    callback: Value
+    this_arg: Value
+    result: Value
+    item: Value = .Undefined
+    size: u64
+    next: u64 = 0
+    written: u64 = 0
+    initialized: bool
+    waiting: bool = false
+}
+
+/// Snapshot length only. Read each element when visited so callbacks can mutate later ones.
+priv fn iterate(mut vm: Realm, name: str, receiver: Value, args: Vec<Value>) fails { Fault } {
+    let top = vm.frames.len() - 1
+    assert vm.frames[top].iteration.is_none()
+    let size = array_size(vm, receiver)?
+    let callback = args.get(0) ?? Value.Undefined
+    if !(callback is .Function { .. }) && !(callback is .Builtin { .. }) {
+        raise(mut vm, "TypeError")?
+        return
+    }
+    let result = Value.Undefined
+    let this_arg = args.get(1) ?? Value.Undefined
+    if name == "Array.reduce" {
+        result = this_arg.clone()
+        this_arg = .Undefined
+    } else if name != "Array.forEach" {
+        result = create(mut vm, true)?
+        if name == "Array.map" {
+            put(mut vm, result, "length", .Number { value: size.to_f64() })?
+        }
+    }
+    assert size <= ITEMS_MAX
+    vm.frames[top].iteration = .Some(Iteration {
+        name: name.clone(), receiver: receiver.clone(), callback, this_arg, result, size,
+        initialized: args.len() >= 2,
+    })
+}
+
+/// Spend a dispatch credit per element, resuming after a callback without host recursion.
+priv fn iterate_step(mut vm: Realm) fails { Fault } {
+    let top = vm.frames.len() - 1
+    let bad = Fault { reason: "callback state" }
+    let state = vm.frames[top].iteration.clone() ?? fail bad
+    vm.frames[top].iteration = .None
+    assert state.next <= state.size
+    assert state.written <= state.next
+    if state.waiting {
+        let value = pop_value(mut vm)?
+        assert state.next > 0
+        if state.name == "Array.map" { put(mut vm, state.result, "${state.next - 1}", value)? }
+        if state.name == "Array.filter" && truthy(value) {
+            put(mut vm, state.result, "${state.written}", state.item)?
+            state.written += 1
+        }
+        if state.name == "Array.reduce" { state.result = value }
+        state.waiting = false
+    }
+    if state.next == state.size {
+        if state.name == "Array.reduce" && !state.initialized { raise(mut vm, "TypeError")? }
+        else { push_value(mut vm, state.result)? }
+        return
+    }
+    let i = state.next
+    state.next += 1
+    if property(vm, state.receiver, "$i", false).is_none() {
+        vm.frames[top].iteration = .Some(state)
+        return
+    }
+    state.item = get(vm, state.receiver, "$i")
+    let args: Vec<Value> = []
+    if state.name == "Array.reduce" {
+        if !state.initialized {
+            state.result = state.item.clone()
+            state.initialized = true
+            vm.frames[top].iteration = .Some(state)
+            return
+        }
+        args.push(state.result.clone())
+    }
+    args.push(state.item.clone())
+    args.push(.Number { value: i.to_f64() })
+    args.push(state.receiver.clone())
+    state.waiting = true
+    vm.frames[top].iteration = .Some(state.clone())
+    if state.callback is .Builtin { name } {
+        let value = builtin(mut vm, name, state.this_arg, args)?
+        push_value(mut vm, value)?
+    } else { invoke(mut vm, state.callback, args, state.this_arg, false)? }
+}

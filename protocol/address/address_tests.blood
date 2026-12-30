@@ -1,0 +1,98 @@
+/// Synthetic cases independent of the pinned WPT inputs.
+namespace address
+
+test "joiners and mixed direction fail at the URL boundary" {
+    assert (try parse("https://x‍y.test")) is .Err(_)
+    assert (try parse("https://xא.test")) is .Err(_)
+}
+
+test "ContextJ requires an immediately preceding virama or joining context" {
+    for label in ["क्‍ष", "क्‌ष", "ب‌ا", "بَ‌ِب", "ب‌ب‌ب"] {
+        let ascii = domain_to_ascii(label, false)?
+        assert ascii.starts_with("xn--")
+        assert domain_to_ascii(ascii, true)? == ascii
+    }
+    for label in ["‍", "‌", "क‍ष", "क्́‍ष", "ب‍ب", "ا‌ب", "ب‌", "‌ا", "ب‌َ", "ب‌‌ب"] {
+        assert (try domain_to_ascii(label, false)) is .Err(_)
+    }
+}
+
+test "Bidi activation crosses labels and distinguishes numeral classes and endings" {
+    for name in ["1.abc", "a-.b", "אב.a1", "ب١", "ب2", "ב-ב", "בְ", "ب.a1́", "ب.abc."] {
+        assert !domain_to_ascii(name, false)?.is_empty()
+    }
+    for name in ["1.ב", "١.a", "بaب", "ب-", "ب-َ", "ب1١", "ب١2", "aבa", "a١", "a-.ب"] {
+        assert (try domain_to_ascii(name, false)) is .Err(_)
+    }
+}
+
+test "strict and mixed Unicode domains check decoded A-labels" {
+    for label in ["a‍b", "a‌b", "בa", "ب2١"] {
+        let ace = "xn--${std.url.punycode_encode(label)?}"
+        assert (try domain_to_ascii(ace, true)) is .Err(_)
+        assert (try domain_to_ascii("$ace.é", false)) is .Err(_)
+        assert (try parse("https://$ace.é/")) is .Err(_)
+        // WHATWG ASCII compatibility applies only when the whole domain is ASCII.
+        assert parse("https://é@$ace/é")?.hostname() == ace
+        assert domain_to_ascii(ace, false)? == ace
+    }
+}
+
+test "strict toggles STD3, DNS lengths and hyphen checks" {
+    for name in ["a_b", "x..y", "-a", "a-", "ab--cd", std.text.repeat("x", 64)] {
+        assert domain_to_ascii(name, false)? == name
+        assert (try domain_to_ascii(name, true)) is .Err(_)
+    }
+    assert domain_to_ascii("BÜCHER。de", true)? == "xn--bcher-kva.de"
+    assert domain_to_ascii("example.org.", true)? == "example.org."
+    for name in ["", "a%", "x/y", "a b", "a:b", "a@b", "a#b", "a\\b"] {
+        assert (try domain_to_ascii(name, false)) is .Err(_)
+    }
+}
+
+test "resolution validates replacement hosts without treating paths as domains" {
+    let base = parse("https://u:p@bücher.example:8443/a/b?x#f")?
+    assert base.scheme() == "https"
+    assert base.username() == "u"
+    assert base.password() == "p"
+    assert base.has_domain()
+    assert base.host() == "xn--bcher-kva.example:8443"
+    assert base.origin() == "https://xn--bcher-kva.example:8443"
+    assert base.search() == "?x"
+    assert base.hash() == "#f"
+    assert resolve(base, "../c?#")?.pathname() == "/c"
+    for ref in ["//a‍b/", "//a%E2%80%8Cb/", "https:\\\\a‍b/", "//u:p@بa/"] {
+        assert (try resolve(base, ref)) is .Err(_)
+    }
+    assert resolve(base, "a‍b")?.hostname() == base.hostname()
+    assert (try parse("http:a‍b")) is .Err(_)
+    assert (try parse("file://a‍b/x")) is .Err(_)
+}
+
+test "IP literals and opaque hosts stay outside IDNA" {
+    let ip = parse("http://0x7f.1:80/")?
+    assert ip.is_special()
+    assert !ip.has_domain()
+    assert ip.hostname() == "127.0.0.1"
+    assert ip.port() == ""
+    let v6 = parse("https://[0:0:0:0:0:0:0:1]:443")?
+    assert v6.host() == "[::1]"
+    assert !v6.has_domain()
+    let opaque = parse("custom://a‍b/")?
+    assert !opaque.is_special()
+    assert !opaque.has_domain()
+    assert opaque.hostname() == "a%E2%80%8Db"
+    assert parse("data:text/plain,hello")?.origin() == "null"
+    assert parse("blob:https://a‍b/id")?.origin() == "null"
+    assert parse("blob:https://bücher.de/id")?.origin() == "https://xn--bcher-kva.de"
+}
+
+test "raw input and serialized expansion have separate byte checks" {
+    let long = std.text.repeat("a", URL_BYTES_MAX + 1)
+    assert (try parse(long)) is .Err(_)
+    assert (try domain_to_ascii(long, false)) is .Err(_)
+    let base = parse("https://example.test")?
+    assert (try resolve(base, long)) is .Err(_)
+    let path = std.text.repeat("é", URL_BYTES_MAX / 4)
+    assert (try resolve(base, path)) is .Err(_)
+}

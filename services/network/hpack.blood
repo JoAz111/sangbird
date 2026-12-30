@@ -1,0 +1,114 @@
+/// RFC 7541 §§2–6: per-connection dynamic table and bounded header representations.
+namespace network
+
+priv struct Field { name: str, value: str }
+priv struct Pack {
+    entries: Vec<Field> = []
+    capacity: u64 = 4096
+    used: u64 = 0
+}
+
+/// RFC 7541 §5.1. No supported size or index needs more than 31 significant bits.
+priv fn integer(src: [u8], mut at: u64, mask: u8) -> u64 fails { Failure } {
+    if at >= src.len { fail .Truncated }
+    let value = (src[at] & mask).to_u64()
+    at += 1
+    if value != mask.to_u64() { return value }
+    for i in 0..5 {
+        if at >= src.len { fail .Truncated }
+        let b = src[at]
+        at += 1
+        value += (b & 127).to_u64() << (i * 7)
+        if value > 2147483647 { fail .Limit }
+        if b < 128 { return value }
+    }
+    fail .Limit
+}
+
+/// Validate the entire encoded length before interpreting string bytes.
+priv fn literal(src: [u8], mut at: u64) -> str fails { Failure } {
+    if at >= src.len { fail .Truncated }
+    let coded = src[at] >= 128
+    let size = integer(src, mut at, 127)?
+    if size > src.len - at { fail .Truncated }
+    at += size
+    if coded { return huffman(src[at-size..at])? }
+    isomorphic(src[at-size..at])
+}
+
+/// Appendix A uses one-based static indices; newest dynamic entry is index 62.
+priv fn lookup(h: Pack, id: u64) -> Field fails { Failure } {
+    if id == 0 { fail .Invalid }
+    if id > 61 {
+        if id - 61 > h.entries.len() { fail .Invalid }
+        return h.entries[h.entries.len() - (id - 61)].clone()
+    }
+    let value = if id <= 16 { VALUES[id-1].clone() } else { "" }
+    Field { name: NAMES[id-1].clone(), value }
+}
+
+priv const NAMES: [str; 61] = [
+        ":authority", ":method", ":method", ":path", ":path", ":scheme", ":scheme",
+        ":status", ":status", ":status", ":status", ":status", ":status", ":status",
+        "accept-charset", "accept-encoding", "accept-language", "accept-ranges", "accept",
+        "access-control-allow-origin", "age", "allow", "authorization", "cache-control",
+        "content-disposition", "content-encoding", "content-language", "content-length",
+        "content-location", "content-range", "content-type", "cookie", "date", "etag",
+        "expect", "expires", "from", "host", "if-match", "if-modified-since", "if-none-match",
+        "if-range", "if-unmodified-since", "last-modified", "link", "location", "max-forwards",
+        "proxy-authenticate", "proxy-authorization", "range", "referer", "refresh", "retry-after",
+        "server", "set-cookie", "strict-transport-security", "transfer-encoding", "user-agent",
+        "vary", "via", "www-authenticate",
+    ]
+priv const VALUES: [str; 16] = [
+    "", "GET", "POST", "/", "/index.html", "http", "https", "200", "204",
+    "206", "304", "400", "404", "500", "", "gzip, deflate"]
+
+/// Evict oldest entries first; an oversized insertion empties the table.
+priv fn trim_table(mut h: Pack) {
+    let count: u64 = 0
+    for old in h.entries {
+        if h.used <= h.capacity { break }
+        h.used -= 32 + octets(old.name) + octets(old.value)
+        count += 1
+    }
+    h.entries.drop_front(count)
+}
+
+/// Cap encoded bytes, expanded field-list cost, updates and number of emitted fields.
+priv fn unpack(mut h: Pack, src: [u8]) -> Vec<Field> fails { Failure } {
+    if src.len > 32768 { fail .Limit }
+    let fields: Vec<Field> = []
+    let at: u64 = 0
+    let total: u64 = 0
+    let updates: u64 = 0
+    for _ in 0..src.len {
+        if at == src.len { break }
+        let tag = src[at]
+        if tag >= 32 && tag < 64 {
+            if !fields.is_empty() || updates >= 2 { fail .Invalid }
+            updates += 1
+            h.capacity = integer(src, mut at, 31)?
+            if h.capacity > 4096 { fail .Limit }
+            trim_table(mut h)
+            continue
+        }
+        let add = tag >= 64 && tag < 128
+        let f = if tag >= 128 { lookup(h, integer(src, mut at, 127)?)? } else {
+            let mask: u8 = if add { 63 } else { 15 }
+            let id = integer(src, mut at, mask)?
+            let name = if id == 0 { literal(src, mut at)? } else { lookup(h, id)?.name }
+            Field { name, value: literal(src, mut at)? }
+        }
+        let cost = 32 + octets(f.name) + octets(f.value)
+        total += cost
+        if total > 65536 || fields.len() >= 128 { fail .Limit }
+        if add {
+            h.used += cost
+            h.entries.push(f.clone())
+            trim_table(mut h)
+        }
+        fields.push(f)
+    }
+    fields
+}

@@ -1,0 +1,52 @@
+/// Platform implementors supply one provider at the network process root.
+namespace transport
+
+pub const CHUNK_BYTES_MAX: u64 = 65536
+
+@derive(Copy, Eq, Show)
+pub enum Failure {
+    Unsupported, Invalid, Denied, Dns, Refused, Timeout, Reset, Truncated,
+    Certificate, Handshake, Cancelled, Busy, Limit, Closed, Io
+}
+
+@derive(Copy, Eq)
+pub enum Version { Tls12, Tls13 }
+
+@derive(Eq)
+pub struct Peer {
+    pub version: Version
+    pub alpn: str
+    pub certificate: str
+}
+
+@derive(Eq)
+pub enum Ready { Plain, Secure(Peer) }
+
+@derive(Eq)
+pub enum Input { Bytes(Vec<u8>), End }
+
+/// Busy is retryable and consumes no bytes. A successful send accepts the whole chunk.
+pub service Backend default Unsupported {
+    fn wait(timeout_ns: u64)
+    fn resolve(host: str) -> Vec<std.sys.IpAddr> fails { Failure }
+    fn start(target: Target) -> u64 fails { Failure }
+    fn poll(token: u64) -> Ready fails { Failure }
+    fn receive(token: u64, maximum: u64) -> Input fails { Failure }
+    fn send(token: u64, bytes: [u8]) fails { Failure }
+    fn finish(token: u64) fails { Failure }
+    fn abort(token: u64)
+    fn release(token: u64)
+}
+
+/// No DNS, sockets or alternate TLS implementation on unsupported hosts.
+pub layer Unsupported: Backend {
+    fn wait(_timeout_ns: u64) {}
+    fn resolve(_host: str) -> Vec<std.sys.IpAddr> fails { Failure } { fail .Unsupported }
+    fn start(_target: Target) -> u64 fails { Failure } { fail .Unsupported }
+    fn poll(_token: u64) -> Ready fails { Failure } { fail .Unsupported }
+    fn receive(_token: u64, _maximum: u64) -> Input fails { Failure } { fail .Unsupported }
+    fn send(_token: u64, _bytes: [u8]) fails { Failure } { fail .Unsupported }
+    fn finish(_token: u64) fails { Failure } { fail .Unsupported }
+    fn abort(_token: u64) {}
+    fn release(_token: u64) {}
+}

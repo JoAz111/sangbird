@@ -1,0 +1,10 @@
+/// Offline conformance host for the syntax front end.
+Package {
+    name: "syntaxtests"
+    version: "0.0.1"
+    entry: "syntaxtests.main"
+    caps: [.Clock, .Env, .Fs, .Stdio]
+    deps: [
+        Dep { name: "syntax", caps: [] }
+    ]
+}

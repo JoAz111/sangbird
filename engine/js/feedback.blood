@@ -1,0 +1,87 @@
+/// Advisory, realm-local observations. Compiler guards must check actual descriptors and targets.
+namespace js
+
+priv const FEEDBACK_MAX: u64 = 64
+
+@derive(Copy)
+priv struct Feedback {
+    first: u64 = 0
+    second: u64 = 0
+    layout: u64 = 0
+    varied: bool = false
+}
+
+/// Independent bits let a site accumulate input types without retaining any guest objects.
+priv fn type_bit(value: Stored) -> u64 {
+    match value {
+        .Undefined => 1
+        .Null => 2
+        .Boolean { .. } => 4
+        .Number { .. } => 8
+        .Text { .. } => 16
+        .Host { .. } => 32
+        .Object { .. } => 64
+        .Function { .. } => 128
+        .Native { .. } => 256
+        .Builtin { .. } => 512
+    }
+}
+
+/// Function bodies identify call targets across closures. Key order fingerprints may collide.
+priv fn layout_hint(vm: Realm, value: Stored) -> u64 {
+    if value is .Function { serial } {
+        let i = locate(vm, serial) ?? return 0
+        return vm.heap.values_view()[i].function_body
+    }
+    if value is .Object { handle } {
+        let i = locate(vm, handle) ?? return 0
+        assert i < vm.heap.len()
+        assert vm.heap.keys_view()[i].raw() == handle
+        return vm.heap.values_view()[i].shape
+    }
+    if value is .Builtin { handle } { return handle }
+    0
+}
+
+/// Observe incoming operands once. During conversion replay the stack also holds a result.
+priv fn observe(mut vm: Realm, body: u64, pc: u64, op: Op) {
+    let frame = vm.frames[vm.frames.len() - 1]
+    if frame.replay || frame.converting.is_some() { return }
+    let n = vm.stack.len()
+    let offset: u64 = match op {
+        .Binary { .. } | .Read { .. } | .Delete => 2
+        .Unary { .. } => 1
+        .Set { post } => if post { 4 } else { 3 }
+        .Call { count, .. } => count + 1
+        _ => return
+    }
+    assert n >= frame.base + offset
+    assert pc < vm.code[body].feedback.len()
+    let first = type_bit(vm.stack[n - offset])
+    let second = if offset > 1 { type_bit(vm.stack[n - offset + 1]) } else { 0u64 }
+    let hint = layout_hint(vm, vm.stack[n - offset])
+    let info = vm.code[body].feedback[pc]
+    if info.first != 0 && info.layout != hint { info.varied = true }
+    info.first |= first
+    info.second |= second
+    info.layout = hint
+    vm.code[body].feedback[pc] = info
+}
+
+test "a polymorphic read records both key layouts without retaining receivers" {
+    let vm = realm()
+    start(mut vm, "function f(o){return o.x} f({x:1});f({y:2,x:3});")?
+    assert run(mut vm, 500)? is .Done
+    let _ = collect(mut vm, [])
+    let seen = false
+    for body in vm.code {
+        assert body.feedback.len() <= FEEDBACK_MAX
+        for i in 0..body.feedback.len() {
+            if !(body.ops[i] is .Read { .. }) { continue }
+            assert body.feedback[i].varied
+            assert body.heights[i] == .Some(2)
+            seen = true
+        }
+    }
+    assert seen
+}

@@ -1,0 +1,46 @@
+/// DOM b86566b9 getElementById: connected IDs in tree order, keyed by exact UTF-16.
+namespace dom
+
+/// Reorder duplicates at mutation time so reads never walk the tree.
+priv fn index_id(mut doc: Document, node: u64, add: bool) {
+    if !doc.nodes[node].connected || doc.nodes[node].payload == 0 { return }
+    let key = attribute(doc, node, "id") ?? return
+    if key.is_empty() { return }
+    let ids = doc.ids.remove(key) ?? []
+    if add {
+        if ids.is_empty() { ids.push(node) }
+        else {
+            ids.clear()
+            for id in preorder(doc) {
+                let value = attribute(doc, id, "id") ?? continue
+                if doc.nodes[id].connected && value == key { ids.push(id) }
+            }
+        }
+        assert ids.contains(node)
+    } else {
+        let i = ids.index_of(node) ?? ids.len()
+        if i < ids.len() { let _ = ids.remove(i) ?? return }
+    }
+    assert ids.len() <= doc.nodes.len()
+    if !ids.is_empty() { doc.ids.insert(key, ids) }
+}
+
+/// Remove the entire component before moving it, including connected-to-connected moves.
+priv fn disconnect(mut doc: Document, node: u64) {
+    if !doc.nodes[node].connected { return }
+    for id in subtree(doc, node) {
+        assert doc.nodes[id].connected
+        index_id(mut doc, id, false)
+        doc.nodes[id].connected = false
+    }
+    assert !doc.nodes[node].connected
+}
+
+/// Replacements pay only for net growth of the canonical UTF-16 data.
+priv fn charge_text(mut doc: Document, old: u64, next: u64) fails { Invalid } {
+    assert 2 * old <= doc.payload_bytes
+    let kept = doc.payload_bytes - 2 * old
+    if next > (PAYLOAD_BYTES_MAX - kept) / 2 { fail Invalid { reason: "node bytes" } }
+    doc.payload_bytes = kept + 2 * next
+    assert doc.payload_bytes <= PAYLOAD_BYTES_MAX
+}

@@ -1,0 +1,335 @@
+/// Ordinary data properties, prototype links and iterative mark/sweep over dense slots.
+namespace js
+
+/// Object-like language values can supply constructor results.
+priv fn object_like(v: Value) -> bool {
+    v is .Object { .. } || v is .Function { .. } || v is .Host { .. } ||
+        v is .Native { .. } || v is .Builtin { .. }
+}
+
+/// Look up a permanent prototype root without consulting mutable globals.
+priv fn intrinsic(vm: Realm, name: str) -> Option<u64> {
+    for (kind, handle) in vm.prototypes {
+        if kind == name {
+            assert handle != 0
+            assert locate(vm, handle).is_some()
+            return .Some(handle)
+        }
+    }
+    .None
+}
+
+/// Primitive strings and numbers consult their realm's prototypes without allocation.
+priv fn handle_of(vm: Realm, value: Value) -> Option<u64> {
+    assert vm.root != 0
+    assert !vm.heap.is_empty()
+    match value {
+        .Object { handle } => .Some(handle)
+        .Host { id } => vm.host_objects.lookup(id)
+        .Function { serial, .. } => .Some(serial)
+        .Builtin { .. } | .Native { .. } => intrinsic(vm, "Function")
+        .Text { .. } => intrinsic(vm, "String")
+        .Number { .. } => intrinsic(vm, "Number")
+        .Boolean { .. } => intrinsic(vm, "Boolean")
+        _ => .None
+    }
+}
+
+/// The length descriptor precedes all named array properties and cannot be deleted.
+priv fn create(mut vm: Realm, array: bool) -> Value fails { Fault } {
+    let prototype = intrinsic(vm, if array { "Array" } else { "Object" })
+    assert prototype.is_some()
+    let handle = allocate(mut vm, Cell { prototype, array })?
+    let i = slot(vm, handle)?
+    assert vm.heap.values_view()[i].names.is_empty()
+    if array {
+        append_binding(mut vm, i, Binding {
+            name: "length", value: .Number { value: 0.0 }, enumerable: false, configurable: false,
+        })?
+    }
+    .Object { handle }
+}
+
+/// Canonical array indices exclude 2^32-1 and noncanonical decimal spellings.
+priv fn array_index(key: str) -> Option<u64> {
+    if key.is_empty() || key.len() > 10 || (key.len() > 1 && key.starts_with("0")) {
+        return .None
+    }
+    let n: u64 = 0
+    for i in 0..key.len() {
+        let d = digit(key.byte(i))
+        if d >= 10 { return .None }
+        n = 10 * n + d
+    }
+    assert n <= 9999999999
+    assert !key.is_empty()
+    if n >= 4294967295 { .None } else { .Some(n) }
+}
+
+/// Dense arrays keep index k just after the length descriptor. Holes and reordered elements
+/// fall back to ordinary lookup; indices at or beyond length cannot be own properties.
+priv fn own_slot(cell: Cell, key: str) -> Option<u64> {
+    if cell.array {
+        if array_index(key) is .Some(k) {
+            assert cell.names[0].name == "length"
+            if k.to_f64() >= stored_length(cell.names[0].value) { return .None }
+            if k + 1 < cell.names.len() {
+                if cell.names[k + 1].name == key { return .Some(k + 1) }
+            }
+        }
+    }
+    indexed(cell, key)
+}
+
+/// Search own properties in creation order, then walk parent prototypes with a hard bound.
+priv fn property(vm: Realm, value: Value, key: str, own: bool) -> Option<(u64, u64)> {
+    let raw = handle_of(vm, value) ?? return .None
+    for _ in 0..vm.heap.len() {
+        let i = locate(vm, raw) ?? return .None
+        let cell = vm.heap.values_view()[i]
+        assert i < vm.heap.len()
+        if own_slot(cell, key) is .Some(j) { return .Some((i, j)) }
+        if own { break }
+        let next = cell.prototype ?? break
+        assert next != raw
+        raw = next
+    }
+    .None
+}
+
+/// Read a virtual string index or ordinary property. Host methods remain suspended calls.
+priv fn get(vm: Realm, value: Value, key: str) -> Value {
+    if value is .Host { .. } && property(vm, value, key, false).is_none() {
+        return .Native { name: key.clone() }
+    }
+    if value is .Text { units } {
+        if key == "length" { return .Number { value: units.len().to_f64() } }
+        if array_index(key) is .Some(index) {
+            if index < units.len() { return .Text { units: [units[index]] } }
+        }
+    }
+    if value is .Builtin { name } {
+        if key == "prototype" {
+            if intrinsic(vm, name) is .Some(handle) { return .Object { handle } }
+        }
+        if static_method(name, key) is .Some(result) { return result.clone() }
+    }
+    let .Some((i, j)) = property(vm, value, key, false) else { return .Undefined }
+    assert i < vm.heap.len()
+    assert vm.heap.values_view()[i].names[j].name == key
+    unpack(vm, vm.heap.values_view()[i].names[j].value)
+}
+
+/// ECMA-262 db75a09a ArraySetLength: descending deletion stops at a permanent element.
+/// Find that cutoff first so even out-of-order sparse keys can be compacted in one pass.
+priv fn resize(mut vm: Realm, i: u64, n: u64) {
+    let old = stored_length(vm.heap.values_view()[i].names[0].value)
+    let length = vm.heap.values_view()[i].names.len()
+    if n.to_f64() < old { spend(mut vm, length) }
+    let cells = vm.heap.values_mut()
+    assert cells[i].array
+    assert cells[i].names[0].name == "length"
+    let end = n
+    if n.to_f64() < old {
+        for j in 1..length {
+            if cells[i].names[j].configurable { continue }
+            if array_index(cells[i].names[j].name) is .Some(k) {
+                end = std.num.max(end, k + 1)
+            }
+        }
+        let kept: u64 = 1
+        for j in 1..length {
+            if array_index(cells[i].names[j].name) is .Some(k) && k >= end { continue }
+            if kept != j { cells[i].names.swap(kept, j) }
+            kept += 1
+        }
+        cells[i].names.truncate(kept)
+        rebuild(mut cells[i])
+    }
+    cells[i].names[0].value = .Number { value: end.to_f64() }
+}
+
+/// Preserve descriptor order when replacing an existing data value.
+priv fn put(mut vm: Realm, base: Value, key: str, v: Value) fails { Fault } {
+    if base is .Host { id } { return set_host_property(mut vm, id, key, v)? }
+    if !(base is .Object { .. }) && !(base is .Function { .. }) { return }
+    let raw = handle_of(vm, base) ?? fail Fault { reason: "invalid receiver" }
+    let i = slot(vm, raw)?
+    put_object(mut vm, base, i, key, v)?
+}
+
+/// Both ordinary receivers and host backing objects use the same descriptor semantics.
+priv fn put_object(mut vm: Realm, base: Value, i: u64, key: str, v: Value) fails { Fault } {
+    assert i < vm.heap.len()
+    let raw = handle_of(vm, base) ?? fail Fault { reason: "missing property owner" }
+    assert locate(vm, raw) == .Some(i)
+    if vm.heap.values_view()[i].array {
+        if key == "length" {
+            let n = number(v)
+            if uint32(n).to_f64() != n { fail Fault { reason: "array length" } }
+            resize(mut vm, i, uint32(n))
+            return
+        }
+        if array_index(key) is .Some(index) {
+            let old = stored_length(vm.heap.values_view()[i].names[0].value)
+            if index.to_f64() >= old {
+                let cells = vm.heap.values_mut()
+                cells[i].names[0].value = .Number { value: (index + 1).to_f64() }
+            }
+        }
+    }
+    if property(vm, base, key, false) is .Some((owner, j)) {
+        if !vm.heap.values_view()[owner].names[j].writable { return }
+        if i == owner {
+            let stored = pack(mut vm, v)?
+            let cells = vm.heap.values_mut()
+            cells[i].names[j].value = stored
+            return
+        }
+    }
+    assert property(vm, base, key, true).is_none()
+    let stored = pack(mut vm, v)?
+    append_binding(mut vm, i, Binding { name: key.clone(), value: stored })?
+}
+
+/// Deletion preserves the creation order of surviving keys.
+priv fn erase(mut vm: Realm, base: Value, key: str) -> bool fails { Fault } {
+    let .Some((i, j)) = property(vm, base, key, true) else { return true }
+    let cells = vm.heap.values_mut()
+    if !cells[i].names[j].configurable { return false }
+    assert cells[i].names[j].name == key
+    let _ = cells[i].names.remove(j) ?? fail Fault { reason: "property slot" }
+    rebuild(mut cells[i])
+    assert j <= cells[i].names.len()
+    true
+}
+
+priv struct Trace {
+    live: Vec<bool>
+    data: Vec<bool>
+    pending: Vec<u64> = []
+    hosts: Vec<u64> = []
+}
+
+/// Mark on enqueue: the worklist can never exceed the number of slots.
+priv fn mark(vm: Realm, mut trace: Trace, raw: u64) {
+    let i = locate(vm, raw) ?? return
+    if trace.live[i] { return }
+    assert trace.pending.len() < trace.live.len()
+    trace.live[i] = true
+    trace.pending.push(i)
+    assert trace.live[i]
+}
+
+/// Function cells trace their captured environment via the parent link.
+priv fn trace_value(vm: Realm, mut trace: Trace, value: Value) {
+    assert trace.live.len() == vm.heap.len()
+    if value is .Object { handle } { mark(vm, mut trace, handle) }
+    if value is .Host { id } {
+        trace.hosts.push(id)
+        if vm.host_objects.lookup(id) is .Some(raw) { mark(vm, mut trace, raw) }
+    }
+    if value is .Function { serial, .. } { mark(vm, mut trace, serial) }
+    assert trace.pending.len() <= vm.heap.len()
+}
+
+/// A host retry must root the operands already popped from the VM stack during suspension.
+pub fn pin_request(mut vm: Realm, call: Call) {
+    assert vm.waiting
+    assert vm.host_pins.is_empty()
+    vm.host_pins.push(call.receiver.clone())
+    vm.host_pins.append_move(call.args.clone())
+    if call.kind is .Set { result } { vm.host_pins.push(result.clone()) }
+    assert vm.host_pins.len() <= ARGS_MAX + 2
+}
+
+/// Release only after the cross-heap fixed point, before answering the same request.
+pub fn unpin_request(mut vm: Realm) {
+    assert vm.waiting
+    assert !vm.host_pins.is_empty()
+    vm.host_pins.clear()
+}
+
+/// Trace without sweeping so a host can follow edges back into JS before committing.
+priv fn reachable(vm: Realm, jobs: [Value]) -> Trace {
+    assert !vm.waiting || !vm.host_pins.is_empty()
+    let n = vm.heap.len()
+    let trace = Trace { live: Vec.filled(n, false), data: Vec.filled(vm.data.len(), false) }
+    mark(vm, mut trace, vm.root)
+    for (_, raw) in vm.prototypes { mark(vm, mut trace, raw) }
+    for frame in vm.frames {
+        mark(vm, mut trace, frame.scope)
+        trace_stored(vm, mut trace, frame.receiver)
+        for join in frame.joins { trace_value(vm, mut trace, join.receiver) }
+        if frame.iteration is .Some(state) {
+            trace_value(vm, mut trace, state.receiver)
+            trace_value(vm, mut trace, state.callback)
+            trace_value(vm, mut trace, state.this_arg)
+            trace_value(vm, mut trace, state.result)
+            trace_value(vm, mut trace, state.item)
+        }
+        for saved in frame.pending {
+            match saved.completion {
+                .Return { value } => trace_stored(vm, mut trace, value)
+                .Throw { value } => trace_value(vm, mut trace, value)
+                .Transfer { .. } => {}
+            }
+        }
+    }
+    trace_value(vm, mut trace, vm.exception)
+    for value in vm.stack { trace_stored(vm, mut trace, value) }
+    for body in vm.code {
+        for value in body.constants { trace_stored(vm, mut trace, value) }
+    }
+    for value in vm.host_pins { trace_value(vm, mut trace, value) }
+    for job in jobs { trace_value(vm, mut trace, job) }
+    for _ in 0..n {
+        let i = trace.pending.pop() ?? break
+        let cell = vm.heap.values_view()[i]
+        if cell.parent is .Some(parent) { mark(vm, mut trace, parent) }
+        if cell.prototype is .Some(proto) { mark(vm, mut trace, proto) }
+        for entry in cell.names { trace_stored(vm, mut trace, entry.value) }
+    }
+    assert trace.pending.is_empty()
+    trace
+}
+
+/// Return reachable host references, including references held by captured environments.
+pub fn host_roots(vm: Realm, jobs: [Value]) -> Vec<u64> {
+    let trace = reachable(vm, jobs)
+    assert trace.live.len() == vm.heap.len()
+    trace.hosts
+}
+
+/// Reverse sweep leaves unvisited dense indices unchanged.
+pub fn collect(mut vm: Realm, jobs: [Value]) -> u64 {
+    let trace = reachable(vm, jobs)
+    let n = vm.heap.len()
+    assert trace.live.len() == n
+    for offset in 0..n {
+        let i = n - offset - 1
+        if trace.live[i] { continue }
+        let key = vm.heap.keys_view()[i]
+        let removed = vm.heap.remove(key)
+        assert removed.is_some()
+        assert !vm.heap.contains(key)
+    }
+    let kept: u64 = 0
+    for live in trace.live { if live { kept += 1 } }
+    assert vm.heap.len() == kept
+    vm.bytes = 0
+    sweep_data(mut vm, trace.data)
+    let cells = vm.heap.values_mut()
+    for i in 0..cells.len() {
+        cells[i].bytes = measure(cells[i])
+        vm.bytes += cells[i].bytes
+    }
+    vm.live_cells = vm.heap.len()
+    vm.live_bytes = vm.bytes
+    for id in vm.host_objects.keys() {
+        let raw = vm.host_objects.lookup(id) ?? continue
+        if locate(vm, raw).is_none() { let _ = vm.host_objects.remove(id) ?? continue }
+    }
+    assert vm.host_objects.len() <= kept
+    n - vm.heap.len()
+}

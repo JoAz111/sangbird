@@ -1,0 +1,39 @@
+/// Unicode identifiers shared by JS and regular expressions.
+namespace regexp
+
+/// Search sorted inclusive Unicode intervals.
+priv fn in_ranges(table: [u32], c: u32) -> bool {
+    let lo: u64 = 0
+    let hi = table.len() / 2
+    // Ends: halve the remaining interval of inclusive pairs.
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if c < table[mid * 2] { hi = mid }
+        else if c > table[mid * 2 + 1] { lo = mid + 1 }
+        else { return true }
+    }
+    false
+}
+
+/// Test ID_Start or ID_Continue with ECMAScript additions.
+pub fn ident(c: u32, first: bool) -> bool {
+    if c < 128 {
+        return c == 36 || c == 95 || (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+            || (!first && c >= 48 && c <= 57)
+    }
+    if first { in_ranges(STARTS, c) } else { in_ranges(PARTS, c) }
+}
+
+/// Map ASCII hexadecimal digits to values, using 16 as a sentinel.
+priv fn digit(c: u32) -> u32 {
+    if c >= 48 && c <= 57 {
+        assert c - 48 < 10
+        return c - 48
+    }
+    if c >= 65 && c <= 70 {
+        assert c - 55 < 16
+        return c - 55
+    }
+    if c >= 97 && c <= 102 { return c - 87 }
+    16
+}

@@ -1,0 +1,36 @@
+/// Measure the same sequence through uncached, cold-start, and warmed width lookups.
+namespace gfxlab
+
+priv fn article(inv: Inventory) needs { std.sys.Fs, std.sys.Stdio, font_store.Installed }
+    fails { fonts.Invalid, std.sys.IoError } {
+    let choice = fonts.select(inv.faces,fonts.Request { families: ["serif"] },inv.generic)?
+    let face = open_face(choice)?
+    let data = std.sys.Fs.read_regular_bounded_nofollow("docs/architecture.md",1048576)?
+    let text = std.text.from_utf8_slice(data) ?? fail fonts.Invalid {}
+    let words = text.split_whitespace()
+    if words.is_empty() { fail fonts.Invalid {} }
+    std.sys.Stdio.eprintln("article vocabulary source=${words.len()} tokens, Times 16px")
+    for n in [100000u64,200000u64,400000u64] {
+        fonts.clear_words(mut face)
+        let total = 0.0
+        for mode in ["uncached","cold","warm"] {
+            let hits = 0u64
+            let sum = 0.0
+            let start = std.perf.now_ns()
+            for i in 0..n {
+                let at = i%words.len()
+                if mode == "uncached" { sum += fonts.measure(face,words[at],16.0)? }
+                else {
+                    let m = fonts.measure_word(mut face,words[at],16.0)?
+                    sum += m.width
+                    if m.hit { hits += 1 }
+                }
+            }
+            let ns = std.perf.now_ns()-start
+            if mode == "uncached" { total = sum }
+            if sum != total { fail fonts.Invalid {} }
+            let rate = n*1000000000/std.num.max(1u64,ns)
+            std.sys.Stdio.eprintln("words=$n $mode ns=$ns hits=$hits words/s=$rate")
+        }
+    }
+}
