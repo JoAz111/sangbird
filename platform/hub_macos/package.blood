@@ -5,7 +5,8 @@ Package {
     caps: []
     ffi: Ffi {
         symbols: [
-            "sb_usage", "getpid", "mach_task_self", "task_get_special_port", "bootstrap_register",
+            "sb_snapshot", "sb_texture", "sb_usage", "getpid", "mach_task_self",
+            "task_get_special_port", "bootstrap_register",
             "mach_port_allocate", "mach_port_insert_right", "mach_port_deallocate",
             "mach_port_mod_refs", "mach_msg", "mach_msg_destroy", "memcpy",
             "IOSurfaceLookupFromMachPort", "IOSurfaceGetWidth", "IOSurfaceGetHeight",
@@ -15,7 +16,7 @@ Package {
         macos: Link {
             c_sources: ["window.m"]
             c_flags: ["-fobjc-arc"]
-            frameworks: ["IOSurface", "CoreFoundation"]
+            frameworks: ["IOSurface", "CoreFoundation", "Metal"]
         }
     }
 }

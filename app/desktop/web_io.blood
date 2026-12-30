@@ -196,12 +196,7 @@ priv fn accept_web(mut s: State, tab: WebTab, data: [u8]) needs { hub_macos.Mach
     let pane = mounted_pane(s, tab.route) ?? return
     let width = tab.size.width
     let height = tab.size.height
-    let bgra = hub_macos.pixels(tab.stores, data, width, height) ?? return
-    let pixels = Vec.filled<u32>(width*height, 0)
-    for i in 0..pixels.len() {
-        pixels[i] = (std.bytes.load_u32_le(bgra, i*4) << 8) | 255
-    }
-    s.cards[pane].surface = .Some(compositor.Surface { width, height, pixels: move pixels })
+    if !hub_macos.snapshot(tab.stores, data, width, height, pane) { return }
     s.cards[pane].dirty = true
     s.web_changed = true
 }

@@ -369,7 +369,9 @@ pub fn main() -> u8 {
                 options.screenshot.is_some() || options.session_file.is_some())) {
                 return run(options)
             }
-            provide { hub_macos.Mach, views.Installed, Bitmap } { web_window(options) }
+            provide { hub_macos.Mach, views.Installed, Bitmap, ui.MacUnsafeHost } {
+                web_window(options)
+            }
         } catch { usage => cli.report(usage) }
     }
 }

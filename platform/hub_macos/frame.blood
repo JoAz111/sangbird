@@ -114,6 +114,26 @@ pub fn present(p: Ports, mut s: Stores, data: [u8], w: u32, h: u32, ratio: f64)
 /// A stale size must still return credit, but can never become a texture.
 pub fn current(s: Stores) -> bool { s.presented }
 
+/// Snapshot an accepted front while the producer is still forbidden to write to it.
+pub fn snapshot(s: Stores, data: [u8], w: u64, h: u64, pane: u64) -> bool needs { Mach } {
+    if data.len != 36 || !s.presented || std.bytes.load_u32_le(data, 16) != s.front {
+        return false
+    }
+    if std.os.target() is .MacOs {
+        let surface = Mach.lookup(port(s, s.front) ?? return false)
+        if surface == 0 { return false }
+        defer Mach.drop_surface(surface)
+        return Mach.format(surface) == 0x42475241 && Mach.snapshot(pane, surface, w, h) == 1
+    }
+    false
+}
+
+/// A snapshot can be borrowed only during the main-thread bind operation.
+pub fn texture(pane: u64, clear: bool) -> u64 needs { Mach } {
+    if std.os.target() is .MacOs { return Mach.texture(pane, if clear { 1u64 } else { 0u64 }) }
+    0
+}
+
 /// Copy only the visible BGRA rows of an accepted front under a read lock.
 pub fn pixels(s: Stores, data: [u8], w: u64, h: u64) -> Option<Vec<u8>> needs { Mach } {
     if data.len != 36 || !s.presented || std.bytes.load_u32_le(data, 16) != s.front {

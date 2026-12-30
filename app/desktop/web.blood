@@ -21,32 +21,56 @@ priv linear struct WebTab {
     crashed: bool = false
 }
 
+/// Bind only a fresh, completed Metal texture. A missing snapshot clears stale content.
+priv fn bind_card(mut card: Card, mut w: ui.Window, pane: u64) needs {
+    ui.WindowHost, hub_macos.Mach, ui.MacUnsafeHost
+} {
+    card.dirty = false
+    let slot = ui.ExternalSlot.new(pane.to_u32()+1) ?? return
+    let handle = hub_macos.texture(pane, false)
+    defer { let _ = hub_macos.texture(pane, true) }
+    if handle != 0 && w.bind_external(slot, .MetalTexture, handle, true) {
+        card.image = .Some(ui.ImageId.external(slot))
+        return
+    }
+    w.clear_external(slot)
+    card.image = .None
+    if card.problem.is_empty() { card.problem = "Page texture unavailable" }
+}
+
+/// Bind before the next draw so input never waits for an extra upload turn.
+priv fn bind_pending(mut s: State, mut r: ui.app.Runner<ui.app.Main, Msg>) needs {
+    ui.WindowHost, hub_macos.Mach, ui.MacUnsafeHost
+} {
+    for i in 0..s.cards.len() {
+        if !s.cards[i].dirty { continue }
+        let _ = r.with_window(ui.app.MAIN) { mut w => bind_card(mut s.cards[i], mut w, i) }
+        r.invalidate(ui.app.MAIN)
+        r.wake_now()
+    }
+}
+
 /// New routes are never derived from pane positions.
 priv fn reconcile_web(mut s: State, mut w: ui.Window) -> bool needs { ui.WindowHost } {
     let rects = shell.panes(s.view, s.snap)
     let changed = rects.len() != s.cards.len()
     // Ends: each iteration removes one of at most four cards.
     while s.cards.len() > rects.len() {
-        let card = s.cards.pop() ?? break
-        if card.image is .Some(id) { w.release_image(id) }
+        let _ = s.cards.pop() ?? break
+        if ui.ExternalSlot.new(s.cards.len().to_u32()+1) is .Some(slot) { w.clear_external(slot) }
     }
     for i in 0..rects.len() {
         if s.cards.len() == i { s.cards.push(Card {}) }
         let key = source(s.snap.space, rects[i], i)
         if key != s.cards[i].source {
             if !resized(mut s.cards[i], key) {
-                if s.cards[i].image is .Some(id) { w.release_image(id) }
+                if ui.ExternalSlot.new(i.to_u32()+1) is .Some(slot) { w.clear_external(slot) }
                 s.cards[i] = Card { source: key.clone(), loading: true }
                 if key is .Some(k) {
                     let route = channel.Route { renderer: k.tab.value, document: k.tab.value }
                     s.cards[i].endpoint = .Some(route)
                 }
             }
-            changed = true
-        }
-        if s.cards[i].dirty {
-            repaint(mut s.cards[i], mut w)
-            s.cards[i].surface = .None
             changed = true
         }
     }
@@ -166,7 +190,8 @@ priv fn web_pump(mut s: State, p: hub_macos.Ports, mut tabs: Vec<WebTab>, mut re
 /// Share the native and headless runner. Capture only after upload and one more draw.
 priv fn web_loop(mut s: State, mut session: hub_macos.Session, options: Options,
     mut runner: ui.app.Runner<ui.app.Main, Msg>, mut ids: navigation.Routes) -> u8 needs {
-    hub_macos.Mach, views.Engine, std.sys.Clock, std.sys.Fs, std.sys.Net, ui.WindowHost
+    hub_macos.Mach, views.Engine, std.sys.Clock, std.sys.Fs, std.sys.Net, ui.WindowHost,
+    ui.MacUnsafeHost
 } {
     let tabs = Vec.new_linear<WebTab>()
     defer {
@@ -194,6 +219,7 @@ priv fn web_loop(mut s: State, mut session: hub_macos.Session, options: Options,
         }
         if !hub_macos.running(mut session) { return 1 }
         if !web_pump(mut s, session.ports, mut tabs, mut ready) { return 1 }
+        bind_pending(mut s, mut runner)
         if !tabs.is_empty() && tabs[tabs.len()-1].id == 0 {
             if waiting_since == 0 { waiting_since = elapsed }
             if elapsed-waiting_since > 10000000000 { return 1 }
@@ -210,7 +236,7 @@ priv fn web_loop(mut s: State, mut session: hub_macos.Session, options: Options,
 /// Every window gets a new profile, even if the user's Ladybird UI is already open.
 priv fn web_window(options: Options) -> u8 needs {
     std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Net,
-    hub_macos.Mach, views.Engine, ui.WindowHost
+    hub_macos.Mach, views.Engine, ui.WindowHost, ui.MacUnsafeHost
 } {
     let .Some(program) = hub_macos.application() else {
         std.sys.Stdio.eprintln("Need pinned Ladybird. Set SANGBIRD_LADYBIRD or use --offline.")
@@ -234,6 +260,7 @@ priv fn web_window(options: Options) -> u8 needs {
         ui.app.Runner.open_headless<ui.app.Main, Msg>(backing)
     } else { ui.app.Runner.open<ui.app.Main, Msg>() }
     defer runner.close()
+    defer { for pane in 0..4 { let _ = hub_macos.texture(pane, true) } }
     runner.set_idle_wait_ms(16)
     let status = if options.speed {
         measure(mut s, session.ports, mut runner, mut ids)

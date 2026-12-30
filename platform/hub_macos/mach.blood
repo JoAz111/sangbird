@@ -3,6 +3,10 @@ namespace hub_macos
 
 pub extern service Mach {
     @target(os: "macos")
+    priv fn snapshot(pane: u64, surface: u64, w: u64, h: u64) -> u64 = "sb_snapshot";
+    @target(os: "macos")
+    priv fn texture(pane: u64, clear: u64) -> u64 = "sb_texture";
+    @target(os: "macos")
     priv fn usage(@ptr mut rss: [u64]) -> u64 = "sb_usage";
     @target(os: "macos")
     priv fn pid() -> i32 = "getpid";
