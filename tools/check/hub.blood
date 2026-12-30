@@ -8,7 +8,8 @@ priv fn hub_members() -> Vec<Member> {
         Member {
             path: "platform/hub_macos", name: "hub_macos",
             symbols: .Some([
-                "getpid", "mach_task_self", "task_get_special_port", "bootstrap_register",
+                "sb_usage", "getpid", "mach_task_self", "task_get_special_port",
+                "bootstrap_register",
                 "mach_port_allocate", "mach_port_insert_right", "mach_port_deallocate",
                 "mach_port_mod_refs", "mach_msg", "mach_msg_destroy", "memcpy",
                 "IOSurfaceLookupFromMachPort", "IOSurfaceGetWidth", "IOSurfaceGetHeight",

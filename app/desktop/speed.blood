@@ -1,0 +1,201 @@
+/// Closed-loop local workloads. The reference ends at Hub acceptance, before card upload.
+namespace desktop
+
+/// Build content inside the renderer to stay below the inline message limit.
+priv fn workload(index: u64) -> str {
+    let kind = (index-1)%4
+    let page = "<!doctype html><title>local</title><body style='font:24px serif'>"
+    if kind == 3 {
+        page.push("<input autofocus style='width:90%;font-size:28px'>")
+        page.push("<script>oninput=()=>document.body.style.background=")
+        page.push("document.querySelector('input').value.length%2?'pink':'white'</script>")
+    } else if kind == 2 {
+        page.push("<div style='width:500px;height:500px;background:blue'></div>")
+        page.push("<script>let i=0;function frame(){document.body.firstChild.style.marginLeft=")
+        page.push("(i++%400)+'px';requestAnimationFrame(frame)}frame()</script>")
+    } else {
+        if kind == 1 {
+            page.push("<style>main{display:grid;grid-template-columns:repeat(5,1fr)}")
+            page.push("p{box-shadow:0 0 12px #987;border-radius:10px;padding:20px}</style>")
+        }
+        page.push("<main></main><script>document.querySelector('main').innerHTML=")
+        page.push("'<p>The quick brown fox jumps over the lazy dog. A long local article.</p>'")
+        page.push(".repeat(1200);let n=0;onwheel=()=>{document.title='wheel'+(++n);")
+        page.push("document.body.style.background=n%2?'#fffefe':'white'}</script>")
+    }
+    page
+}
+
+/// Nearest-rank quantiles; sort only after the timed interval.
+priv fn distribution(mut times: Vec<u64>) -> str {
+    times.sort()
+    let n = times.len()
+    if n == 0 { return "empty" }
+    "${times[(n-1)/2]}/${times[(95*n-1)/100]}/${times[(99*n-1)/100]}"
+}
+
+/// Accumulate nanoseconds at the boundaries, retaining microseconds in reports.
+priv struct Sample {
+    delay: Vec<u64> = []
+    gaps: Vec<u64> = []
+    misses: Vec<u64> = []
+    last: u64 = 0
+    sent: u64 = 0
+    first: u64 = 0
+    cpu: u64 = 0
+    start: u64 = 0
+    lost: u64 = 0
+}
+
+/// Count frame periods beyond one, rounded to the nearest 60 Hz interval.
+priv fn record(mut sample: Sample, now: u64) {
+    if sample.last != 0 {
+        let gap = now-sample.last
+        sample.gaps.push(gap/1000)
+        sample.misses.push(((gap+8333333)/16666667).saturating_sub(1))
+    }
+    sample.delay.push((now-sample.sent)/1000)
+    sample.last = now
+}
+
+/// Print CPU as percent of one core and end-of-phase resident memory.
+priv fn report(label: str, mut sample: Sample) needs {
+    std.sys.Stdio, hub_macos.Mach, std.sys.Clock
+} {
+    let now = std.sys.Clock.now()
+    let usage = hub_macos.usage()
+    let cpu = (usage.0-sample.cpu)*1000/(now-sample.start)
+    let delay = distribution(mut sample.delay)
+    let gap = distribution(mut sample.gaps)
+    let missed = distribution(mut sample.misses)
+    std.sys.Stdio.eprintln("$label first_us=${sample.first} delay=$delay gap=$gap missed=$missed")
+    std.sys.Stdio.eprintln("cpu=${cpu/10}.${cpu%10}% rss=${usage.1}MiB lost=${sample.lost}")
+}
+
+/// Warm up each view; allow exactly one outstanding stimulus, including the tab switch.
+priv fn series(mut s: State, p: hub_macos.Ports, mut tabs: Vec<WebTab>, mut ready: bool,
+    mut runner: ui.app.Runner<ui.app.Main, Msg>, mut ids: navigation.Routes, kind: u64)
+    -> bool needs {
+    hub_macos.Mach, views.Engine, std.sys.Clock, std.sys.Fs, std.sys.Net, ui.WindowHost,
+    std.sys.Stdio
+} {
+    let began = std.sys.Clock.now()
+    let sample = Sample {}
+    let pending = 0u64
+    let old = s.snap.space.selected ?? return false
+    s.speed = kind
+    open(mut s, .Today, WELCOME, "")
+    let current = s.snap.space.selected ?? return false
+    runner.invalidate(ui.app.MAIN)
+    for _ in 0..50000 {
+        if pending > 0 { runner.wake_now() }
+        if !turn(mut s, mut runner, mut ids) { return false }
+        let now = std.sys.Clock.now()
+        if now-began > 90000000000 || sample.lost >= 8 {
+            std.sys.Stdio.eprintln("timeout n=${sample.delay.len()} first=${sample.first}")
+            for i in 0..tabs.len() {
+                std.sys.Stdio.eprintln("${tabs[i].title} input=${tabs[i].input}")
+                std.sys.Stdio.eprintln("present=${tabs[i].presents} accept=${tabs[i].accepts}")
+            }
+            return false
+        }
+        if pending > 0 {
+            pending -= 1
+            if pending == 0 {
+                if sample.first == 0 { sample.first = (now-began)/1000 }
+                if sample.sent != 0 { record(mut sample, now) }
+                sample.sent = 0
+            }
+        }
+        if sample.sent > 0 && now-sample.sent > 3000000000 && pending == 0 {
+            sample.lost += 1
+            sample.sent = 0
+        }
+        if sample.delay.len() == 20 {
+            report("case=$kind", mut sample)
+            return true
+        }
+        if sample.first > 0 && now-began > 600000000 && sample.sent == 0 && pending == 0 {
+            if sample.start == 0 {
+                sample.start = now
+                sample.cpu = hub_macos.usage().0
+            }
+            sample.sent = now
+            if kind == 9 {
+                let item = if sample.delay.len()%2 == 0 { old } else { current }
+                act(mut s, .Select { item })
+                runner.invalidate(ui.app.MAIN)
+                continue
+            }
+            stimulus(mut s, kind)
+        }
+        if !web_pump(mut s, p, mut tabs, mut ready) { return false }
+        if !s.cards.is_empty() && s.cards[0].dirty && pending == 0 {
+            if kind > 4 && kind < 9 {
+                reference(mut sample, began)
+                s.cards[0].dirty = false
+                runner.wake_now()
+            } else { pending = 2 }
+            runner.invalidate(ui.app.MAIN)
+        }
+        if s.web_changed { runner.invalidate(ui.app.MAIN) }
+        s.web_changed = false
+    }
+    false
+}
+
+/// Stop the receive-only timer before the next UI turn.
+priv fn reference(mut sample: Sample, began: u64) needs { std.sys.Clock } {
+    let accepted = std.sys.Clock.now()
+    if sample.first == 0 { sample.first = (accepted-began)/1000 }
+    if sample.sent != 0 { record(mut sample, accepted) }
+    sample.sent = 0
+}
+
+test "nearest ranks count one missed refresh for a 33ms gap" {
+    let sample = Sample { last: 1000000, sent: 32000000 }
+    record(mut sample, 34000000)
+    assert sample.misses == [1u64]
+    assert sample.delay == [2000u64]
+    let ranks = [i for i in 1..101]
+    assert distribution(mut ranks) == "50/95/99"
+}
+
+/// Animation is autonomous; other workloads enter through the normal validated queue.
+priv fn stimulus(mut s: State, kind: u64) {
+    match (kind-1)%4 {
+        3 => enqueue(mut s.cards[0], .Text {
+            text: "a", marked: false, start_utf16: 0, length_utf16: 0
+        })
+        2 => {}
+        _ => enqueue(mut s.cards[0], .Scroll { dx: 0, dy: 60, phase: .None })
+    }
+}
+
+/// Interleave each card run and its receive-only control in the same private Hub.
+priv fn measure(mut s: State, p: hub_macos.Ports, mut runner: ui.app.Runner<ui.app.Main, Msg>,
+    mut ids: navigation.Routes) -> u8 needs {
+    hub_macos.Mach, views.Engine, std.sys.Clock, std.sys.Fs, std.sys.Net, ui.WindowHost,
+    std.sys.Stdio
+} {
+    let tabs = Vec.new_linear<WebTab>()
+    defer { Vec.drain_with<WebTab>(move tabs) { move tab => close_tab(p, move tab) } }
+    if !hub_macos.send(p, hub_macos.encode_initialize()) { return 1 }
+    let ready = false
+    for kind in [1u64, 5, 6, 2, 3, 7, 8, 4, 9] {
+        std.sys.Stdio.eprintln("begin $kind")
+        if !series(mut s, p, mut tabs, mut ready, mut runner, mut ids, kind) { return 1 }
+        if kind == 1 {
+            let size = tabs[0].size
+            std.sys.Stdio.eprintln("${size.width}x${size.height} scale=${size.scale_milli}")
+            let idle = Sample { start: std.sys.Clock.now(), cpu: hub_macos.usage().0 }
+            for _ in 0..50000 {
+                if !turn(mut s, mut runner, mut ids) { return 1 }
+                if !web_pump(mut s, p, mut tabs, mut ready) { return 1 }
+                if std.sys.Clock.now()-idle.start >= 2000000000 { break }
+            }
+            report("idle", mut idle)
+        }
+    }
+    0
+}

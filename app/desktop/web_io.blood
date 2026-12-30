@@ -132,7 +132,11 @@ priv fn update_web(mut s: State, p: hub_macos.Ports, mut tab: WebTab)
         }
         if !tab.started {
             let url = tab.url.clone()
-            if !web_command(p, mut tab, .Navigate(move url)) { return false }
+            if s.speed > 0 {
+                let html = workload(s.speed)
+                let load = hub_macos.encode_view_load_html(tab.id, std.bytes.of_str(html))
+                if !hub_macos.send(p, load) { return false }
+            } else if !web_command(p, mut tab, .Navigate(move url)) { return false }
             tab.started = true
         }
     }
@@ -230,13 +234,16 @@ priv fn deliver_web(mut s: State, p: hub_macos.Ports, mut tabs: Vec<WebTab>,
         selection_reply(mut s, mut tabs[i], data)
     }
     if hub_macos.route_view_present_backing_store(data) == .Some(id) {
+        tabs[i].presents += 1
         let size = tabs[i].size
         return hub_macos.present(p, mut tabs[i].stores, data, size.width.to_u32(),
             size.height.to_u32(), size.scale_milli.to_f64()/1000.0)
     }
     if hub_macos.route_view_accept_presented_backing_store(data) == .Some(id) {
+        tabs[i].accepts += 1
         if data.len == 36 { tabs[i].accepted = std.slice.to_vec(data) }
-        accept_web(mut s, tabs[i], data)
+        if s.speed <= 4 || s.speed == 9 { accept_web(mut s, tabs[i], data) }
+        else if mounted_pane(s, tabs[i].route) is .Some(slot) { s.cards[slot].dirty = true }
     }
     if hub_macos.route_view_clear_backing_stores(data) == .Some(id) {
         tabs[i].accepted = []

@@ -3,6 +3,8 @@ namespace hub_macos
 
 pub extern service Mach {
     @target(os: "macos")
+    priv fn usage(@ptr mut rss: [u64]) -> u64 = "sb_usage";
+    @target(os: "macos")
     priv fn pid() -> i32 = "getpid";
     @target(os: "macos")
     priv fn task() -> u32 = "mach_task_self";
@@ -45,6 +47,16 @@ pub extern service Mach {
     priv fn unlock(s: u64, flags: u32, seed: u64) -> i32 = "IOSurfaceUnlock";
     @target(os: "macos")
     priv fn drop_surface(s: u64) = "CFRelease";
+}
+
+/// Return process CPU nanoseconds and resident MiB without spawning a sampler.
+pub fn usage() -> (u64, u64) needs { Mach } {
+    let bytes: [u64; 1] = [0]
+    if std.os.target() is .MacOs {
+        let cpu = Mach.usage(mut bytes)
+        return (cpu, bytes[0]/1048576)
+    }
+    (0, 0)
 }
 
 /// Linear owner of the listener and both ends until bootstrap transfers one receive right.

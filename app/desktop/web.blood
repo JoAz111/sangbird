@@ -3,6 +3,8 @@ namespace desktop
 
 /// Tab identity outlives a pane. Hidden tabs keep their Hub view but no UI texture.
 priv linear struct WebTab {
+    presents: u64 = 0
+    accepts: u64 = 0
     route: channel.Route
     id: u64 = 0
     stores: hub_macos.Stores
@@ -226,13 +228,16 @@ priv fn web_window(options: Options) -> u8 needs {
     let ids = navigation.Routes.open()
     defer navigation.Routes.dispose(move ids)
     let session = hub_macos.launch(program, root) ?? return 2
-    let backing: ui.BackingScale = if options.scale == 2 { .Retina2x } else { .Scale1x }
-    let runner = if options.screenshot.is_some() {
+    let retina = options.scale == 2 || options.speed
+    let backing: ui.BackingScale = if retina { .Retina2x } else { .Scale1x }
+    let runner = if options.screenshot.is_some() || options.speed {
         ui.app.Runner.open_headless<ui.app.Main, Msg>(backing)
     } else { ui.app.Runner.open<ui.app.Main, Msg>() }
     defer runner.close()
     runner.set_idle_wait_ms(16)
-    let status = web_loop(mut s, mut session, options, mut runner, mut ids)
+    let status = if options.speed {
+        measure(mut s, session.ports, mut runner, mut ids)
+    } else { web_loop(mut s, mut session, options, mut runner, mut ids) }
     if !hub_macos.stop(move session) { return 1 }
     status
 }
