@@ -3,6 +3,12 @@ namespace hub_macos
 
 pub extern service Mach {
     @target(os: "macos")
+    priv fn display(action: u64, @ptr mut out: [u64]) = "sb_display";
+    @target(os: "macos")
+    priv fn watch(port: u32) -> i32 = "sb_watch";
+    @target(os: "macos")
+    priv fn rearm(stop: u64) = "sb_rearm";
+    @target(os: "macos")
     priv fn snapshot(pane: u64, surface: u64, w: u64, h: u64) -> u64 = "sb_snapshot";
     @target(os: "macos")
     priv fn texture(pane: u64, clear: u64) -> u64 = "sb_texture";
@@ -51,6 +57,17 @@ pub extern service Mach {
     priv fn unlock(s: u64, flags: u32, seed: u64) -> i32 = "IOSurfaceUnlock";
     @target(os: "macos")
     priv fn drop_surface(s: u64) = "CFRelease";
+}
+
+/// Return the one-shot readiness descriptor; the platform owns both pipe ends.
+pub fn watch(p: Ports) -> i32 needs { Mach } {
+    if std.os.target() is .MacOs { return Mach.watch(p.incoming) }
+    -1
+}
+
+/// Close the UI watcher first on shutdown. A normal rearm consumes the wake byte.
+pub fn rearm(stop: bool) needs { Mach } {
+    if std.os.target() is .MacOs { Mach.rearm(if stop { 1u64 } else { 0u64 }) }
 }
 
 /// Return process CPU nanoseconds and resident MiB without spawning a sampler.

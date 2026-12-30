@@ -74,33 +74,34 @@ priv fn report(label: str, mut sample: Sample) needs {
 
 /// Warm up each view; allow exactly one outstanding stimulus, including the tab switch.
 priv fn series(mut s: State, p: hub_macos.Ports, mut tabs: Vec<WebTab>, mut ready: bool,
-    mut runner: ui.app.Runner<ui.app.Main, Msg>, mut ids: navigation.Routes, kind: u64)
+    mut runner: ui.app.Runner<ui.app.Main, Msg>, mut ids: navigation.Routes, kind: u64,
+    wake: ui.FdWake)
     -> bool needs {
     hub_macos.Mach, views.Engine, std.sys.Clock, std.sys.Fs, std.sys.Net, ui.WindowHost,
     std.sys.Stdio, ui.MacUnsafeHost
 } {
     let began = std.sys.Clock.now()
     let sample = Sample {}
-    let pending = 0u64
+    let pending = false
     let old = s.snap.space.selected ?? return false
     s.speed = kind
     open(mut s, .Today, WELCOME, "")
     let current = s.snap.space.selected ?? return false
     runner.invalidate(ui.app.MAIN)
+    runner.wake_now()
+    runner.set_idle_wait_ms(100)
     for _ in 0..50000 {
-        if pending > 0 { runner.wake_now() }
+        if pending { runner.wake_now() }
         if !turn(mut s, mut runner, mut ids) { return false }
         let now = std.sys.Clock.now()
         if expired(sample, now-began, tabs) { return false }
-        if pending > 0 {
-            pending -= 1
-            if pending == 0 {
-                if sample.first == 0 { sample.first = (now-began)/1000 }
-                if sample.sent != 0 { record(mut sample, now) }
-                sample.sent = 0
-            }
+        if pending {
+            pending = false
+            if sample.first == 0 { sample.first = (now-began)/1000 }
+            if sample.sent != 0 { record(mut sample, now) }
+            sample.sent = 0
         }
-        if sample.sent > 0 && now-sample.sent > 3000000000 && pending == 0 {
+        if sample.sent > 0 && now-sample.sent > 3000000000 {
             sample.lost += 1
             sample.sent = 0
         }
@@ -109,7 +110,7 @@ priv fn series(mut s: State, p: hub_macos.Ports, mut tabs: Vec<WebTab>, mut read
             return true
         }
         let warm = if kind == 3 || kind == 7 { 0u64 } else { 600000000u64 }
-        if sample.first > 0 && now-began > warm && sample.sent == 0 && pending == 0 {
+        if sample.first > 0 && now-began > warm && sample.sent == 0 {
             if sample.start == 0 {
                 sample.start = now
                 sample.cpu = hub_macos.usage().0
@@ -119,12 +120,13 @@ priv fn series(mut s: State, p: hub_macos.Ports, mut tabs: Vec<WebTab>, mut read
                 let item = if sample.delay.len()%2 == 0 { old } else { current }
                 act(mut s, .Select { item })
                 runner.invalidate(ui.app.MAIN)
+                runner.wake_now()
                 continue
             }
             stimulus(mut s, kind)
         }
-        if !web_pump(mut s, p, mut tabs, mut ready) { return false }
-        if !s.cards.is_empty() && s.cards[0].dirty && pending == 0 {
+        if !web_pump(mut s, p, mut tabs, mut ready, wake) { return false }
+        if !s.cards.is_empty() && s.cards[0].dirty {
             if kind > 4 && kind < 9 {
                 reference(mut sample, began)
                 s.cards[0].dirty = false
@@ -132,7 +134,7 @@ priv fn series(mut s: State, p: hub_macos.Ports, mut tabs: Vec<WebTab>, mut read
             } else {
                 bind_pending(mut s, mut runner)
                 if s.cards[0].image.is_none() { return false }
-                pending = 1
+                pending = true
             }
             runner.invalidate(ui.app.MAIN)
         }
@@ -183,7 +185,7 @@ priv fn stimulus(mut s: State, kind: u64) {
 
 /// Interleave each card run and its receive-only control in the same private Hub.
 priv fn measure(mut s: State, p: hub_macos.Ports, mut runner: ui.app.Runner<ui.app.Main, Msg>,
-    mut ids: navigation.Routes) -> u8 needs {
+    mut ids: navigation.Routes, wake: ui.FdWake) -> u8 needs {
     hub_macos.Mach, views.Engine, std.sys.Clock, std.sys.Fs, std.sys.Net, ui.WindowHost,
     std.sys.Stdio, ui.MacUnsafeHost
 } {
@@ -193,14 +195,15 @@ priv fn measure(mut s: State, p: hub_macos.Ports, mut runner: ui.app.Runner<ui.a
     let ready = false
     for kind in [1u64, 5, 6, 2, 3, 7, 8, 4, 9] {
         std.sys.Stdio.eprintln("begin $kind")
-        if !series(mut s, p, mut tabs, mut ready, mut runner, mut ids, kind) { return 1 }
+        if !series(mut s, p, mut tabs, mut ready, mut runner, mut ids, kind, wake) { return 1 }
         if kind == 1 {
             let size = tabs[0].size
             std.sys.Stdio.eprintln("${size.width}x${size.height} scale=${size.scale_milli}")
             let idle = Sample { start: std.sys.Clock.now(), cpu: hub_macos.usage().0 }
+            runner.set_idle_wait_ms(2000)
             for _ in 0..50000 {
                 if !turn(mut s, mut runner, mut ids) { return 1 }
-                if !web_pump(mut s, p, mut tabs, mut ready) { return 1 }
+                if !web_pump(mut s, p, mut tabs, mut ready, wake) { return 1 }
                 bind_pending(mut s, mut runner)
                 if std.sys.Clock.now()-idle.start >= 2000000000 { break }
             }

@@ -110,14 +110,19 @@ priv fn host_service(mut s: State, mut ids: navigation.Routes, mut pool: Vec<ren
 }
 
 /// Keep process, document and animation deadlines independent of the idle runner.
-priv fn schedule(s: State, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
+priv fn page_deadline(s: State) -> Option<u64> {
     let busy = s.polling
     for c in s.cards {
         if c.dirty || c.pending.is_some() || views.queued(c.queue) { busy = true }
     }
     let due = next_wake(s) ?? std.u64.MAX
-    if s.installed_hub { due = std.num.min(due, s.page_ms+16) }
     if busy { due = std.num.min(due, s.page_ms+4) }
-    if due != std.u64.MAX { sh.at("page timers", due*1000000, .Wake) }
+    if due == std.u64.MAX { return .None }
+    .Some(due)
+}
+
+/// Hub messages have their own FD wake; only real deadlines need a timer.
+priv fn schedule(s: State, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
+    if page_deadline(s) is .Some(due) { sh.at("page timers", due*1000000, .Wake) }
     if s.slide is .Some(t) { sh.at("slide", t.at+8333333, .Wake) }
 }

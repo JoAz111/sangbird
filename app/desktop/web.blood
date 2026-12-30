@@ -3,6 +3,8 @@ namespace desktop
 
 /// Tab identity outlives a pane. Hidden tabs keep their Hub view but no UI texture.
 priv linear struct WebTab {
+    display: u64 = 0
+    hz: u64 = 0
     presents: u64 = 0
     accepts: u64 = 0
     route: channel.Route
@@ -144,8 +146,8 @@ priv fn reply(mut tabs: Vec<WebTab>, data: [u8], mut ready: bool, p: hub_macos.P
 }
 
 /// Cap packet handling separately from user input to give AppKit a turn under load.
-priv fn web_pump(mut s: State, p: hub_macos.Ports, mut tabs: Vec<WebTab>, mut ready: bool)
-    -> bool needs { hub_macos.Mach, views.Engine, std.sys.Fs } {
+priv fn web_pump(mut s: State, p: hub_macos.Ports, mut tabs: Vec<WebTab>, mut ready: bool,
+    wake: ui.FdWake) -> bool needs { hub_macos.Mach, views.Engine, std.sys.Fs, ui.WindowHost } {
     for _ in 0..views.EVENTS_PER_TURN {
         let packet = hub_macos.receive(p, 0) ?? return false
         let .Some(msg) = move packet else { break }
@@ -172,6 +174,8 @@ priv fn web_pump(mut s: State, p: hub_macos.Ports, mut tabs: Vec<WebTab>, mut re
         }
         if !deliver_web(mut s, p, mut tabs, move msg) { return false }
     }
+    hub_macos.rearm(false)
+    if !wake.rearm() { return false }
     if !ready { return true }
     if !sync_tabs(s, p, mut tabs) { return false }
     for i in 0..tabs.len() {
@@ -188,7 +192,7 @@ priv fn web_pump(mut s: State, p: hub_macos.Ports, mut tabs: Vec<WebTab>, mut re
 }
 
 /// Share the native and headless runner. Capture only after upload and one more draw.
-priv fn web_loop(mut s: State, mut session: hub_macos.Session, options: Options,
+priv fn web_loop(mut s: State, mut session: hub_macos.Session, options: Options, wake: ui.FdWake,
     mut runner: ui.app.Runner<ui.app.Main, Msg>, mut ids: navigation.Routes) -> u8 needs {
     hub_macos.Mach, views.Engine, std.sys.Clock, std.sys.Fs, std.sys.Net, ui.WindowHost,
     ui.MacUnsafeHost
@@ -198,6 +202,7 @@ priv fn web_loop(mut s: State, mut session: hub_macos.Session, options: Options,
         Vec.drain_with<WebTab>(move tabs) { move tab => close_tab(session.ports, move tab) }
     }
     if !hub_macos.send(session.ports, hub_macos.encode_initialize()) { return 1 }
+    defer { let _ = hub_macos.display(false, true) }
     let ready = false
     let waiting_since = 0u64
     let start = std.sys.Clock.now()
@@ -218,7 +223,8 @@ priv fn web_loop(mut s: State, mut session: hub_macos.Session, options: Options,
                 !s.cards[0].loading && elapsed > 2500000000
         }
         if !hub_macos.running(mut session) { return 1 }
-        if !web_pump(mut s, session.ports, mut tabs, mut ready) { return 1 }
+        if !web_pump(mut s, session.ports, mut tabs, mut ready, wake) { return 1 }
+        if !refresh_window(s, session.ports, mut tabs) { return 1 }
         bind_pending(mut s, mut runner)
         if !tabs.is_empty() && tabs[tabs.len()-1].id == 0 {
             if waiting_since == 0 { waiting_since = elapsed }
@@ -226,6 +232,7 @@ priv fn web_loop(mut s: State, mut session: hub_macos.Session, options: Options,
         } else { waiting_since = 0 }
         if uploaded || s.web_changed {
             runner.invalidate(ui.app.MAIN)
+            runner.wake_now()
             s.web_changed = false
         }
     }
@@ -261,10 +268,31 @@ priv fn web_window(options: Options) -> u8 needs {
     } else { ui.app.Runner.open<ui.app.Main, Msg>() }
     defer runner.close()
     defer { for pane in 0..4 { let _ = hub_macos.texture(pane, true) } }
-    runner.set_idle_wait_ms(16)
-    let status = if options.speed {
-        measure(mut s, session.ports, mut runner, mut ids)
-    } else { web_loop(mut s, mut session, options, mut runner, mut ids) }
+    runner.set_idle_wait_ms(0)
+    if options.speed { s.speed = 1 }
+    let status = watched(mut s, mut session, options, mut runner, mut ids)
     if !hub_macos.stop(move session) { return 1 }
+    status
+}
+
+/// Open the UI before arming the Hub. Always close the FD watch before its descriptor.
+priv fn watched(mut s: State, mut session: hub_macos.Session, options: Options,
+    mut runner: ui.app.Runner<ui.app.Main, Msg>, mut ids: navigation.Routes) -> u8 needs {
+    hub_macos.Mach, views.Engine, std.sys.Clock, std.sys.Fs, std.sys.Net, ui.WindowHost,
+    ui.MacUnsafeHost, std.sys.Stdio
+} {
+    if !turn(mut s, mut runner, mut ids) { return 1 }
+    let fd = hub_macos.watch(session.ports)
+    if fd < 0 { return 1 }
+    defer hub_macos.rearm(true)
+    let source: Option<ui.FdWake> = .None
+    let _ = runner.with_window(ui.app.MAIN) { mut w => source = w.watch_fd(fd) }
+    let wake = source ?? return 1
+    defer wake.close()
+    runner.set_idle_wait_ms(if options.screenshot.is_some() { 250u64 } else { 2000u64 })
+    runner.wake_now()
+    let status = if options.speed {
+        measure(mut s, session.ports, mut runner, mut ids, wake)
+    } else { web_loop(mut s, mut session, options, wake, mut runner, mut ids) }
     status
 }

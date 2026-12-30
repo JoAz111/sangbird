@@ -1,6 +1,23 @@
 /// Translate service commands and asynchronous Hub events on the window thread.
 namespace desktop
 
+/// Update only visible views on a screen change. The compositor needs one tick per display.
+priv fn refresh_window(s: State, p: hub_macos.Ports, mut tabs: Vec<WebTab>) -> bool
+    needs { hub_macos.Mach } {
+    let active = false
+    for card in s.cards { if card.dirty { active = true } }
+    let d = hub_macos.display(active, false)
+    if d.id == 0 { return true }
+    for i in 0..tabs.len() {
+        if !tabs[i].visible || (tabs[i].display == d.id && tabs[i].hz == d.hz) { continue }
+        if !hub_macos.send(p, hub_macos.metadata(tabs[i].id, d)) { return false }
+        tabs[i].display = d.id
+        tabs[i].hz = d.hz
+    }
+    if hub_macos.refresh(d) is .Some(bytes) { return hub_macos.send(p, bytes) }
+    true
+}
+
 /// Keep the offline destination policy unchanged even when the app is installed.
 priv fn window_url(s: State, text: str) -> Option<address.Address> {
     if !s.installed_hub { return destination(text, s.cwd) }

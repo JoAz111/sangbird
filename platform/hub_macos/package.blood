@@ -5,6 +5,7 @@ Package {
     caps: []
     ffi: Ffi {
         symbols: [
+            "sb_watch", "sb_rearm", "sb_display",
             "sb_snapshot", "sb_texture", "sb_usage", "getpid", "mach_task_self",
             "task_get_special_port", "bootstrap_register",
             "mach_port_allocate", "mach_port_insert_right", "mach_port_deallocate",
@@ -16,7 +17,7 @@ Package {
         macos: Link {
             c_sources: ["window.m"]
             c_flags: ["-fobjc-arc"]
-            frameworks: ["IOSurface", "CoreFoundation", "Metal"]
+            frameworks: ["IOSurface", "CoreFoundation", "Metal", "AppKit", "QuartzCore"]
         }
     }
 }

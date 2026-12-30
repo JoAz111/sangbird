@@ -3,6 +3,122 @@
 #include <time.h>
 #import <Metal/Metal.h>
 #import <IOSurface/IOSurface.h>
+#import <AppKit/AppKit.h>
+#import <QuartzCore/QuartzCore.h>
+#include <fcntl.h>
+#include <unistd.h>
+
+// One window per executable. A suspended dispatch source leaves all Mach
+// messages and rights untouched for Blood. At most one byte awaits a reader.
+static dispatch_source_t inbox;
+static dispatch_queue_t events;
+static int wakePipe[2] = {-1,-1};
+static bool signalled;
+static dispatch_semaphore_t done;
+
+// The display link runs only while the foreground window has fresh frames.
+// A tick wakes the ordinary AppKit pump; it never touches Hub state.
+API_AVAILABLE(macos(14.0))
+@interface SBRefresh : NSObject
+@property(nonatomic,strong) CADisplayLink *link;
+@property(nonatomic) uint64_t stamp, interval;
+@property(nonatomic) unsigned remaining;
+@end
+
+@implementation SBRefresh
+// Use the actual display-link interval, including adaptive refresh changes.
+- (void)tick:(CADisplayLink *)link {
+    self.stamp = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+    self.interval = (uint64_t)((link.targetTimestamp-link.timestamp)*1e9);
+    if (self.remaining && --_remaining == 0) link.paused = YES;
+    NSEvent *wake = [NSEvent otherEventWithType:NSEventTypeApplicationDefined
+        location:NSZeroPoint modifierFlags:0 timestamp:0 windowNumber:0 context:nil
+        subtype:0 data1:0 data2:0];
+    if (wake) [NSApp postEvent:wake atStart:NO];
+}
+@end
+
+// The main-thread caller consumes at most one timestamp per turn.
+void sb_display(uint64_t action, uint64_t *out) {
+    if (@available(macOS 14.0, *)) {
+        static SBRefresh *target;
+        static NSScreen *screen;
+        NSScreen *next = NSApp.mainWindow.screen ?: NSApp.keyWindow.screen;
+        if (action == 2 || next != screen) {
+            [target.link invalidate];
+            target = nil;
+            screen = nil;
+        }
+        if (!next || action == 2) return;
+        if (!target) {
+            screen = next;
+            target = [SBRefresh new];
+            target.link = [screen displayLinkWithTarget:target selector:@selector(tick:)];
+            target.link.paused = YES;
+            float hz = screen.maximumFramesPerSecond;
+            target.link.preferredFrameRateRange = CAFrameRateRangeMake(MIN(30,hz),hz,hz);
+            [target.link addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
+        }
+        if (action == 1) {
+            target.remaining = 4;
+            target.link.paused = NO;
+        }
+        out[0] = [screen.deviceDescription[@"NSScreenNumber"] unsignedLongLongValue];
+        out[1] = screen.maximumFramesPerSecond;
+        out[2] = target.stamp;
+        out[3] = target.interval;
+        target.stamp = 0;
+    }
+}
+
+// Register before initialization so an early reply cannot be missed.
+int32_t sb_watch(mach_port_t port) {
+    if (inbox || !port || pipe(wakePipe)) return -1;
+    for (int i=0; i<2; ++i) {
+        if (fcntl(wakePipe[i], F_SETFD, FD_CLOEXEC) ||
+            fcntl(wakePipe[i], F_SETFL, O_NONBLOCK)) goto fail;
+    }
+    events = dispatch_queue_create("org.sangbird.inbox", DISPATCH_QUEUE_SERIAL);
+    inbox = dispatch_source_create(DISPATCH_SOURCE_TYPE_MACH_RECV, port, 0, events);
+    if (!inbox) goto fail;
+    done = dispatch_semaphore_create(0);
+    dispatch_source_set_cancel_handler(inbox, ^{ dispatch_semaphore_signal(done); });
+    dispatch_source_set_event_handler(inbox, ^{
+        if (signalled || dispatch_source_testcancel(inbox)) return;
+        dispatch_suspend(inbox);
+        signalled = true;
+        (void)write(wakePipe[1], "!", 1);
+    });
+    dispatch_resume(inbox);
+    return wakePipe[0];
+fail:
+    close(wakePipe[0]);
+    close(wakePipe[1]);
+    return -1;
+}
+
+// Re-arm after the bounded drain: a still-readable port triggers another turn.
+// Wait for source cancellation before the caller destroys the receive right.
+void sb_rearm(uint64_t stop) {
+    if (!inbox) return;
+    dispatch_sync(events, ^{
+        if (stop) dispatch_source_cancel(inbox);
+        if (signalled) {
+            char byte;
+            (void)read(wakePipe[0], &byte, 1);
+            signalled = false;
+            dispatch_resume(inbox);
+        }
+    });
+    if (stop) {
+        if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC))) return;
+        close(wakePipe[0]);
+        close(wakePipe[1]);
+        inbox = nil;
+        events = nil;
+        done = nil;
+    }
+}
 
 // The main thread owns one pending snapshot per card. UI command buffers retain
 // their own destinations, so even a slow reader never races a subsequent blit.
