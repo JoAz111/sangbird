@@ -112,6 +112,12 @@ priv fn bad_child() -> u8 needs { std.sys.Stdio, std.sys.Clock } fails { std.sys
             return 2
         }
         9 | 12 | 13 | 14 => return late_reply(route, width, height, html[0])?
+        // Withhold first paint until the parent closes the pipe or retires this child.
+        15 => {
+            let end = std.bytes.Bytes.new()
+            let _ = std.sys.Stdio.read_in_max(mut end, 1)?
+            return 0
+        }
         10 => {
             let chunk = Vec.filled(1024 * 1024, 1u8)
             let chunks: Vec<Vec<u8>> = []
