@@ -1,0 +1,15 @@
+Build for every Apple Silicon Mac, not for the processor of the machine that compiles.
+The virtual processor of a GitHub Mac also lacks features that the ring crate requires.
+
+diff --git a/Meta/CMake/presets/CMakeBasePresets.json b/Meta/CMake/presets/CMakeBasePresets.json
+index 71108d1..07a4f8b 100644
+--- a/Meta/CMake/presets/CMakeBasePresets.json
++++ b/Meta/CMake/presets/CMakeBasePresets.json
+@@ -23,6 +23,7 @@
+       "binaryDir": "$env{LADYBIRD_SOURCE_DIR}/Build/release",
+       "cacheVariables": {
+         "CMAKE_BUILD_TYPE": "RelWithDebInfo",
++        "LADYBIRD_BASELINE_CPU_TARGET": "ON",
+         "LADYBIRD_VCPKG_TYPE": "release"
+       }
+     },
