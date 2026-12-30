@@ -89,10 +89,20 @@ priv fn reload_pane(mut s: State, mut r: ui.app.Runner<ui.app.Main, Msg>,
     assert s.cards[i].document.is_none()
 }
 
+/// During loaded repeats, let renderers run through one slow UI frame before delivery.
+priv fn stress_wheel(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: State, x: u64)
+    -> bool needs { std.sys.Clock, std.sys.Env } {
+    if std.sys.Env.var_non_empty("SANGBIRD_SLOW_INPUT") == .Some("1") {
+        std.sys.Clock.sleep(std.time.millis(255))
+    }
+    inject(mut r, mut s, .Wheel { x: x.to_f32(), y: 250.0, dy: 800.0 })
+}
+
 /// Hold a real load open across both a fresh healthy first paint and its wheel response.
 /// The production watchdog still applies. A retired peer cannot count as overlap.
 priv fn held_scroll(mut s: State, mut r: ui.app.Runner<ui.app.Main, Msg>,
     mut ids: navigation.Routes, mut pool: Vec<renderers.Live>, x: u64) needs {
+    std.sys.Env,
     std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Process, ui.WindowHost,
     sandbox.Guard, sandbox.Monitor
 } fails { std.sys.IoError } {
@@ -122,7 +132,7 @@ priv fn held_scroll(mut s: State, mut r: ui.app.Runner<ui.app.Main, Msg>,
         if s.cards[0].document.is_none() || s.cards[0].image.is_none() { continue }
         let color = pixel(pixels(mut r), x, 250)
         if !sent && color == 0xff0000ff {
-            assert inject(mut r, mut s, .Wheel { x: x.to_f32(), y: 250.0, dy: 800.0 })
+            assert stress_wheel(mut r, mut s, x)
             sent = true
         } else if sent && color == 0x0000ffff {
             scrolled = true
@@ -136,6 +146,7 @@ priv fn held_scroll(mut s: State, mut r: ui.app.Runner<ui.app.Main, Msg>,
 
 /// Include input dispatch, forced redraw, texture work and the parent process poll.
 priv fn measure_window(stress: bool) needs {
+    std.sys.Env,
     std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, ui.WindowHost,
     sandbox.Guard, sandbox.Monitor
 } fails { std.sys.IoError } {
@@ -174,7 +185,7 @@ priv fn measure_window(stress: bool) needs {
         let start = std.sys.Clock.now()
         assert start - begin < 10000000000
         if i == 5 {
-            assert inject(mut r, mut s, .Wheel { x: x.to_f32(), y: 250.0, dy: 800.0 })
+            assert stress_wheel(mut r, mut s, x)
         }
         r.invalidate(ui.app.MAIN)
         assert turn(mut s, mut r, mut ids)

@@ -52,7 +52,11 @@ selects the entire file, including inline tests. Changes in other files are not 
 Use `--file app/desktop/failure_tests.blood` instead of `--base` to check one file.
 
 Each test runs ten times alone and ten with one busy CPU worker. Seeded tests use seeds
-0 through 19. Every run requires one execution and zero cached verdicts in Blood's JSON.
+0 through 19. Loaded runs also set `SANGBIRD_SLOW_INPUT=1`. The Metal stress test
+then waits 255 ms before delivering a wheel event, matching a slow frame in CI. This
+lets the renderers make progress while the window is busy. A stand-in withholds paint
+until teardown so a healthy neighbour must load and scroll while it is still pending.
+Every run requires one execution and zero cached verdicts in Blood's JSON.
 Mixed outcomes mean flaky; any failure, timeout or incomplete check fails the command.
 The limits are 120 seconds and 1 MiB per stream per attempt, and 20 minutes for repeats
 after discovery and builds. The PR step has a 30 minute limit including setup.

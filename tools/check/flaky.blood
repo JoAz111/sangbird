@@ -133,7 +133,10 @@ priv fn observed(text: str, status: std.sys.Exit, name: str, seed: u64) -> Outco
 priv fn rerun(item: Choice, index: u64) -> str {
     let quoted = item.name.replace("'", "'\\''")
     let seed = if item.cases > 1 { " --seed $index" } else { "" }
-    "BLOOD_NO_VERDICT_CACHE=1 blood --frozen test --exact -k '$quoted'$seed"
+    let slow = if index >= ROUNDS && item.name.starts_with("desktop.") {
+        "SANGBIRD_SLOW_INPUT=1 "
+    } else { "" }
+    "${slow}BLOOD_NO_VERDICT_CACHE=1 blood --frozen test --exact -k '$quoted'$seed"
 }
 
 /// Limit both captured streams to one MiB. The verdict cache bypass belongs before `blood`.
@@ -146,6 +149,10 @@ priv fn attempt(item: Choice, index: u64, budget: u64) -> Outcome needs {
     let cmd = compiler(args)
     if (try cmd.args.insert(2, "BLOOD_NO_VERDICT_CACHE=1")) is .Err(_) {
         fail std.sys.io(.Invalid, "compiler environment")
+    }
+    let slow = if index >= ROUNDS { "1" } else { "0" }
+    if (try cmd.args.insert(2, "SANGBIRD_SLOW_INPUT=$slow")) is .Err(_) {
+        fail std.sys.io(.Invalid, "input delay")
     }
     cmd.timeout_ns = budget
     let result = std.sys.run_bytes(cmd, 1 << 20)?
