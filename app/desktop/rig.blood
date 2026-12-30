@@ -25,7 +25,7 @@ priv fn rig_state() -> State {
 }
 
 /// Own everything the window would, including a fresh temporary profile.
-priv fn open_rig(mut s: State, program: str) -> Option<Rig> needs {
+priv fn open_rig(mut s: State, program: str, visible: bool = false) -> Option<Rig> needs {
     std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, hub_macos.Mach,
     ui.WindowHost, std.os.KqueueSys
 } {
@@ -36,7 +36,8 @@ priv fn open_rig(mut s: State, program: str) -> Option<Rig> needs {
         profile.discard()
         return .None
     }
-    let runner = ui.app.Runner.open_headless<ui.app.Main, Msg>(.Retina2x)
+    let runner = if visible { ui.app.Runner.open<ui.app.Main, Msg>() }
+        else { ui.app.Runner.open_headless<ui.app.Main, Msg>(.Retina2x) }
     runner.set_idle_wait_ms(0)
     let ids = navigation.Routes.open()
     let _ = turn(mut s, mut runner, mut ids)

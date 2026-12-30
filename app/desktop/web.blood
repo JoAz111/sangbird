@@ -279,6 +279,7 @@ priv fn web_window(options: Options) -> u8 needs {
         std.sys.Stdio.eprintln("Need pinned Ladybird. Set SANGBIRD_LADYBIRD or use --offline.")
         return 2
     }
+    if options.speed && options.visible { return speed_visible(program) }
     if options.speed { return speed(program) }
     let profile = hub_macos.profile() ?? return 2
     defer profile.discard()
