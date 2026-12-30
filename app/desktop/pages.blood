@@ -106,7 +106,7 @@ priv struct Card {
     pending: Option<navigation.Request> = .None
     endpoint: Option<channel.Route> = .None
     html: Option<Vec<u8>> = .None
-    queue: renderers.Queue = renderers.queue()
+    queue: views.Commands = views.commands()
     deadline: u64 = std.u64.MAX
     title: str = ""
     revision: Option<u64> = .None

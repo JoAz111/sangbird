@@ -68,6 +68,32 @@ The final profile refuses a 16 KiB anonymous `MAP_JIT` mapping with protection 7
 flags `0x1802` on the tested host. The same development tool succeeds outside
 the policy. No code is written or executed. No additional signing step was needed.
 
+## Window engine service
+
+`services/views` has no host grants. `drive` selects `views.Isolated` for both interactive
+and screenshot paths. UI callbacks stage up to 32 commands per card; `views.send`
+validates them and asks the layer for work. The host alone handles process launch,
+ordered writes, font and resource requests, budgets and retirement. Browser navigation
+still authorizes the main document before open. Back, forward and reload use the
+browser writer and a fresh route when needed. The experimental engine itself reports
+unsupported for URL navigation, traversal, reload, stop, focus, visibility, non-click
+mouse events, horizontal or phased scroll, keys, IME and device scaling. The compositor
+still applies Retina text scaling.
+
+Each window admits at most 64 events, draining at most 32 per turn including stale
+events. A full inbox refuses the next item; an undeliverable renderer paint retires
+its sender. A pending resize suppresses older stop-and-wait replies. The window checks
+the viewport generation and both dimensions again after raster. Engine-reported URLs
+are descriptive only; the browser writer retains the committed address. Native frame
+tokens, cursor, loading and history reports are staged for 4C, without native binding.
+
+`app/desktop/view_tests.blood` selects `views.Scripted`, supplies explicit completions
+and uses the desktop pump without a helper or window server. Deliberate local mutations
+failed the split, late delivery, flood, metadata and frame tests: crash both panes,
+route by renderer alone, send unmatched events to pane zero, drain 64, accept a 65th,
+omit the title limit, accept a relative URL, omit the size check, ignore viewport
+generation or ignore width. All mutations were removed.
+
 ## Evidence and reproduction
 
 From the repository root, using the pinned compiler:

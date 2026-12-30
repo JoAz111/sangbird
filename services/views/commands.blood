@@ -1,0 +1,49 @@
+/// Input staged by pure UI callbacks until the next host turn.
+namespace views
+
+pub const COMMANDS_MAX: u64 = 32
+pub struct Commands { priv items: Vec<Command> = [] }
+
+/// Each mounted card receives independent input credit.
+pub fn commands() -> Commands { Commands {} }
+
+/// Unsent input must keep the otherwise idle window awake.
+pub fn queued(q: Commands) -> bool { !q.items.is_empty() }
+
+/// Consume in submission order. The bounded vector supports replacing pending resizes.
+pub fn Commands.take_first(mut q: Commands) -> Option<Command> {
+    .Some(q.items.remove(0) ?? return .None)
+}
+
+/// Only unphased movement, resize and clock ticks may cross each other.
+/// Mouse buttons, composition, navigation and gesture phases are ordering barriers.
+pub fn Commands.enqueue(mut q: Commands, move cmd: Command) -> bool {
+    if !valid_command(cmd) { return false }
+    let count = q.items.len()
+    for back in 0..count {
+        let i = count - back - 1
+        match q.items[i] {
+            .Resize { .. } => if cmd is .Resize { .. } {
+                q.items[i] = move cmd
+                return true
+            }
+            .Tick(_) => if cmd is .Tick(_) {
+                q.items[i] = move cmd
+                return true
+            }
+            .Scroll { dx, dy, phase: .None } => {
+                if cmd is .Scroll { dx: x, dy: y, phase: .None } {
+                    let next = Command.Scroll {
+                        dx: dx.saturating_add(x), dy: dy.saturating_add(y), phase: .None
+                    }
+                    q.items[i] = move next
+                    return true
+                }
+            }
+            _ => break
+        }
+    }
+    if count >= COMMANDS_MAX { return false }
+    q.items.push(move cmd)
+    true
+}

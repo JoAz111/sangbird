@@ -214,8 +214,8 @@ Work on it is paused, and the checkpoint below stays as its record.
 | Task | What | State |
 |---|---|---|
 | 4A | Build the pinned Ladybird on GitHub's Macs, resumable, and keep the app | Workflow written, no successful run yet |
-| 4B | One engine service with three layers: Ladybird, our own engine, a scripted one for tests | Not started |
-| 4C | Bridge: one website in the Sangbird window, with input, scrolling, title and navigation | Waits for 4A |
+| 4B | One engine service for the window | [Isolated and scripted layers](isolation.md#window-engine-service); Ladybird layer belongs to 4C |
+| 4C | Bridge: one website in the Sangbird window, with input, scrolling, title and navigation | [Design and first CI experiment](bridge.md); waits for 4A |
 | 4D | Merge typing in pages (`wip/isolation`) and the faster sidebar (`wip/shell`) if the window still needs them | Not started |
 | 4E | Downloads, permissions, dialogs, find, zoom, sign-in, following Cra's checklist | Waits for 4C |
 | 4F | Extension buttons, popups and prompts | Waits for 4C |

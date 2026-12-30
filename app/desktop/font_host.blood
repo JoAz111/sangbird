@@ -40,7 +40,7 @@ priv fn complete_job(mut s: State, mut ids: navigation.Routes, mut pool: Vec<ren
                 s.cards[pane].drawing = false
                 s.cards[pane].masks = .Some(move cache)
                 let published = present_surface(mut s, pane, mut ids, move reply, move surface)
-                if renderers.settled(pool[i]) && !renderers.queued(s.cards[pane].queue) {
+                if renderers.settled(pool[i]) && !views.queued(s.cards[pane].queue) {
                     s.cards[pane].moved = false
                 }
                 published

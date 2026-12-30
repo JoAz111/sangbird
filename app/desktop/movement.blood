@@ -113,7 +113,7 @@ priv fn host_service(mut s: State, mut ids: navigation.Routes, mut pool: Vec<ren
 priv fn schedule(s: State, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
     let busy = s.polling
     for c in s.cards {
-        if c.dirty || c.pending.is_some() || renderers.queued(c.queue) { busy = true }
+        if c.dirty || c.pending.is_some() || views.queued(c.queue) { busy = true }
     }
     let due = next_wake(s) ?? std.u64.MAX
     if busy { due = std.num.min(due, s.page_ms+4) }

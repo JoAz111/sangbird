@@ -84,7 +84,10 @@ pub enum Update {
 pub struct Event { pub route: channel.Route, pub update: Update }
 
 /// Only the adapter writes this bounded mailbox. Removal transfers payload ownership.
-pub struct Inbox { priv items: Vec<Event> = [] }
+pub struct Inbox {
+    priv items: Vec<Event> = []
+    priv paints: u64 = 0
+}
 
 /// Each window owns its own event credit.
 pub fn inbox() -> Inbox { Inbox {} }
@@ -125,7 +128,7 @@ pub layer Isolated: Engine {
 
 /// The experiment rasterizes a CSS-pixel list. Retina text scaling stays in the host.
 priv fn offline_size(size: Size) -> bool {
-    size.scale_milli == 1000 && size.width * size.height <= display.PIXELS_MAX
+    valid_size(size) && size.scale_milli == 1000 && size.width * size.height <= display.PIXELS_MAX
 }
 
 /// The fixture supplies completions explicitly, including late ones. No synthetic auto-ack.
@@ -137,8 +140,14 @@ pub layer Scripted: Engine {
 /// Check guest-independent input limits before handing the command to any provider.
 pub fn send(route: channel.Route, move command: Command) -> Dispatch needs { Engine }
     fails { Failure } {
-    if route.renderer == 0 || route.document == 0 { fail .Invalid }
-    let valid = match command {
+    if route.renderer == 0 || route.document == 0 || route.next != 1 { fail .Invalid }
+    if !valid_command(command) { fail .Invalid }
+    Engine.send(route, move command)?
+}
+
+/// Validate before retention and again at the direct dispatch boundary.
+priv fn valid_command(command: Command) -> bool {
+    match command {
         .Open(size) => valid_size(size)
         .Resize { size, viewport } => valid_size(size) && viewport > 0
         .Navigate(url) => valid_url(url)
@@ -149,14 +158,15 @@ pub fn send(route: channel.Route, move command: Command) -> Dispatch needs { Eng
             text.len() <= TEXT_BYTES_MAX && length_utf16 >= 0 && !text.contains("\0")
         _ => true
     }
-    if !valid { fail .Invalid }
-    Engine.send(route, move command)?
 }
 
 /// Drop invalid payloads before retaining them, including nested display-list lengths.
 pub fn offer(mut inbox: Inbox, move event: Event) fails { Failure } {
     if inbox.items.len() >= EVENTS_MAX { fail .Full }
+    // Four visible offline cards can each complete one large display list in a turn.
+    if event.update is .Painted(_) && inbox.paints >= 4 { fail .Full }
     if !valid(event) { fail .Invalid }
+    if event.update is .Painted(_) { inbox.paints += 1 }
     inbox.items.push(move event)
 }
 
@@ -166,6 +176,10 @@ pub struct Checked { priv event: Event }
 /// Transfer a checked event without copying the display list.
 pub fn take(mut inbox: Inbox) -> Option<Checked> {
     let event = inbox.items.remove(0) ?? return .None
+    if event.update is .Painted(_) {
+        assert inbox.paints > 0
+        inbox.paints -= 1
+    }
     .Some(Checked { event })
 }
 
@@ -181,6 +195,7 @@ pub fn pending(inbox: Inbox) -> bool { !inbox.items.is_empty() }
 /// Reject invalid metadata atomically with the pixels it describes.
 priv fn valid(event: Event) -> bool {
     if event.route.renderer == 0 || event.route.document == 0 { return false }
+    if event.route.next != 1 { return false }
     match event.update {
         .Painted(p) => {
             if p.viewport == 0 || p.title.len() > 1024 || !printable(p.title) { return false }

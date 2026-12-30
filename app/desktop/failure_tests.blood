@@ -40,7 +40,12 @@ priv fn bad_window(mode: u64) needs {
             for i in 0..pool.len() {
                 if renderers.pid(pool[i]) != pid { continue }
                 if mode == 9 || mode == 14 { renderers.close(mut pool[i]) }
-                if mode == 13 { enqueue(mut s.cards[0], .Input { x: 1, y: 1 }) }
+                if mode == 13 {
+                    let click = views.Command.Mouse {
+                        x: 1, y: 1, kind: .Click, buttons: 1, modifiers: 0
+                    }
+                    enqueue(mut s.cards[0], move click)
+                }
                 sent = true
             }
         }

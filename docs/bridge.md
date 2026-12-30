@@ -10,10 +10,10 @@ Design for 4C. Evidence below uses [the pin](../bridge/ladybird.pin),
    Hub client, inspect `otool -L` recursively, then initialize a disposable profile,
    create a view, load local HTML and close it. Require exit of Hub and helpers.
    Log the first missing runtime initializer or unexpected prompt. No live URL yet.
-2. **Will macOS deliver backing stores?** Omit the optional page host, request a
-   320 × 200 pixel red/blue page and record install, present, accept and release.
-   If only a remote layer arrives, test a small upstream change to select backing
-   stores explicitly. A remote layer handle cannot be treated as an IOSurface.
+2. **Which Mac presentation path wins?** Run the probe below with and without
+   a page host. Record install, present, accept and release or remote context.
+   Prefer direct hosting if it passes clipping, overlay and timing tests. A
+   remote layer handle cannot be treated as an IOSurface.
 3. **Can frames be recycled safely?** Alternate solid red/blue at 2×, delay Metal
    completion by two frames, resize to 1× and close mid-draw. Compare readback,
    IDs and one release per returned lease. Start with one copy. Enable direct
@@ -75,7 +75,21 @@ listener. Wake the worker on commands; wake the window on empty→nonempty via
 an AppKit event, never a callback into borrowed Blood state. Test Core main-thread
 assumptions and the wake path before committing to this split. Bound outstanding
 requests, drain at most 32 notifications per turn and schedule another turn on
-backlog. On loss revoke routes; stop accepting work before joining and reaping.
+backlog. Eight live views is a milestone cap. `sb_open` returns NULL for the ninth;
+leave its tab cold. Choose a later cap from measured per-view resident and GPU
+bytes, pressure, switch latency and wakeups with dozens of tabs.
+
+**Shutdown proposal:** revoke routes, destroy views and disconnect. An independent
+supervisor waits at most two seconds, kills the still-owned Hub, then polls reap
+and worker completion for one more second. Never join a blocked thread. On timeout
+return LOST and require process exit without unloading the dylib. The supervisor
+owns Hub cleanup; Hub owns normal child teardown. Its separate reaper watches the
+pipe and kills remaining helpers by audit token (`L/LibWebView/ProcessReaper.cpp:22–55`,
+`Services/ProcessReaper/main.cpp:17–25,130–161`). Its two-second wait restarts
+on helper exits. `L/LibWebView/Process.cpp:280–307` only warns on reaper startup
+or registration failure. Require independent helper registration at spawn and
+refuse untracked launches. The supervisor must verify exits before reporting success;
+test stopped Hub and reaper separately. Strict simultaneous exit remains unproven.
 
 ## Verified: pixels
 
@@ -110,6 +124,25 @@ Direct binding needs a completion signal from the host. `Window.upload_external`
 assumes tight rows; avoid a second staging copy for padded buffers. The pure
 `pkg/gpu/service.blood:24–37` texture API supplies no Mac handle import there.
 
+### Remote layer alternative
+
+`Q/PageHost.cpp:49–54`, `Q/PageHostMac.mm:52–68,195–234,413–448,522–523`
+probe `CALayerHost` dynamically, assign a context ID and mask oversized frames.
+`H/Operations.cpp:811–835` reports remote contexts and selects the shown view.
+`L/LibWebView/PageHost.cpp:69–79,121–142` allows creation to return no layer.
+Blood `pkg/ui/mac/shell_mac.m:3564–3617` mounts an overlay Metal view above
+siblings; `pkg/ui/window/shell.blood:1200–1235` stages overlay hit rectangles.
+
+**Proposal:** native per-pane clipping layer between base Metal and transparent
+overlay, 6 pt radius, `masksToBounds`, no implicit animation. Put floating sidebar,
+command bar, menus and trusted indicators on the overlay with matching hit regions.
+Move clip and page together each docked sidebar tick; floating reveal leaves the
+page fixed. Compare synchronized resize (`Q/PageHostMac.mm:104–190`) with clipping
+until the next matching frame. This saves the blit but needs native host access,
+runtime API checks and separate screenshot capture. The texture path keeps Blood's
+existing draw order and clipping. Compare missed frames and input-to-display p95
+at 1×/2× while scrolling under moving chrome; reject any page covering controls.
+
 ## Verified: messages and proposed mapping
 
 * `H/HubServer.ipc:149,157–158,211,311–322,328,346,350–351` provides create/destroy,
@@ -143,3 +176,23 @@ package with enumerated symbols, macOS Link libs/lib_dirs and
 transparent handles, flat `@repr(C)` records and `@ptr` slices with explicit
 lengths. Compare generated C layouts in CI. Keep leases and native objects in
 the host; pass only checked IDs and values through the window service.
+
+### First CI experiment (planned)
+
+1. Register `sangbird_probe` beside the dylib in the 4A CMake tree. After the
+   ladybird target, build just that executable there. Stage in a disposable bundle
+   copy beside Hub, preserve resources and signing, check linked libraries for Qt.
+2. Start Core and the Mach handshake above with `--profile-path` pointing to a
+   fresh absolute directory (`L/LibWebView/Application.cpp:533`). Encode UIInfo
+   per `Q/Application.cpp:565–605`, disable unavailable facilities. No headless flag.
+3. Initialize, create one private tab at 1×, 60 Hz, no host, theme from
+   `themes/Default.ini` (`L/LibWebView/Application.cpp:4000–4001`,
+   `H/HubServer.ipc:140–152`). Require nonzero ID. Set visible, viewport 320×200,
+   send `view_load_html` with title Probe and equal red/blue vertical halves,
+   then `ui_did_start`. Drive refresh and return replaced stores.
+4. After title, load finish and matching presentation, request snapshot 1
+   (`H/Operations.cpp:871–878`, `Q/RemoteView.cpp:309–319`). Require that view
+   and request, 320×200, red at (80,100), blue at (240,100). Save RGB PPM
+   and event trace. Fail on empty snapshot, crash or 15 s deadline. Destroy and
+   verify shutdown. Repeat with `page_host_create` before create, host ID set,
+   then `page_host_show_view`; record which presentation path actually ran.

@@ -17,6 +17,8 @@ extern "C" {
 #define SB_TEXT_BYTES_MAX 8192u
 #define SB_EDGE_PX_MAX 8192u
 #define SB_PIXELS_MAX 16777216u
+#define SB_QUIT_GRACE_MS 2000u
+#define SB_REAP_TIMEOUT_MS 1000u
 typedef struct sb_engine sb_engine;
 typedef struct sb_view sb_view;
 typedef struct sb_frame sb_frame;
@@ -54,8 +56,9 @@ typedef struct sb_event {
 
 /* Create one owned runtime or return NULL on version/start failure. Await READY. */
 sb_engine *sb_start(uint32_t abi_version);
-/* Consume runtime after closing views and releasing frames; joins worker. */
-void sb_finish(sb_engine *engine);
+/* Consume after views and leases. Disconnect, kill Hub after grace, reap and join
+ * within timeout. LOST requires process exit with the library still loaded. */
+uint32_t sb_finish(sb_engine *engine);
 /* Return owned view or NULL on exhaustion. Never reuse a nonzero route. */
 sb_view *sb_open(sb_engine *engine, uint64_t route, uint64_t document);
 /* Consume view, invalidate pending tokens; acquired leases survive until release. */

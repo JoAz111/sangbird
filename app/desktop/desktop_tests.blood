@@ -163,7 +163,7 @@ test "file link commits after render, traversal reloads, and a failed load prese
         assert s.snap.space.items[0].title == "A"
         let rect = shell.panes(s.view, s.snap)[0]
         follow_click(mut s, 0, 30.0, 30.0, rect)
-        assert renderers.queued(s.cards[0].queue)
+        assert views.queued(s.cards[0].queue)
         let start = std.sys.Clock.now()
         // Ends: the click returns a link or its deadline expires.
         while s.request.is_none() && std.sys.Clock.now() - start < 5000000000 {
@@ -243,7 +243,7 @@ test "wheel through card input scrolls the live document and repaints below the 
         let s = start(.Some("/local/scroll.html"))
         assert settle(mut s, mut r, mut ids, mut pool)
         assert inject(mut r, mut s, .Wheel { x: 500.0, y: 250.0, dy: 800.0 })
-        assert renderers.queued(s.cards[0].queue)
+        assert views.queued(s.cards[0].queue)
         assert settle(mut s, mut r, mut ids, mut pool)
         assert pixel(pixels(mut r), 500, 250) == 0x0000ffff
         follow_click(mut s, 0, 30.0, 100.0, shell.panes(s.view, s.snap)[0])

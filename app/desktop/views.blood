@@ -38,26 +38,11 @@ priv fn close_views(mut s: State) needs { views.Engine } {
     s.mounted.clear()
 }
 
-/// Translate the four inputs coalesced by the existing window queue.
-priv fn input_command(message: channel.Message, viewport: u64) -> Option<views.Command> {
-    match message {
-        .Input { x, y } => .Some(.Mouse { kind: .Click, x, y, buttons: 1, modifiers: 0 })
-        .Scroll(dy) => .Some(.Scroll { dx: 0, dy, phase: .None })
-        .Resize { width, height } => {
-            let size = views.Size { width, height }
-            .Some(.Resize { size, viewport })
-        }
-        .Tick(ms) => .Some(.Tick(ms))
-        _ => .None
-    }
-}
-
 /// Forward at most the queue's 32 entries, preserving click barriers and overflow failure.
 priv fn flush_input(mut card: Card, mut pool: Vec<renderers.Live>) -> bool needs { views.Engine } {
     let route = card.endpoint ?? return true
-    for _ in 0..32 {
-        let message = renderers.take_command(mut card.queue) ?? return true
-        let command = input_command(message, card.viewport) ?? return false
+    for _ in 0..views.COMMANDS_MAX {
+        let command = card.queue.take_first() ?? return true
         match try views.send(route, move command) {
             .Ok(.Handled) => {}
             .Ok(.Write(msg)) => {
@@ -72,7 +57,7 @@ priv fn flush_input(mut card: Card, mut pool: Vec<renderers.Live>) -> bool needs
             _ => return false
         }
     }
-    !renderers.queued(card.queue)
+    !views.queued(card.queue)
 }
 
 /// Recheck after asynchronous raster too: resizing A→B→A preserves dimensions.
@@ -100,8 +85,10 @@ priv fn apply_update(mut s: State, pane: u64, mut ids: navigation.Routes,
         .Cursor(cursor) => s.cards[pane].cursor = cursor
         .Frame { token, size, viewport } => {
             let .Some(key) = s.cards[pane].source else { return false }
-            if viewport != s.cards[pane].viewport || size.scale_milli != 1000 { return false }
-            if size.width != key.width || size.height != key.height { return false }
+            if viewport != s.cards[pane].viewport { return false }
+            if size.scale_milli.to_f64() != (s.view.scale * 1000.0).round() { return false }
+            if size.width != (key.width * size.scale_milli + 500) / 1000 { return false }
+            if size.height != (key.height * size.scale_milli + 500) / 1000 { return false }
             s.cards[pane].texture_token = .Some(token)
         }
         .Painted(paint) => {

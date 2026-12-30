@@ -26,3 +26,35 @@ test "the isolated layer cannot fetch, type or scale its display list" {
         assert (try send(route, .Reload)) is .Err(.Unsupported)
     }
 }
+
+test "coalesce before a click and preserve its following delta" {
+    let q = commands()
+    for i in 1..100 {
+        assert q.enqueue(.Scroll { dx: 0, dy: 2, phase: .None })
+        assert q.enqueue(.Resize { size: Size { width: i, height: 4 }, viewport: i })
+    }
+    assert q.enqueue(.Mouse { x: 2, y: 3, kind: .Click, buttons: 1, modifiers: 0 })
+    assert q.enqueue(.Scroll { dx: 0, dy: -1, phase: .None })
+    assert q.take_first() is .Some(.Scroll { dy: 198, .. })
+    assert q.take_first() is .Some(.Resize { viewport: 99, .. })
+    assert q.take_first() is .Some(.Mouse { x: 2, .. })
+    let .Some(.Scroll { dy, .. }) = q.take_first() else { fail Failure.Invalid }
+    assert dy == -1
+    assert !queued(q)
+    for _ in 0..32 { assert q.enqueue(.Focus(true)) }
+    assert !q.enqueue(.Focus(false))
+}
+
+test "large display lists have independent credit returned by delivery" {
+    provide { Scripted } {
+        let q = inbox()
+        let route = channel.Route { renderer: 1, document: 1 }
+        let paint = Paint { frame: display.Frame { width: 1, height: 1 } }
+        let item = Event { route, update: .Painted(move paint) }
+        for _ in 0..4 { offer(mut q, item.clone())? }
+        assert (try offer(mut q, item.clone())) is .Err(.Full)
+        offer(mut q, Event { route, update: .Crash })?
+        assert next(mut q).is_some()
+        offer(mut q, move item)?
+    }
+}

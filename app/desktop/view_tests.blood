@@ -159,3 +159,32 @@ test "scripted resize while pending rejects old generation and wrong dimensions"
         assert s.cards[0].surface.is_some()
     }
 }
+
+test "scripted Retina frame and reports leave trusted navigation with the browser" {
+    provide { std.sys.Host, sandbox.Missing, NoChildren, views.Scripted } {
+        let ids = navigation.Routes.open()
+        defer navigation.Routes.dispose(move ids)
+        let s = start(.None)
+        s.view.scale = 2.0
+        live_card(mut s, mut ids, "")
+        let route = s.cards[0].endpoint ?? fail views.Failure.Invalid
+        let size = views.Size { width: 16, height: 16, scale_milli: 2000 }
+        let updates: Vec<views.Update> = [
+            .Address("https://example.test/"), .Loading(true),
+            .History { back: true, forward: false }, .Cursor(.Text),
+            .Frame { size, viewport: 1, token: 7 },
+            .Frame { size: views.Size { width: 8, height: 8 }, viewport: 1, token: 8 }
+        ]
+        for update in updates {
+            views.offer(mut s.inbox, views.Event { route, update: update.clone() })?
+        }
+        scripted_turn(mut s, mut ids)
+        assert s.cards[0].texture_token == .Some(7)
+        assert s.cards[0].reported_url == "https://example.test/"
+        assert s.cards[0].loading
+        assert s.cards[0].back
+        assert !s.cards[0].forward
+        assert s.cards[0].cursor == .Text
+        assert address(s.snap.space) == "blood://welcome"
+    }
+}

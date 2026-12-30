@@ -51,7 +51,7 @@ priv fn measure_page(b: Broker, html: str) -> bool needs {
             before = renderers.font_cost(pool[0])
             let (reads, bytes) = before
             std.sys.Stdio.eprintln("rss=$rss paint=$elapsed us reads=$reads charge=$bytes $html")
-            enqueue(mut s.cards[0], .Scroll(1))
+            enqueue(mut s.cards[0], .Scroll { dx: 0, dy: 1, phase: .None })
             scrolled = true
         }
     }

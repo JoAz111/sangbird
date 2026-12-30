@@ -2,10 +2,10 @@
 namespace desktop
 
 /// A saturated input queue retires this card without submitting a partial interaction.
-priv fn enqueue(mut card: Card, move message: channel.Message) {
+priv fn enqueue(mut card: Card, move message: views.Command) {
     if card.endpoint.is_none() { return }
-    if message is .Scroll(_) || message is .Resize { .. } { card.moved = true }
-    if !card.queue.offer(move message) { failed(mut card) }
+    if message is .Scroll { .. } || message is .Resize { .. } { card.moved = true }
+    if !card.queue.enqueue(move message) { failed(mut card) }
 }
 
 /// A size change preserves the same document route.
@@ -17,7 +17,9 @@ priv fn resized(mut card: Card, key: Option<Source>) -> bool {
     card.viewport += 1
     card.texture_token = .None
     card.source = key.clone()
-    enqueue(mut card, .Resize { width: next.width, height: next.height })
+    let size = views.Size { width: next.width, height: next.height }
+    let viewport = card.viewport
+    enqueue(mut card, .Resize { size, viewport })
     true
 }
 
@@ -32,7 +34,7 @@ priv fn wheel(mut s: State, pane: u64, dy: f64) {
     let bounded = pixels.min(1e12).max(-1e12)
     let step = bounded.to_i64()
     s.cards[pane].remainder = bounded - step.to_f64()
-    if step != 0 { enqueue(mut s.cards[pane], .Scroll(step)) }
+    if step != 0 { enqueue(mut s.cards[pane], .Scroll { dx: 0, dy: step, phase: .None }) }
 }
 
 /// A click yields at most one link, delivered asynchronously with its matching frame.
@@ -42,7 +44,7 @@ priv fn click_card(mut card: Card, x: f64, y: f64, rect: shell.Rect) {
     if !x.is_finite() || !y.is_finite() || x >= rect.width || y >= rect.height { return }
     let px = (x * key.width.to_f64() / rect.width).floor().to_u64()
     let py = (y * key.height.to_f64() / rect.height).floor().to_u64()
-    enqueue(mut card, .Input { x: px, y: py })
+    enqueue(mut card, .Mouse { kind: .Click, x: px, y: py, buttons: 1, modifiers: 0 })
 }
 
 /// Consume each deadline once. Only a validated reply can schedule another tick.
@@ -88,7 +90,7 @@ priv fn failed(mut card: Card) {
     card.texture_token = .None
     card.pending = .None
     card.drawing = false
-    card.queue = renderers.queue()
+    card.queue = views.commands()
     card.html = .None
     card.surface = .None
     card.grant = .None
