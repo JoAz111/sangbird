@@ -246,7 +246,10 @@ priv fn web_window(options: Options) -> u8 needs {
     let s = first_window(mut path)
     if options.screenshot.is_none() { refresh_preferences(mut s) }
     if options.input is .Some(url) {
-        if window_url(url).is_none() { return 2 }
+        if window_url(url).is_none() {
+            std.sys.Stdio.eprintln("desktop: --input takes an HTTP or HTTPS address")
+            return 2
+        }
         open(mut s, .Today, url, "")
     }
     let session = hub_macos.launch(program, root) ?? return 2
