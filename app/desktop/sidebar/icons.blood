@@ -1,0 +1,71 @@
+/// Cra d0fc6914 FaviconCache and CommandBarView.swift:486–494,549 (MIT, NOTICE.md).
+/// Only decoded pixels cross this boundary. File formats and page requests stay in Ladybird.
+namespace desktop
+
+/// Straight RGBA8, tightly packed, downsampled to 16 points at 2x for one committed address.
+priv struct SiteIcon {
+    tab: session.TabId
+    url: str
+    side: u64
+    rgba: Vec<u8>
+}
+
+/// Cache by stable tab identity and exact committed URL, never by array index or host.
+priv struct IconTexture {
+    tab: session.TabId
+    url: str
+    image: ui.ImageId
+}
+
+/// Reject late replies before touching GPU resources. One entry per tab, up to 256 KiB
+/// of RGBA payload per window. Recycle the oldest texture on cache exhaustion.
+priv fn accept_icon(mut s: State, mut w: ui.Window, pane: u64, icon: SiteIcon)
+    -> bool needs { ui.WindowHost } {
+    if pane >= s.cards.len() || icon.side == 0 || icon.side > 32 { return false }
+    if icon.rgba.len() != 4*icon.side*icon.side { return false }
+    let card = s.cards[pane]
+    let .Some(key) = card.source else { return false }
+    if key.tab != icon.tab || key.url != icon.url { return false }
+    let panes = shell.panes(s.view, s.snap)
+    if pane >= panes.len() ||
+        source(s.snap.space, panes[pane], pane) != card.source {
+        return false
+    }
+    let victim = 0u64
+    for i in 0..s.icons.len() {
+        if s.icons[i].tab == key.tab {
+            victim = i
+            break
+        }
+        victim += 1
+    }
+    if victim == 64 { victim = 0 }
+    if victim < s.icons.len() {
+        let old = s.icons.remove(victim) ?? return false
+        w.release_image(old.image)
+    }
+    let image = w.upload_image(icon.rgba, icon.side, icon.side)
+    s.icons.push(IconTexture { tab: key.tab, url: key.url.clone(), image })
+    assert s.icons.len() <= 64
+    assert icon.rgba.len() <= 4096
+    true
+}
+
+/// Paint only the matching page's icon. The caller supplies its context's fallback glyph.
+priv fn site_icon(mut v: ui.View<Msg>, s: State, row: session.Item, side: f32) -> bool {
+    for icon in s.icons {
+        if icon.tab != row.tab || icon.url != row.live_url { continue }
+        v.image_styled("favicon", ui.Size { w: side, h: side }, icon.image, v.style(ui.Style {}))
+        v.decorative()
+        return true
+    }
+    false
+}
+
+/// Resolve the same item the selected suggestion would reveal.
+priv fn result_icon(mut v: ui.View<Msg>, s: State, result: shell.ResultRow, side: f32) -> bool {
+    let .Action { action } = result.choice else { return false }
+    let .Reveal { item } = action else { return false }
+    let i = session.find(s.snap.space, item) ?? return false
+    site_icon(mut v, s, s.snap.space.items[i], side)
+}

@@ -1,0 +1,104 @@
+/// Cra d0fc6914 SuggestionEngine and CommandBarController (MIT, see NOTICE.md).
+namespace desktop
+
+/// Click and Return dispatch the same selected result.
+priv fn choose_result(mut s: State, i: u64) {
+    let bar = s.view.bar.clone() ?? return
+    bar.selected = i
+    s.view.bar = .Some(move bar)
+    route(mut s, .KeyPress { key: .Return })
+}
+
+/// Dismiss an explanation without sending Escape into the document.
+priv fn command_key(mut s: State, key: shell.Key, mut cmds: ui.Cmds<Msg>) {
+    if s.notice.is_some() && key == .Escape && s.view.bar.is_none() {
+        s.notice = .None
+        return
+    }
+    route(mut s, .KeyPress { key })
+    if (key == .CmdT || key == .CmdL) && s.view.bar is .Some(bar) {
+        s.field.set(bar.query)
+        s.field.select_all()
+        cmds.focus(query_id())
+    }
+}
+
+/// Capture the previous control only between frames. The bar must never restore itself.
+priv fn window_focus(mut r: ui.app.Runner<ui.app.Main, Msg>) -> ui.Id {
+    let ix = r.find_slot(ui.app.MAIN) ?? return ui.Id.none()
+    let .Some(slot) = r.take_slot(ix) else { return ui.Id.none() }
+    let id = slot.session.scene.focused()
+    r.restore_slot(ix, move slot)
+    id
+}
+
+/// Building the folded profile index is an opening cost, never a draw or arrow-key cost.
+priv fn index_window(mut s: State) {
+    let index = shell.catalog(s.snap, s.now_ms)
+    for space in session.other_spaces(s.model) { shell.add_space_rows(mut index, space, false) }
+    s.index = .Some(move index)
+}
+
+/// Drop the entire profile projection when leaving the field.
+priv fn clear_palette(mut s: State) {
+    s.index = .None
+    s.results = []
+    s.view.bar = .None
+}
+
+/// Activation uses the presented identity, including when the list spans other spaces.
+priv fn palette_key(mut s: State, key: shell.Key) -> bool {
+    let .Some(active) = s.view.bar else { return false }
+    if key == .Escape {
+        clear_palette(mut s)
+        return true
+    }
+    if key != .Up && key != .Down && key != .Return { return false }
+    if active.composing || active.revision != s.snap.revision { return true }
+    let bar = active.clone()
+    if key != .Return {
+        shell.step(mut bar, s.results.len(), key == .Down)
+        s.view.bar = .Some(bar)
+        return true
+    }
+    if bar.selected >= s.results.len() { return true }
+    let chosen = s.results[bar.selected].clone()
+    clear_palette(mut s)
+    s.notice = .None
+    match chosen.choice {
+        .Shortcut { key: shortcut } => {
+            let input = shell.Input.KeyPress { key: shortcut }
+            let event = shell.Event { now_ms: s.now_ms, input }
+            let requests = shell.handle(mut s.view, s.snap, event)
+            for request in requests { apply(mut s, request) }
+            if s.view.bar is .Some(next) {
+                s.field.set(next.query)
+                s.field.select_all()
+                index_window(mut s)
+                if s.index is .Some(index) { s.results = shell.rank(index, s.field.value) }
+            }
+        }
+        .Action { action } => act(mut s, action)
+        .Address { url } => {
+            if chosen.kind == .Search {
+                s.notice = .Some("Search is not enabled yet. No search provider is configured.")
+                return true
+            }
+            // No network request, new tab or session mutation precedes policy.
+            let .Some(target) = window_url(url) else {
+                s.notice = .Some("Enter an HTTP or HTTPS address without credentials.")
+                return true
+            }
+            if bar.owner == .Address { act(mut s, .Navigate { url: target.href() }) }
+            else if bar.owner == .Peek { s.view.peek = .Some(target.href()) }
+            else { open(mut s, .Today, target.href(), "") }
+        }
+    }
+    true
+}
+
+/// Stable declaration path for the native editor, including its leading icon row.
+priv fn query_id() -> ui.Id {
+    let modal = ui.key("window").child("modal")
+    modal.child("placement").child("bar").child("field").child("query")
+}

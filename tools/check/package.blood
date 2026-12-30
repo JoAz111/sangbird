@@ -1,7 +1,10 @@
-/// Holds the repository to its own rules, which are in `rules.blood`.
+/// Runs the rules. A program that takes the whole host cannot also be a library.
 Package {
     name: "check"
     version: "0.0.1"
     entry: "check.main"
     caps: [.Clock, .Env, .Fs, .Process, .Stdio]
+    deps: [
+        Dep { name: "rules", caps: [.Clock, .Env, .Fs, .Process, .Stdio] }
+    ]
 }

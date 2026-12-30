@@ -1,0 +1,123 @@
+/// Count frames on the same scene the Metal runner presents.
+namespace desktop
+
+/// Scene.frames includes idle steps; shown_ns advances only on presentation (step.blood:1527).
+priv fn frames(mut r: ui.app.Runner<ui.app.Main, Msg>) -> u64 {
+    let ix = r.find_slot(ui.app.MAIN) ?? return 0
+    let .Some(slot) = r.take_slot(ix) else { return 0 }
+    let count = slot.session.scene.shown_ns
+    r.restore_slot(ix, move slot)
+    count
+}
+
+@target(os: "macos")
+test "a settled page needs zero redraws in five seconds" {
+    provide { std.sys.Host, ui.WindowHost, std.Unsafe, hub_macos.Mach, views.Installed } {
+        let r = ui.app.Runner.open_headless<ui.app.Main, Msg>(.Retina2x)
+        defer r.close()
+        let s = start(.None)
+        s.animate = true
+        assert settle(mut s, mut r)
+        assert turn(mut s, mut r)
+        let before = frames(mut r)
+        assert before > 0
+        let start_ns = std.sys.Clock.now()
+        r.set_idle_wait_ms(16)
+        // Ends: five elapsed seconds, even when no timer or input is pending.
+        while std.sys.Clock.now()-start_ns < 5000000000 {
+            assert turn(mut s, mut r)
+        }
+        assert frames(mut r) == before
+    }
+}
+
+/// Both spaces have 200 tabs, even after a page publishes a new page title.
+priv fn many_rows(mut s: State) {
+    let spaces = s.snap.destinations.clone()
+    for d in spaces {
+        act(mut s, .Switch { space: d.id })
+        let n = 0u64
+        for row in s.snap.space.items { if row.kind != .Folder { n += 1 } }
+        for i in n..200 { open(mut s, .Today, WELCOME, "Document $i") }
+    }
+    assert s.snap.space.items.len() >= 200
+    assert s.snap.space.items.len() <= 201
+}
+
+/// Change only presentation inputs. Preserve the live tab's identity across each sample.
+priv fn transition_case(mut s: State, name: str) {
+    let p = s.snap.space
+    let cmds = ui.Cmds.new<Msg>()
+    if name == "hide" || name == "show" {
+        on(mut s, .Key(.CmdS), mut cmds)
+    } else if name == "insert" {
+        open(mut s, .Today, WELCOME, "Inserted")
+    } else if name == "remove" {
+        on(mut s, .Key(.CmdW), mut cmds)
+    } else if name == "reorder" {
+        let item = p.items[1].id
+        let action = session.Action.Move { item, space: p.id, parent: .None, index: 7 }
+        act(mut s, action)
+    } else if name == "select" {
+        let item = p.items[3].id
+        act(mut s, .Select { item })
+    } else if name == "bar" {
+        on(mut s, .Key(.CmdT), mut cmds)
+    } else if name == "swipe" {
+        on(mut s, .Swipe(80.0), mut cmds)
+    } else {
+        on(mut s, .Key(.PreviousSpace), mut cmds)
+    }
+}
+
+/// Pace the actual headless runner at 120 Hz. Count turns exceeding one budget, excluding
+/// the pacing delay and screenshot readback. No display synchronization is assumed.
+priv fn sample_motion(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: State, name: str)
+    -> str needs { ui.WindowHost, std.sys.Clock } {
+    let times: Vec<u64> = []
+    let missed = 0u64
+    let budget = 8333333u64
+    for i in 0..32 {
+        let start_ns = std.sys.Clock.now()
+        if i == 0 { transition_case(mut s, name) }
+        r.invalidate(ui.app.MAIN)
+        assert turn(mut s, mut r)
+        let elapsed = std.sys.Clock.now()-start_ns
+        times.push(elapsed)
+        if elapsed > budget { missed += 1 }
+        else { std.sys.Clock.sleep(std.time.nanos(budget-elapsed)) }
+    }
+    times.sort()
+    let median = (times[15]+times[16])/2000
+    let p95 = times[30]/1000
+    "$name $median $p95 $missed\n"
+}
+
+test "200 tab presentation timings at 120 Hz" {
+    provide { std.sys.Host, ui.WindowHost, std.Unsafe, hub_macos.Mach, views.Installed } {
+        let dir = std.os.env("BLOOD_PALETTE_OUT") ?? ""
+        if dir.is_empty() { return }
+        let r = ui.app.Runner.open_headless<ui.app.Main, Msg>(.Retina2x)
+        defer r.close()
+        let s = start(.None)
+        s.animate = true
+        many_rows(mut s)
+        assert settle(mut s, mut r)
+        r.invalidate(ui.app.MAIN)
+        assert turn(mut s, mut r)
+        assert s.snap.space.items.len() >= 200
+        let report = "motion median_us p95_us over_budget\n"
+        for name in ["hide", "show", "insert", "remove", "reorder", "select",
+            "swipe", "switch", "bar"] {
+            report.push(sample_motion(mut r, mut s, name))
+            assert s.snap.space.items.len() >= 200
+        }
+        std.sys.write_text("$dir/movement.txt", report)?
+        for mode in ["light", "dark"] {
+            capture_theme(mut s, mode)
+            r.invalidate(ui.app.MAIN)
+            assert turn(mut s, mut r)
+            evidence(mut r, "movement-$mode")
+        }
+    }
+}

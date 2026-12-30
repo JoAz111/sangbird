@@ -2,7 +2,7 @@
 
 30 December 2026 · [Architecture](architecture.md) · [Experiments](blood-probes.md) · [JavaScript](javascript.md)
 
-The repository pins **Blood 0.0.25** at [this release][release]. Its compiler ships a
+The repository pins **Blood 0.0.28**. This inventory was made from 0.0.25 at [this release][release]. Its compiler ships a
 standard library. The [first-party catalog][catalog] lists **116** separately fetched
 packages, **40** marked early. The `pkg/` tree has 119 manifests: three additional ones
 are `abi.export_tests`, `bsqlite.acid` and `ui.examples`. Only `verify` is currently
@@ -190,12 +190,13 @@ packages still require review. The last column gives the proposed disposition fo
   on test wrappers. A runtime budget trap is unsuitable as normal input handling. Use guarded
   and native sanitizer runs as additional evidence. The toolchain supports native and Wasm
   [targets][targets]; compiling Blood to Wasm does not implement a web Wasm runtime.
-- Keep **0.0.25** as the measured baseline. We tested the dependency changes in the
-  [0.0.26 release notes][upgrade] in [disposable workspaces](guardrails.md#compiler-comparison).
-  Both releases allow access to public members of a declared package's child namespaces.
-  Our root-only API and capability rules are stricter.
-  The new release changes pattern semantics, package behavior, stored formats and CLI output.
-  Test those changes on a separate checkout with the same fixtures and library probes.
+- The repository moved to **0.0.28** on 30 December 2026. The library measurements in this file
+  and in [the probes](blood-probes.md) were taken on 0.0.25 and have not been repeated.
+  [0.0.26][upgrade] changed pattern semantics, `wyhash` and capability names, 0.0.27 keeps
+  packages in a shared cache, and 0.0.28 adds eased scrolling for notched wheels. Since 0.0.27 a
+  package that others list in `deps` cannot be a program that takes the whole host, which is why
+  `tools/check` is separate from `tools/rules`. Both 0.0.25 and 0.0.26 allow access to public
+  members of a declared package's child namespaces. Our root-only API rule is stricter.
 - The [0.0.26 catalog][next] lists **119** packages, **46** early. It adds `crypto`,
   `crypto.openssl`, `git.config`, `otel.grpc`, `otel.http`, `tls.openssl` and drops
   `log.otlp`, `ui.inbox`, `ui.inbox.darwin`. The OpenSSL bindings use foreign implementations.

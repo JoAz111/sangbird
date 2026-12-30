@@ -1,0 +1,47 @@
+/// Native service boundary tests use no installed browser or Mach connection.
+namespace desktop
+
+test "scripted Hub cannot reuse a popup click for a local or credential URL" {
+    for text in ["file:///tmp/page.html", "https://x@example.org/", "blood://welcome"] {
+        let data = Vec.filled<u8>(8, 0)
+        data.push_u32_le(text.len().to_u32())
+        data.push_bytes(std.bytes.of_str(text))
+        data.push_bytes([0u8, 1])
+        assert new_address(data).is_none()
+    }
+}
+
+test "scripted Hub delivers marked and committed text only to a focused web card" {
+    let s = start(.None)
+    let key = source(s.snap.space, INITIAL, 0) ?? fail views.Failure.Invalid
+    let route = channel.Route { renderer: key.tab.value, document: key.tab.value }
+    s.cards.push(Card { source: .Some(key), endpoint: .Some(route) })
+    let pane = active_web(s) ?? fail views.Failure.Invalid
+    let marked = text_command("に", true) ?? fail views.Failure.Invalid
+    let committed = text_command("日", false) ?? fail views.Failure.Invalid
+    web_input(mut s, pane, move marked)
+    web_input(mut s, pane, move committed)
+    assert s.cards[pane].queue.take_first() is .Some(.Text { marked: true, text: "に", .. })
+    assert s.cards[pane].queue.take_first() is .Some(.Text { marked: false, text: "日", .. })
+    assert text_command("a\0b", false).is_none()
+}
+
+test "scripted Hub actions are queued only on the current card" {
+    let s = start(.None)
+    assert window_url("file:///etc/passwd").is_none()
+    assert window_url("https://user@example.com/").is_none()
+    open(mut s, .Today, "https://example.com/", "")
+    let key = source(s.snap.space, INITIAL, 0) ?? fail views.Failure.Invalid
+    let route = channel.Route { renderer: key.tab.value, document: key.tab.value }
+    s.cards.push(Card { source: .Some(key.clone()), endpoint: .Some(route) })
+    act(mut s, .Navigate { url: "https://example.org/" })
+    assert address(s.snap.space) == "https://example.com/"
+    assert s.cards[0].queue.take_first() is .Some(.Navigate("https://example.org/"))
+    s.cards[0].loading = true
+    act(mut s, .Reload)
+    assert s.cards[0].queue.take_first() is .Some(.Stop)
+    act(mut s, .Back)
+    act(mut s, .Forward)
+    assert s.cards[0].queue.take_first() is .Some(.Back)
+    assert s.cards[0].queue.take_first() is .Some(.Forward)
+}

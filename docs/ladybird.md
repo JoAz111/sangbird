@@ -3,7 +3,8 @@
 Decision · 30 December 2026 · Ladybird 2026.52.1 (`20fa4e74ebbca7b0db7c9ecd9ccc37f28756c649`)
 
 **Sangbird uses Ladybird's engine for the web and writes its own browser around it in Blood.**
-Our from-scratch engine stays in this repository as an experiment and testbed.
+Our from-scratch engine stays in this repository as an experiment and testbed, with its own
+small app in `app/headless`. The Sangbird window contains none of it.
 
 Ladybird already loads real websites, separates sites into sandboxed processes and runs
 extensions. Reaching that alone would take years. Its engine is mostly Rust, so translating
@@ -51,8 +52,8 @@ the outside in: first the window, then one part at a time.
 
 ## Rules for the bridge
 
-- One Blood service describes what the window needs from an engine. Ladybird and our own engine
-  are two layers of it, chosen at the entry point. Tests use a third, scripted one.
+- One Blood service describes what the window needs from an engine. Ladybird is its layer in the
+  app. Window tests answer the same commands with scripted pages.
 - The bridge moves messages and holds no browser policy. Give every handle an owner and an end.
 - Page titles, addresses, sizes and messages are untrusted input, even when Ladybird sends them.
 - C++ and Rust stay in the bridge directory. The checker refuses them everywhere else.

@@ -1,0 +1,91 @@
+/// Cra d0fc6914 PaneToolbarView.swift:778–887 (MIT, NOTICE.md).
+namespace desktop
+
+/// A toolbar press always targets the pane whose button received it.
+priv fn pane_command(mut s: State, i: u64, key: shell.Key, mut cmds: ui.Cmds<Msg>) {
+    let p = s.snap.space
+    if p.focused_pane.is_some() && i < p.panes.len() {
+        let item = p.panes[i].item
+        if p.selected != .Some(item) { act(mut s, .Select { item }) }
+    }
+    command_key(mut s, key, mut cmds)
+}
+
+/// Use Cra's 26-point targets with seven-point corners on the normal bar.
+priv fn tool(mut v: ui.View<Msg>, pane: u64, key: shell.Key, symbol: str, label: str,
+    ink: ui.Color, live: bool) {
+    let style = ui.Style { radius: 7.0 }
+    if live { style.hover_bg = .Some(ink.with_alpha(if ink.r > 0.5 { 0.1 } else { 0.05 })) }
+    let box = ui.Box {
+        w: .Fixed(26.0), h: .Fixed(26.0), align: .Center, justify: .Center, style: v.style(style)
+    }
+    v.row(label, box) { mut v =>
+        let color = ink.scale_alpha(if live { 1.0 } else { 0.38 })
+        v.system_symbol("mark", symbol, 18.0, 13.0, 1, .Color { color })
+    }
+    if live {
+        v.on_click(.Pane { pane, key })
+        v.describe_click_label(label)
+    }
+}
+
+/// Reserve equal widths on either side so the host stays centered when the toggle moves.
+priv fn toolbar(mut v: ui.View<Msg>, s: State, i: u64, width: f32, active: bool) {
+    let p = s.snap.space
+    let light = !p.theme.dark
+    let rgb = if light { 0xffffffu32 } else { 0u32 }
+    let ink = ui.Color.from_rgb(if light { 0 } else { 0xffffff }, 0.75)
+    let style = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(rgb, 1.0)) })
+    let split = p.focused_pane.is_some() && p.panes.len() > 1
+    let toggle = !split && !s.view.side.visible
+    let wide = width >= 300.0
+    let flank = if wide { 122.0 } else { 64.0 }
+    let pad = ui.Insets.xy(8.0, 0.0)
+    let group = ui.Box { w: .Fixed(flank), pad, align: .Center }
+    let hovered = v.hover_within(v.scope_id().child("tools"))
+    let height: f32 = if light { 31.0 } else { 32.0 }
+    v.row("tools", ui.Box { h: .Fixed(height), align: .Center, style }) { mut v =>
+        v.row("left", group) { mut v =>
+            if toggle { tool(mut v, i, .CmdS, "sidebar.left", "Toggle sidebar", ink, true) }
+            let back = !active || enabled(s, .NavBack)
+            let forward = !active || enabled(s, .NavForward)
+            tool(mut v, i, .Back, "arrow.left", "Back", ink, back)
+            tool(mut v, i, .Forward, "arrow.right", "Forward", ink, forward)
+            if wide && (active || hovered) {
+                if i < s.cards.len() && s.cards[i].loading {
+                    tool(mut v, i, .Reload, "xmark", "Stop", ink, true)
+                } else {
+                    tool(mut v, i, .Reload, "arrow.clockwise", "Reload", ink, p.selected.is_some())
+                }
+            }
+        }
+        let url = address(p)
+        if split && session.find(p, p.panes[i].item) is .Some(index) {
+            url = p.items[index].live_url.clone()
+        }
+        let host = session.host(url)
+        let label = if host.is_empty() { url } else { host }
+        let font = ui.Font { size_pt: 13.0, face: ui.FACE_MEDIUM }
+        let title = end_title(mut v, label, font, (width-2.0*flank-24.0).max(0.0))
+        let center = ui.Box { h: .Fixed(26.0), gap: 5.0, align: .Center, justify: .Center }
+        v.row("host", center) { mut v =>
+            if !title.is_empty() {
+                v.system_symbol("link", "link", 14.0, 12.0, 1, .Color { color: ink })
+                v.text("name", title, v.style(ui.Style { font, color: .Some(ink) }))
+            }
+        }
+        v.on_click(.Pane { pane: i, key: .CmdL })
+        v.describe_click_label("Edit address $label")
+        v.row("right", ui.Box { justify: .End, ..group }) { mut v =>
+            if split { tool(mut v, i, .CmdW, "xmark", "Close pane", ink, true) }
+            else {
+                let live = shell.split_action(p).is_some()
+                tool(mut v, i, .Split, "rectangle.split.2x1", "Add Split View", ink, live)
+            }
+        }
+    }
+    if light {
+        let line = ui.Color.from_rgb(rgb, 1.0).over_srgb(ui.Color.from_rgb(0, 1.0), 0.05)
+        v.rect("hairline", ui.Box { h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(line) }) })
+    }
+}

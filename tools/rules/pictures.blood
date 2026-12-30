@@ -1,0 +1,74 @@
+/// The few pictures of the README are the only files that are not text.
+namespace rules
+
+/// Pictures belong to the project's face. Test images are generated or stay outside Git.
+pub fn may_be_picture(path: str) -> bool {
+    let placed = path.starts_with("assets/") || path.starts_with("docs/images/")
+    placed && (path.ends_with(".png") || path.ends_with(".jpg"))
+}
+
+/// The name alone could smuggle in any binary, so the first bytes must agree with it.
+/// Notes inside a picture can hold a place, a person or a device, so none may stay.
+pub fn inspect_picture(path: str, bytes: Vec<u8>) -> Vec<Finding> {
+    assert may_be_picture(path)
+    let start: Vec<u64> = if path.ends_with(".png") {
+        [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]
+    } else {
+        [0xff, 0xd8, 0xff]
+    }
+    let found: Vec<Finding> = []
+    if !holds(bytes, 0, start) {
+        report(mut found, .ForbiddenFile, path, 0)
+        return found
+    }
+    // "Exif" and a zero byte in a JPEG, "eXIf" in a PNG, and the XML of an editor in either.
+    let notes: Vec<Vec<u64>> = [
+        [0x45, 0x78, 0x69, 0x66, 0x00], [0x65, 0x58, 0x49, 0x66],
+        [0x78, 0x6d, 0x70, 0x6d, 0x65, 0x74, 0x61],
+    ]
+    // The caller has already refused a file above FILE_BYTES_MAX.
+    for at in 0..bytes.len() {
+        for note in notes {
+            if holds(bytes, at, note) {
+                report(mut found, .Personal, path, 0)
+                return found
+            }
+        }
+    }
+    found
+}
+
+/// Whether these exact bytes stand at this place.
+priv fn holds(bytes: Vec<u8>, at: u64, wanted: Vec<u64>) -> bool {
+    assert !wanted.is_empty()
+    if at + wanted.len() > bytes.len() { return false }
+    for i in 0..wanted.len() {
+        if bytes[at + i].to_u64() != wanted[i] { return false }
+    }
+    true
+}
+
+test "a picture is let in by its place and its name" {
+    assert may_be_picture("assets/icon-light.png")
+    assert may_be_picture("docs/images/window-dark.jpg")
+    for path in ["docs/window.png", "app/desktop/icon.png", "assets/tool.bin", "assets.png"] {
+        assert !may_be_picture(path)
+    }
+}
+
+test "another kind of file cannot call itself a picture" {
+    let png: Vec<u8> = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00]
+    let jpg: Vec<u8> = [0xff, 0xd8, 0xff, 0xe0]
+    assert inspect_picture("assets/a.png", png).is_empty()
+    assert inspect_picture("assets/a.jpg", jpg).is_empty()
+    let swapped: Vec<Finding> = [Finding { rule: .ForbiddenFile, path: "assets/a.png" }]
+    assert inspect_picture("assets/a.png", jpg) == swapped
+    let empty: Vec<Finding> = [Finding { rule: .ForbiddenFile, path: "assets/a.jpg" }]
+    assert inspect_picture("assets/a.jpg", []) == empty
+}
+
+test "a camera's notes do not reach the repository" {
+    let jpg: Vec<u8> = [0xff, 0xd8, 0xff, 0xe1, 0x00, 0x10, 0x45, 0x78, 0x69, 0x66, 0x00, 0x00]
+    let denied: Vec<Finding> = [Finding { rule: .Personal, path: "docs/images/a.jpg" }]
+    assert inspect_picture("docs/images/a.jpg", jpg) == denied
+}

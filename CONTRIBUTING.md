@@ -12,7 +12,8 @@ blood --frozen run check.main
 ```
 
 `blood --frozen run check.main -- --quick` checks the rules and compiler. Use `--fast`
-instead to include lint, as the quick CI job does.
+instead to include lint, as the quick CI job does. The full run leaves out our experimental
+engine; add `-- --engine` to check that instead when you change it.
 Use `blood --frozen run check.main -- --flaky --base main` to repeat tests in changed
 files. Omit `--base main` for local edits since HEAD. Pull requests run both checks
 and the full gate. See the [guardrail guide](docs/guardrails.md) for limits.

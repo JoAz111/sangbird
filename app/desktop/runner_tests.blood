@@ -1,4 +1,4 @@
-/// Headless Metal and real sandboxed processes share the interactive polling path.
+/// Drive the real window without a display and answer its commands in place of Ladybird.
 namespace desktop
 
 /// Decode Window.read_pixels' BGRA8 bytes into the compositor's packed RGBA convention.
@@ -20,6 +20,12 @@ priv fn pixels(mut r: ui.app.Runner<ui.app.Main, Msg>) -> Vec<u8> needs { ui.Win
     data
 }
 
+/// `input_with` keeps no captures, so `inject` drops what a page would take. Use `post` there.
+priv fn draw_window(s: State, mut v: ui.View<Msg>) {
+    let taken: Vec<PageEvent> = []
+    draw(s, mut v, mut taken)
+}
+
 /// Route raw input through the controls declared in the last presented frame.
 priv fn inject(
     mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: State, event: ui.Input
@@ -27,7 +33,7 @@ priv fn inject(
     let ix = r.find_slot(ui.app.MAIN) ?? return false
     let leased = r.take_slot(ix)
     let .Some(slot) = move leased else { return false }
-    slot.session.scene.input_with(mut s, event, draw, { mut state, move msg, move commands =>
+    slot.session.scene.input_with(mut s, event, draw_window, { mut state, move msg, move commands =>
         on(mut state, move msg, mut commands)
         move commands
     })
@@ -36,103 +42,77 @@ priv fn inject(
     true
 }
 
-/// Keep normal generation assignment while substituting an eight-pixel synthetic page.
-priv fn live_card(mut s: State, mut ids: navigation.Routes, html: str)
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Net } {
-    let i = s.cards.len()
-    let key = source(s.snap.space, shell.panes(s.view, s.snap)[i], i) ?? return
-    key.width = 8
-    key.height = 8
-    s.cards.push(Card {})
-    present(mut s, i, key, .None, mut ids)
-    s.cards[i].html = .Some(std.bytes.of_str(html))
+/// Post what AppKit would and run one turn: positions and distances in points.
+priv fn post(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: State, kind: u32, x: i32, y: i32,
+    mods: u32 = 0) -> bool needs { ui.WindowHost, std.sys.Clock } {
+    let ok = false
+    let _ = r.with_window(ui.app.MAIN) { mut w => ok = w.post_event(kind, mods, x*16, y*16) }
+    ok && turn(mut s, mut r)
 }
 
-/// Inspect dirty flags before texture upload without advancing the document clock.
-priv fn drained(mut s: State, mut ids: navigation.Routes, mut pool: Vec<renderers.Live>)
-    -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Process, sandbox.Guard, sandbox.Monitor } {
-    let start = std.sys.Clock.now()
-    // Ends: every command settles or the monotonic deadline expires.
-    while std.sys.Clock.now() - start < 6000000000 {
-        let _ = pump(mut s, mut ids, mut pool, "./out/renderer")
-        let done = pool.len() == s.cards.len() && !s.cards.is_empty()
-        for i in 0..pool.len() { if !renderers.settled(pool[i]) { done = false } }
-        if done { return true }
+/// Publish one Hub event through the driver's own checks, as if it named this route's view.
+priv fn deliver(mut s: State, route: channel.Route, move update: views.Update)
+    needs { hub_macos.Mach, views.Engine } {
+    let tab = WebTab { route, stores: hub_macos.stores(), url: "about:blank" }
+    if mounted_pane(s, route) is .Some(pane) && s.cards[pane].source is .Some(key) {
+        tab.url = key.url.clone()
+        for row in s.snap.space.items { if row.tab == key.tab { tab.title = row.title.clone() } }
     }
-    false
+    publish_web(mut s, mut tab, move update)
+    let WebTab { stores, .. } = move tab
+    hub_macos.dispose(move stores)
 }
 
-/// Wait for all pending navigations and commands, including a link raised by a click.
-/// Pump the upload and presentation turns before inspecting backing pixels.
-priv fn settle(mut s: State, mut r: ui.app.Runner<ui.app.Main, Msg>, mut ids: navigation.Routes,
-    mut pool: Vec<renderers.Live>) -> bool needs {
-    std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Process, ui.WindowHost,
-    sandbox.Guard, sandbox.Monitor
+/// Every address has one flat color, so pixels show which page is where.
+priv fn paper(url: str) -> Vec<u8> {
+    let rgb: u32 = if url == WELCOME { 0x32385f } else if url == FLEX { 0xfcf4e6 }
+        else if url == ORDER { 0x00ff00 } else { 0xffffff }
+    let rgba: Vec<u8> = []
+    for _ in 0..64 {
+        rgba.push_bytes(ui.rgb_bytes(rgb))
+        rgba.push(255)
+    }
+    rgba
+}
+
+/// Fill a card with a square RGBA page in place of a surface from Ladybird.
+priv fn show(mut s: State, mut r: ui.app.Runner<ui.app.Main, Msg>, pane: u64, rgba: [u8], side: u64)
+    needs { ui.WindowHost } {
+    let page = shell.panes(s.view, s.snap)[pane]
+    let _ = r.with_window(ui.app.MAIN) { mut w =>
+        if s.cards[pane].image.take() is .Some(old) { w.release_image(old) }
+        s.cards[pane].image = .Some(w.upload_image(rgba, side, side))
+    }
+    let size = ui.Size { w: page.width.to_f32(), h: page.height.to_f32() }
+    s.cards[pane].frame = size
+    s.cards[pane].extent = size
+    r.invalidate(ui.app.MAIN)
+}
+
+/// Commit requested addresses and present each page until the window has nothing left to do.
+priv fn settle(mut s: State, mut r: ui.app.Runner<ui.app.Main, Msg>) -> bool needs {
+    ui.WindowHost, std.sys.Clock, hub_macos.Mach, views.Engine
 } {
     r.set_idle_wait_ms(0)
-    let start = std.sys.Clock.now()
-    // Ends: all frames have been presented, a page fails, or the wall deadline expires.
-    while std.sys.Clock.now().saturating_sub(start) < 10000000000 {
-        if !turn(mut s, mut r, mut ids) { return false }
-        if pump(mut s, mut ids, mut pool, "./out/renderer") { r.invalidate(ui.app.MAIN) }
-        let done = s.request.is_none() && pool.len() == s.cards.len()
-        for card in s.cards {
-            if !card.problem.is_empty() { return false }
-            if card.image.is_none() || card.dirty || card.pending.is_some() { done = false }
+    for _ in 0..16 {
+        if !turn(mut s, mut r) { return false }
+        let done = true
+        for i in 0..s.cards.len() {
+            let route = s.cards[i].endpoint ?? return false
+            for _ in 0..views.COMMANDS_MAX {
+                let command = s.cards[i].queue.take_first() ?? break
+                if move command is .Navigate(url) {
+                    deliver(mut s, route, .Address(move url))
+                    s.cards[i].loading = true
+                }
+            }
+            if s.cards[i].image.is_some() && !s.cards[i].loading { continue }
+            done = false
+            deliver(mut s, route, .Loading(false))
+            let key = s.cards[i].source ?? return false
+            show(mut s, mut r, i, paper(key.url), 8)
         }
-        for i in 0..pool.len() { if !renderers.settled(pool[i]) { done = false } }
-        if done { return turn(mut s, mut r, mut ids) }
+        if done { return turn(mut s, mut r) }
     }
     false
-}
-
-/// Run a single fixture through the actual browser broker and compositor.
-priv fn fixture(path: str) -> Card needs {
-    std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Process, ui.WindowHost,
-    sandbox.Guard, sandbox.Monitor
-} fails { navigation.Exhausted } {
-    let r = ui.app.Runner.open_headless<ui.app.Main, Msg>(.Scale1x)
-    defer r.close()
-    let ids = navigation.Routes.open()
-    defer navigation.Routes.dispose(move ids)
-    let pool = Vec.new_linear<renderers.Live>()
-    defer shutdown(move pool)
-    let s = start(.Some(path.clone()))
-    assert settle(mut s, mut r, mut ids, mut pool)
-    s.cards.pop() ?? fail navigation.Exhausted {}
-}
-
-@target(os: "macos")
-test "The showcase depends on guest mutation and the positioned page paints its accent" {
-    provide { std.sys.Host, ui.WindowHost, std.Unsafe, sandbox_macos.Host } {
-        let dashboard = fixture(WELCOME)?.surface ?? fail navigation.Exhausted {}
-        assert dashboard.pixels.contains(0xf27360ff)
-        let layout = fixture(FLEX)?.surface ?? fail navigation.Exhausted {}
-        assert layout.pixels.contains(0x49447fff)
-        assert layout.pixels.contains(0x42b2a7ff)
-    }
-}
-
-@target(os: "macos")
-test "a page click repaints only when its listener changed the document" {
-    provide { std.sys.Host, std.Unsafe, sandbox_macos.Host } {
-    let rect = shell.Rect { width: 16.0, height: 16.0 }
-    let style = "<style>html,body{margin:0;height:8px}</style>"
-    for (body, dirty) in [("var x=1", false), ("document.body.className='on'", true)] {
-        let script = "document.body.addEventListener('click',()=>{$body})"
-        let ids = navigation.Routes.open()
-        defer navigation.Routes.dispose(move ids)
-        let pool = Vec.new_linear<renderers.Live>()
-        defer shutdown(move pool)
-        let s = start(.None)
-        live_card(mut s, mut ids, "$style<body><script>$script</script>")
-        assert drained(mut s, mut ids, mut pool)
-        s.cards[0].dirty = false
-        click_card(mut s.cards[0], 15.0, 15.0, rect)
-        assert drained(mut s, mut ids, mut pool)
-        assert s.cards[0].dirty == dirty
-        assert s.cards[0].problem.is_empty()
-        assert s.cards[0].document.is_some()
-    }
-    }
 }

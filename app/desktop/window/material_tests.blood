@@ -1,0 +1,56 @@
+/// Compare the Metal backdrop against Cra CommandBarPanelTests (MIT, see NOTICE.md).
+namespace desktop
+
+/// Present a known 512-square RGBA page the way a frame from Ladybird arrives.
+priv fn material_fixture(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: State, data: [u8])
+    needs { ui.WindowHost, std.sys.Clock } {
+    assert data.len() == 1048576
+    assert s.cards.len() == 1
+    show(mut s, mut r, 0, data, 512)
+    assert turn(mut s, mut r)
+}
+
+/// Sample the field away from ink; optional local photo bytes never enter the repository.
+@target(os: "macos")
+test "dark material takes on the underlying page texture" {
+    provide { std.sys.Host, ui.WindowHost, std.Unsafe, hub_macos.Mach, views.Installed } {
+        let r = ui.app.Runner.open_headless<ui.app.Main, Msg>(.Retina2x)
+        defer r.close()
+        let s = start(.None)
+        assert settle(mut s, mut r)
+        s.snap.space.theme.dark = true
+        assert press_key(mut r, mut s, .Char { ch: 't' }, ui.Mods { cmd: true })
+        let dir = std.os.env("BLOOD_PALETTE_OUT") ?? ""
+        let levels: Vec<u8> = []
+        for name in ["black", "white", "photo"] {
+            if name == "photo" {
+                if dir.is_empty() { break }
+                let photo = std.sys.Fs.read_regular_bounded_nofollow("$dir/photo.rgba", 1048576)
+                    ?? break
+                material_fixture(mut r, mut s, photo.view_of())
+            } else {
+                let bytes = Vec.filled<u8>(1048576, 255)
+                if name == "black" {
+                    for i in 0..262144 {
+                        bytes[4*i] = 0
+                        bytes[4*i+1] = 0
+                        bytes[4*i+2] = 0
+                    }
+                }
+                material_fixture(mut r, mut s, bytes)
+            }
+            assert turn(mut s, mut r)
+            let data = Vec.filled<u8>(2560*1600*4, 0)
+            let _ = r.with_window(ui.app.MAIN) { mut w =>
+                assert w.read_pixels(mut data) == 2560*1600*4
+                if !dir.is_empty() { assert w.screenshot("$dir/material-$name.png") }
+            }
+            levels.push(data[(2560*524+1440)*4+1])
+        }
+        assert levels[0] >= 24
+        assert levels[0] <= 28
+        assert levels[1] >= 45
+        assert levels[1] <= 49
+        assert material(true, true).frost == 0.0
+    }
+}

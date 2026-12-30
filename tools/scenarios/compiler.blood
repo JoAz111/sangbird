@@ -3,7 +3,7 @@ namespace scenarios
 
 /// Separate both ends of a cycle by more names than fit in one compiler query.
 priv fn cycles() -> str {
-    let body = "/// Graph fixtures.\nnamespace check\n"
+    let body = "/// Graph fixtures.\nnamespace rules\n"
     body.push("priv fn alpha_cycle() { zeta_cycle() }\n")
     for i in 0..128 { body.push("priv fn middle_$i() -> u64 { $i }\n") }
     body.push("priv fn zeta_cycle() { alpha_cycle() }\n")
@@ -45,32 +45,46 @@ priv fn service_fixture() -> str {
 /// A declared package still may not consume a public symbol in an internal namespace.
 priv fn private_uses() -> str {
     let body = "/// Private type and stored function.\nnamespace goldens\n"
-    body.push("@derive(Show)\npub struct Cross { pub tag: check.details.Tag }\n")
+    body.push("@derive(Show)\npub struct Cross { pub tag: rules.details.Tag }\n")
     body.push("pub fn escape() -> u64 {\n")
-    body.push("    let f: fn() -> u64 = check.details.detail\n    f()\n}\n")
+    body.push("    let f: fn() -> u64 = rules.details.detail\n    f()\n}\n")
     body
+}
+
+/// Since 0.0.28 Blood refuses an undeclared package before our rules can ask about it. Our own
+/// `dependency` rule stays as a second check of the same boundary, tested in `tools/rules`.
+priv fn exercise_undeclared(root: str, pre: Vec<str>) -> bool needs {
+    std.sys.Fs, std.sys.Process, std.sys.Stdio
+} fails { std.sys.IoError } {
+    let path = "$root/tools/refs/cross.blood"
+    let body = "/// Undeclared.\nnamespace refs\n"
+    body.push("pub fn read_limit() -> u64 { rules.FILE_BYTES_MAX }\n")
+    body.push("pub struct Unlisted { pub data: rules.Source }\n")
+    body.push("pub struct FromCache { pub data: verify.FailureId }\n")
+    std.sys.write_text(path, body)?
+    for name in ["rules.FILE_BYTES_MAX", "rules.Source", "verify.FailureId"] {
+        if !expect(root, pre, false, "rejected undeclared_dep: `$name`")? { return false }
+    }
+    std.sys.Fs.remove(path)?
+    true
 }
 
 priv fn exercise_graph(root: str, pre: Vec<str>) -> bool needs {
     std.sys.Fs, std.sys.Process, std.sys.Stdio
 } fails { std.sys.IoError } {
-    let probe = "tools/check/probe.blood"
-    let direct = "/// Direct.\nnamespace check\npriv fn again() { again() }\n"
+    let probe = "tools/rules/probe.blood"
+    let direct = "/// Direct.\nnamespace rules\npriv fn again() { again() }\n"
     std.sys.write_text("$root/$probe", direct)?
     if !expect(root, pre, false, "$probe:3: recursion")? { return false }
+    std.sys.Fs.remove("$root/$probe")?
+    if !exercise_undeclared(root, pre)? { return false }
     std.sys.write_text("$root/$probe", cycles())?
-    std.sys.Fs.make_dir_all("$root/tools/check/details")?
-    let detail = "/// Internal.\nnamespace check.details\npub fn detail() -> u64 { 42 }\n"
+    std.sys.Fs.make_dir_all("$root/tools/rules/details")?
+    let detail = "/// Internal.\nnamespace rules.details\npub fn detail() -> u64 { 42 }\n"
     let tag = "@derive(Show)\npub struct Tag { pub n: u64 }\n"
-    std.sys.write_text("$root/tools/check/details/model.blood", "$detail$tag")?
+    std.sys.write_text("$root/tools/rules/details/model.blood", "$detail$tag")?
     let api = "tools/goldens/cross.blood"
     std.sys.write_text("$root/$api", private_uses())?
-    let undeclared = "tools/refs/cross.blood"
-    let body = "/// Undeclared.\nnamespace refs\n"
-    body.push("pub fn read_limit() -> u64 { check.FILE_BYTES_MAX }\n")
-    body.push("pub struct Unlisted { pub data: check.Source }\n")
-    body.push("pub struct FromCache { pub data: verify.FailureId }\n")
-    std.sys.write_text("$root/$undeclared", body)?
     let result = git(root, pre)?
     let log = "${result.stdout}${result.stderr}"
     let expected = [
@@ -79,7 +93,6 @@ priv fn exercise_graph(root: str, pre: Vec<str>) -> bool needs {
         "$probe:144: recursion", "$probe:147: recursion",
         "$probe:158: recursion", "$probe:166: recursion",
         "$api:3: private_namespace", "$api:5: private_namespace",
-        "$undeclared:3: dependency", "$undeclared:4: dependency", "$undeclared:5: dependency",
     ]
     for message in expected {
         if result.status != (.Code { code: 1 }) || !log.contains("$message:") {
@@ -91,12 +104,11 @@ priv fn exercise_graph(root: str, pre: Vec<str>) -> bool needs {
         std.sys.Stdio.eprintln("unexpected graph findings:\n$log")
         return false
     }
-    let fixed = "/// Repaired.\nnamespace check\npub struct Receiver { pub n: u64 }\n"
+    let fixed = "/// Repaired.\nnamespace rules\npub struct Receiver { pub n: u64 }\n"
     fixed.push(trait_fixture().replace("{ s.act() }", "{ 1 }"))
     fixed.push(service_fixture().replace("{ measurement() }", "{ 1 }"))
     std.sys.write_text("$root/$probe", fixed)?
     std.sys.Fs.remove("$root/$api")?
-    std.sys.Fs.remove("$root/$undeclared")?
     std.sys.Stdio.write_out("graph: calls, batches, methods, traits, layers and dependencies ok\n")?
     true
 }

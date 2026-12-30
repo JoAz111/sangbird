@@ -1,0 +1,382 @@
+/// The reviewed package graph. Only add a row with the first working code for its subject.
+namespace rules
+
+/// Dependency names and capabilities are exact. The default is a library without host access.
+priv struct Member {
+    path: str
+    name: str
+    deps: Vec<str> = []
+    caps: str = ""
+    program: bool = false
+    symbols: Option<Vec<str>> = .None
+    frameworks: Vec<str> = []
+    callbacks: Vec<str> = []
+    block_bridge: bool = false
+}
+
+priv const TOOL_CAPS: str = "Env Fs Process Stdio"
+priv const TOOLCHAIN: str = "0.0.28"
+
+/// Development programs. Only the model runner uses Blood's verify.
+priv fn tool_members() -> Vec<Member> {
+    [
+        Member {
+            path: "tools/check", name: "check", deps: ["rules"],
+            caps: "Clock Env Fs Process Stdio", program: true
+        },
+        Member { path: "tools/rules", name: "rules", caps: "Clock Env Fs Process Stdio" },
+        Member {
+            path: "tools/goldens", name: "goldens",
+            deps: ["compositor", "display", "page", "rules"],
+            caps: "Clock Env Fs Process Stdio", program: true
+        },
+        Member {
+            path: "tools/models", name: "models",
+            deps: [
+                "address", "browser_navigation", "identity", "navigation", "policy", "rules",
+                "verify",
+            ],
+            caps: "Clock Env Fs Process Stdio", program: true
+        },
+        Member { path: "tools/scenarios", name: "scenarios", caps: TOOL_CAPS, program: true },
+        Member { path: "tools/refs", name: "refs", caps: TOOL_CAPS, program: true },
+        Member {
+            path: "tools/csstests", name: "csstests",
+            deps: ["compositor", "css", "display", "dom", "font_store", "fonts",
+                "images", "layout", "paint", "style", "web_html"],
+            caps: "Env Fs Stdio", program: true
+        },
+        Member {
+            path: "tools/test262", name: "test262", deps: ["js"],
+            caps: "Env Fs Stdio", program: true
+        },
+        Member {
+            path: "tools/regexptests", name: "regexptests", deps: ["regexp", "syntax"],
+            caps: "Clock Env Fs Stdio", program: true
+        },
+        Member {
+            path: "tools/syntaxtests", name: "syntaxtests", deps: ["syntax"],
+            caps: "Clock Env Fs Stdio", program: true
+        },
+        Member {
+            path: "tools/htmltests", name: "htmltests", deps: ["dom", "page", "web_html"],
+            caps: "Env Fs Stdio", program: true
+        },
+        Member {
+            path: "tools/graphics", name: "gfxlab",
+            deps: ["font_store", "fonts", "fonts_macos", "graphics"],
+            caps: "Env Fs Stdio", program: true
+        },
+    ]
+}
+
+/// Applications and the processes they launch. Only these reach the host.
+priv fn app_members() -> Vec<Member> {
+    [
+        Member {
+            path: "app/headless", name: "headless",
+            deps: ["compositor", "display", "font_store", "fonts_macos", "images", "page"],
+            caps: "Env Fs Stdio", program: true
+        },
+        Member {
+            path: "app/desktop", name: "desktop",
+            deps: [
+                "address", "channel", "display", "hub_macos", "policy", "session", "shell",
+                "storage", "ui", "ui.app", "ui.tokens", "views",
+            ],
+            caps: "Clock Env Fs Process Stdio", program: true, symbols: .Some([])
+        },
+    ]
+}
+
+/// Secure streams: a portable interface, the macOS bridge and their live test driver.
+priv fn transport_members() -> Vec<Member> {
+    [
+        Member { path: "platform/transport", name: "transport" },
+        mac_transport(),
+        Member {
+            path: "tools/transport", name: "transport_tests",
+            deps: ["address", "network", "transport", "transport_macos"],
+            caps: "Clock Fs Net Process Stdio", program: true
+        },
+    ]
+}
+
+/// Workspace order is also the stable reporting order.
+priv fn policy() -> Vec<Member> {
+    let rows = tool_members()
+    rows.append_move([
+        Member { path: "protocol/identity", name: "identity" },
+        Member { path: "protocol/address", name: "address" },
+        Member { path: "protocol/navigation", name: "navigation", deps: ["address", "identity"] },
+        Member { path: "protocol/resources", name: "resources", deps: ["address", "identity"] },
+        Member { path: "protocol/display", name: "display" },
+        Member { path: "protocol/channel", name: "channel", deps: ["display", "resources"] },
+        Member {
+            path: "browser/policy", name: "policy", deps: ["address", "identity", "resources"]
+        },
+        Member {
+            path: "browser/navigation", name: "browser_navigation",
+            deps: ["address", "navigation", "policy"]
+        },
+        Member { path: "browser/session", name: "session" },
+        Member { path: "browser/shell", name: "shell", deps: ["display", "session"] },
+        Member { path: "engine/text", name: "web_text" },
+        Member { path: "engine/brotli", name: "web_brotli" },
+        Member { path: "engine/graphics", name: "graphics" },
+        Member { path: "engine/fonts", name: "fonts", deps: ["graphics"] },
+        Member { path: "engine/js", name: "js" },
+        Member { path: "engine/regexp", name: "regexp" },
+        Member { path: "engine/syntax", name: "syntax", deps: ["regexp"] },
+        code_memory(),
+        Member { path: "platform/fonts", name: "font_store" },
+        Member {
+            path: "platform/fonts_macos", name: "fonts_macos", deps: ["font_store"], caps: "Fs"
+        },
+        Member { path: "engine/jit", name: "jit" },
+        Member {
+            path: "tools/jit", name: "jitlab", deps: ["codemem", "jit"],
+            caps: "Stdio", program: true, symbols: .Some([])
+        },
+        Member { path: "engine/dom", name: "dom" },
+        Member { path: "engine/html", name: "web_html", deps: ["dom"] },
+        Member { path: "engine/bindings", name: "bindings", deps: ["dom", "js"] },
+        Member { path: "engine/css", name: "css" },
+        Member { path: "engine/style", name: "style", deps: ["css", "dom"] },
+        Member {
+            path: "engine/layout", name: "layout", deps: ["dom", "fonts", "style", "web_text"]
+        },
+        Member { path: "engine/paint", name: "paint", deps: ["display", "layout"] },
+        Member { path: "services/files", name: "files", deps: ["address"] },
+        Member {
+            path: "services/network", name: "network",
+            deps: ["address", "resources", "transport", "web_brotli"]
+        },
+        Member { path: "services/storage", name: "storage" },
+        Member { path: "services/images", name: "images", deps: ["display", "image"] },
+        Member {
+            path: "services/compositor", name: "compositor",
+            deps: ["display","font_store","fonts","graphics"]
+        },
+        Member {
+            path: "engine/page", name: "page",
+            deps: [
+                "bindings", "css", "display", "dom", "fonts", "js", "layout", "paint", "resources",
+                "style", "web_html",
+            ]
+        },
+    ])
+    rows.append_move(app_members())
+    rows.append_move(renderer_members())
+    rows.append_move(transport_members())
+    rows.append_move(hub_members())
+    rows
+}
+
+/// Only the macOS adapter declares system symbols.
+priv fn renderer_members() -> Vec<Member> {
+    [
+        Member { path: "platform/sandbox", name: "sandbox" },
+        Member { path: "services/views", name: "views", deps: ["address", "channel", "display"] },
+        Member {
+            path: "platform/sandbox_macos", name: "sandbox_macos", deps: ["sandbox"],
+            symbols: .Some([
+                "getpid", "proc_pidinfo", "close", "sandbox_init", "sandbox_free_error",
+                "dup", "read", "getppid", "kill", "proc_pidpath", "mmap", "munmap",
+                // Only denial tests call mprotect. Pages copy fonts out of a read-only map.
+                "mprotect", "memcpy"
+            ])
+        },
+        Member {
+            path: "services/renderers", name: "renderers",
+            deps: ["channel", "display", "resources", "sandbox"],
+            caps: "Process"
+        },
+        Member {
+            path: "app/renderer", name: "renderer",
+            deps: ["channel", "display", "images", "page", "resources", "sandbox", "sandbox_macos"],
+            // Env reads the launch arguments. The environment itself is empty.
+            caps: "Env Stdio", program: true, symbols: .Some([])
+        },
+        Member {
+            path: "tools/isolation", name: "isolation",
+            deps: [
+                "channel", "compositor", "display", "font_store", "fonts_macos", "images", "page",
+                "renderers", "sandbox", "sandbox_macos",
+            ],
+            caps: "Clock Env Fs Net Process Stdio", program: true, symbols: .Some([])
+        },
+    ]
+}
+
+/// Derive the overview from the same rows that gate the build.
+priv fn diagram(members: Vec<Member>) -> str {
+    let out = ""
+    for m in members {
+        let deps = if m.deps.is_empty() { "none" } else { std.text.join(m.deps, ", ") }
+        out.push("${m.path} (${m.name}) -> $deps   caps: [${m.caps}]\n")
+    }
+    out
+}
+
+/// These owners take events and return values. Only the outside world performs their requests.
+pub fn is_logic(path: str) -> bool {
+    path.starts_with("browser/") || path.starts_with("engine/") || path.starts_with("protocol/")
+}
+
+/// Enforce layer direction even if someone adds the offending edge to the table.
+priv fn permits(from: str, to: str) -> bool {
+    if to == "engine/brotli" { return from == "services/network" }
+    if to == "platform/transport_macos" { return from == "tools/transport" }
+    if to == "platform/codemem" || to == "engine/jit" { return from == "tools/jit" }
+    if from.starts_with("tools/") { return true }
+    if to.starts_with("tools/") || to.starts_with("app/") { return false }
+    if from.starts_with("app/") {
+        return !to.starts_with("engine/") || to == "engine/page"
+    }
+    if from == "engine/text" || to == "engine/page" { return false }
+    if from == "engine/js" || from == "engine/dom" { return to == "engine/text" }
+    if to.starts_with("protocol/") { return true }
+    if from == "browser/shell" { return to == "browser/session" }
+    if to == "browser/shell" { return false }
+    if from == "services/compositor" && (to == "engine/fonts" || to == "engine/graphics") {
+        return true
+    }
+    if from.starts_with("services/") { return to.starts_with("platform/") }
+    if from.starts_with("protocol/") { return false }
+    from.split("/")[0] == to.split("/")[0]
+}
+
+/// Resolve dependency names once. An unregistered package has no default permissions.
+priv fn member_index(members: Vec<Member>, name: str) -> Option<u64> {
+    for i in 0..members.len() { if members[i].name == name { return .Some(i) } }
+    .None
+}
+
+/// Reject duplicate identities and ambiguous roots before interpreting the dependency graph.
+priv fn valid_member(m: Member, earlier: [Member]) -> bool {
+    let parts = m.path.split("/")
+    let roots: Vec<str> = ["app", "browser", "engine", "protocol", "services", "platform", "tools"]
+    if parts.len() != 2 || !roots.contains(parts[0]) || !identifier(parts[1]) { return false }
+    if !identifier(m.name) || m.name == "verify" { return false }
+    for other in earlier {
+        if m.path == other.path || m.name == other.name { return false }
+    }
+    true
+}
+
+/// A policy edit cannot authorize cycles, host access in logic or a forbidden layer crossing.
+priv fn inspect_policy(members: Vec<Member>) -> Vec<Finding> {
+    let found: Vec<Finding> = []
+    let edges: Vec<Vec<u64>> = []
+    for i in 0..members.len() {
+        let m = members[i]
+        let path = "${m.path}/package.blood"
+        if !valid_member(m, members[..i]) { report(mut found, .BadWorkspace, path, 0) }
+        if !valid_native(m) || (is_logic(m.path) && !m.caps.is_empty()) {
+            report(mut found, .Authority, path, 0)
+        }
+        let direct: Vec<u64> = []
+        for name in m.deps {
+            if external_allowed(m.path, name) { continue }
+            let .Some(k) = member_index(members, name) else {
+                report(mut found, .Dependency, path, 0)
+                continue
+            }
+            if !permits(m.path, members[k].path) || direct.contains(k) {
+                report(mut found, .Dependency, path, 0)
+            }
+            direct.push(k)
+        }
+        edges.push(direct)
+    }
+    let cyclic = cycle_members(edges)
+    for i in 0..members.len() {
+        if cyclic[i] { report(mut found, .Cycle, "${members[i].path}/package.blood", 0) }
+    }
+    found
+}
+
+/// A workspace callback is an exported symbol. Fetched-package grants are separate.
+priv fn valid_native(m: Member) -> bool {
+    if m.path == "platform/hub_macos" && m.symbols.is_some() {
+        let expected = hub_members()[1]
+        return m.symbols == expected.symbols && m.callbacks.is_empty() && !m.block_bridge &&
+            m.frameworks == expected.frameworks
+    }
+    if !m.frameworks.is_empty() || !m.callbacks.is_empty() || m.block_bridge {
+        if m.path != "platform/transport_macos" || m.symbols.is_none() { return false }
+    }
+    if m.symbols is .Some(symbols) {
+        // A program that provides a platform layer must open std.Unsafe, which needs an empty
+        // grant. It declares no symbol of its own.
+        let host = m.program && symbols.is_empty() && m.callbacks.is_empty()
+        if !m.path.starts_with("platform/") && m.path != "tools/jit" && !host { return false }
+        for name in symbols { if name.is_empty() || name.contains("*") { return false } }
+        for name in m.callbacks {
+            if !identifier(name) || symbols.contains(name) { return false }
+        }
+    }
+    for name in m.frameworks {
+        if !identifier(std.text.ascii_lower_str(name)) { return false }
+    }
+    true
+}
+
+priv fn mac_transport() -> Member {
+    Member {
+        path: "platform/transport_macos", name: "transport_macos", deps: ["transport"],
+        symbols: .Some([
+            "bt_start", "bt_poll", "bt_receive", "bt_send", "bt_cancel", "bt_close",
+            "bt_count", "bt_pending",
+            "CFDataCreate", "CFRelease", "SecCertificateCreateWithData", "CFArrayCreate",
+            "SecTrustSetAnchorCertificates",
+        ]),
+        frameworks: ["Network", "Security", "Foundation", "CoreFoundation"], block_bridge: true
+    }
+}
+
+test "only programs may carry an empty native grant outside platform" {
+    let m = Member { path: "app/example", name: "example", program: true, symbols: .Some([]) }
+    assert valid_native(m)
+    m.program = false
+    assert !valid_native(m)
+    m.program = true
+    m.symbols = .Some(["open"])
+    assert !valid_native(m)
+}
+
+test "native declarations match only their reviewed symbols" {
+    let m = Member { path: "platform/example", name: "example", symbols: .Some(["mmap"]) }
+    let manifest = "Package{name:\"example\"version:\"0.0.1\"caps:[]ffi:Ffi{symbols:[\"mmap\"]}}"
+    let members: Vec<Member> = [m]
+    let tree: Vec<Source> = [
+        source("workspace.blood", workspace_manifest(members)),
+        source("platform/example/package.blood", manifest),
+        source("platform/example/lib.blood", "namespace example\npub struct A { x: u64 }"),
+    ]
+    assert inspect_tree(tree, members).is_empty()
+    let path = "platform/example/package.blood"
+    let denied: Vec<Finding> = [Finding { rule: .Authority, path: path.clone() }]
+    for extra in ["*", "mmap\",\"munmap"] {
+        tree[1] = source(path, manifest.replace("mmap", extra))
+        assert inspect_tree(tree, members) == denied
+    }
+    assert !permits("engine/page", "engine/jit")
+    assert !permits("app/desktop", "platform/codemem")
+    assert permits("services/compositor","engine/fonts")
+    assert permits("services/compositor","engine/graphics")
+    assert !permits("services/compositor","engine/page")
+    assert !permits("services/images","engine/fonts")
+}
+
+/// No callbacks, link inputs or wildcard grants.
+priv fn code_memory() -> Member {
+    Member {
+        path: "platform/codemem", name: "codemem",
+        symbols: .Some([
+            "mmap", "munmap", "memcpy", "pthread_jit_write_protect_supported_np",
+            "pthread_jit_write_protect_np", "sys_icache_invalidate", "@indirect",
+        ])
+    }
+}

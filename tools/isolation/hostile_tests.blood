@@ -1,0 +1,21 @@
+/// A page process may lie, stall, flood or die. Build out/renderer and out/isolation first.
+namespace isolation
+
+@target(os: "macos")
+test "a hostile page process is refused and reaped while its sibling keeps painting" {
+    provide { std.sys.Host, std.Unsafe, sandbox_macos.Host, sandbox_macos.Controls } {
+        assert refusals()
+        assert failures()?
+    }
+}
+
+/// A socket path holds 104 bytes, less than the folder a test gets, so use a shorter one.
+@target(os: "macos")
+test "a confined page process reaches no file, socket, process or shared memory" {
+    provide { std.sys.Host } {
+        let cmd = std.sys.command("env")
+        cmd.args = ["TMPDIR=/tmp", "./out/isolation", "--policy"]
+        let result = std.sys.Process.run_status(cmd)?
+        assert result.status == .Code { code: 0 }
+    }
+}

@@ -1,10 +1,10 @@
 # Browser architecture
 
-Plan · 30 December 2026 · [Blood 0.0.25](../workspace.blood)
+Plan · 30 December 2026 · [Blood 0.0.28](../workspace.blood)
 
 > **Superseded in part.** Sangbird now uses Ladybird's engine for real websites. See
-> [Building on Ladybird](ladybird.md). This document still describes our own experimental engine
-> and the package rules.
+> [Building on Ladybird](ladybird.md). `app/desktop` no longer contains our own engine, which now
+> runs in `app/headless` alone. This document still describes that engine and the package rules.
 
 **Decision: implement the browser in Blood, including our own JavaScript engine.** This covers
 the shell, web algorithms, graphics, storage, networking, bindings, test drivers and generators.
@@ -127,7 +127,7 @@ so the upstream `html` entity library keeps its name. Paths are distinct from pa
 
 Each row gives proposed direct dependencies. Blood uses qualified names, so a package must
 name even a transitive dependency when it uses its types directly. Only the five tool rows in
-[`policy.blood`](../tools/check/policy.blood) are currently approved.
+[`policy.blood`](../tools/rules/policy.blood) are currently approved.
 The checker validates this proposed graph separately. A row here grants no build permissions.
 
 <!-- proposed packages -->
@@ -135,14 +135,9 @@ The checker validates this proposed graph separately. A row here grants no build
 app/headless         → browser/session, engine/page, services/compositor, services/images,
                        platform/fonts, platform/fonts_macos,
                        protocol/navigation, protocol/resources, protocol/display
-app/desktop          → browser/session, browser/shell, services/views, services/renderers,
-                       services/compositor, platform/hub_macos,
-                       platform/fonts, platform/fonts_macos,
-                       platform/sandbox, platform/sandbox_macos, protocol/channel, protocol/identity,
-                       browser/navigation, browser/policy, services/files, services/storage,
-                       services/network, platform/transport,
-                       protocol/address, protocol/navigation, protocol/resources,
-                       platform/window, platform/process, platform/ipc, protocol/display
+app/desktop          → browser/session, browser/shell, browser/policy, services/views,
+                       services/storage, platform/hub_macos, platform/window,
+                       protocol/address, protocol/channel, protocol/display
 app/renderer         → engine/page, platform/ipc, platform/sandbox, platform/sandbox_macos,
                        protocol/channel, services/images,
                        protocol/navigation,
@@ -200,8 +195,8 @@ platform/transport_macos → platform/transport
 ```
 
 The [shell](shell.md) reads immutable session snapshots, renders trusted controls and sends
-intents. It cannot obtain a DOM reference. `app/desktop` connects the compositor's output
-to the OS surface. The headless host consumes the same pixel output in memory. Executable
+intents. It cannot obtain a DOM reference. `app/desktop` shows the frames that Ladybird
+sends. The headless host consumes our own engine's pixels in memory. Executable
 roots for isolated services depend on the eventual process assignment.
 Only `engine/page` exposes the renderer to product roots. The JS library can run in isolation.
 `services/compositor` alone may depend on `engine/fonts` and `engine/graphics` so the
@@ -233,7 +228,7 @@ by scheme, host and effective port. Each fresh opaque origin has its own identit
 it serializes to `null`. Handle inherited and blob origins from creation context. Use a pinned
 public suffix list for site/cookie rules, partition credentials and caches, apply SameSite,
 CORS, CSP, referrer and mixed-content rules, and enforce permissions on every privileged action.
-Desktop accepts explicit local HTML. URL a08ef586 `url.bs:3382–3384` leaves file origins
+The headless app accepts explicit local HTML. URL a08ef586 `url.bs:3382–3384` leaves file origins
 implementation-defined and recommends fresh opaque origins. We choose that rule, including
 on reload. WebKit b543a040 `Source/WebCore/page/SecurityOrigin.cpp:305–311` also has a
 file path separation policy; our rule does not grant access even for equal paths.
@@ -250,18 +245,17 @@ style blocking and deferred execution; compare WPT 268d47fe
 async jobs at parser yields and EOF. It does not implement network task timing.
 
 Desktop `--session-file PATH` opts into a single-writer snapshot in a trusted directory.
-Version 1 stores a length and CRC32 around up to 8 MiB of UTF-8 JSON, including window
-state and per-tab URL histories. Renderer leases and opaque origins are never restored.
+Version 1 stores a length and CRC32 around up to 8 MiB of UTF-8 JSON with the tabs, spaces
+and window frame. Every tab loads again after a restart, without its earlier history.
 Clean exit uses `std.sys.AtomicFile` with mode 0600, stable file sync, rename and directory
 sync. A refused snapshot disables saving for that invocation. `--private-window` skips
 session reads and writes. Blood 427981f4 `pkg/kv` and `pkg/bsqlite` have no production
 dependencies or native inputs, but require Fs and Clock/Fs/Stdio respectively. The current
 external dependency check requires empty caps; the standard library needs no new grants.
 
-The desktop provides only numeric 127.0.0.1 HTTP on unprivileged ports. The transport test
-driver provides local TLS. No external DNS, cookies or connection reuse. Each redirect goes back
-through navigation and policy. The synchronous desktop test host limits each request to
-two seconds and a bounded number of operations. RFC 9112 §§4–7 (HTTPWG 4e84bd7a) guides
+Our own network service has only a test driver, with numeric 127.0.0.1 HTTP and local TLS.
+No external DNS, cookies or connection reuse. Each redirect goes back through navigation and
+policy. RFC 9112 §§4–7 (HTTPWG 4e84bd7a) guides
 GET response framing. Metadata is capped at 64 KiB, fields at 128, wire body and expanded
 body at 2 MiB each. Gzip and zlib-wrapped deflate are accepted. `brotli` is outside the
 frozen lock. The bundled `http` package pulls in `tls` and `tls.io` even for its byte
@@ -331,7 +325,7 @@ even within the pure code. Keep the small-project workflow: one local entry poin
 answers, the same gate in CI and a quick hook. The [guardrail report](guardrails.md) records
 the implemented checks and their limits. The following are ongoing acceptance criteria.
 
-Use one policy table in `tools/check` keyed by the complete workspace member path. Each row
+Use one policy table in `tools/rules` keyed by the complete workspace member path. Each row
 names the package, permitted direct dependencies, host capabilities and any native access.
 Use the table to print a dependency diagram as well as to check the graph.
 
@@ -377,6 +371,7 @@ resource before accepting the code that consumes it.
    Include a valid control and a case where an unstaged edit hides a staged violation.
 2. **Make one command authoritative.** `blood --frozen run check.main` runs policy, compiler
    checks, lint including advice, tests, pin validation, known answers, models and scenarios.
+   It covers Sangbird; `--engine` covers the experimental engine the same way.
    The quick hook includes the compiler graph. CI is configured to repeat the full run on a
    clean checkout. Normal runs never rewrite answers.
 3. **Keep failures reproducible.** Record exact input, event order, viewport, fonts and time

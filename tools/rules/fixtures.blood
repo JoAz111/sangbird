@@ -1,0 +1,44 @@
+/// Every fixture has exactly one reader and a separate answer. Neither can silently disappear.
+namespace rules
+
+pub const CHECKS: str = "goldens/check"
+pub const PAGES: str = "goldens/page"
+pub const ANSWER: str = ".golden"
+
+/// Accept only flat suites with an explicit input format. Unknown formats have no runner.
+priv fn accepts(folder: str, name: str) -> bool {
+    if name.contains("/") || name.starts_with(".") { return false }
+    (folder == CHECKS && name.ends_with(".txt")) || (folder == PAGES && name.ends_with(".html"))
+}
+
+/// Validate both directions, including empty suites. Callers pass only the leaf names.
+pub fn inspect_pairs(folder: str, names: Vec<str>) -> Vec<Finding> {
+    let found: Vec<Finding> = []
+    if names.is_empty() { report(mut found, .BadSample, folder, 0) }
+    for name in names {
+        let input = if name.ends_with(ANSWER) {
+            name[..name.len() - ANSWER.len()].clone()
+        } else { name.clone() }
+        if !accepts(folder, input) || !names.contains(input) || !names.contains("$input$ANSWER") {
+            report(mut found, .BadSample, "$folder/$name", 0)
+        }
+    }
+    found
+}
+
+/// Group the files Git sees. A misspelled suite must fail even if all known suites pass.
+priv fn inspect_fixtures(paths: Vec<str>) -> Vec<Finding> {
+    let found: Vec<Finding> = []
+    let folders = [CHECKS, PAGES]
+    for path in paths {
+        if !path.starts_with("goldens/") { continue }
+        let known = false
+        for folder in folders { if path.starts_with("$folder/") { known = true } }
+        if !known { report(mut found, .BadSample, path, 0) }
+    }
+    for folder in folders {
+        let names = [p[folder.len() + 1..].clone() for p in paths if p.starts_with("$folder/")]
+        found.append_move(inspect_pairs(folder, names))
+    }
+    found
+}

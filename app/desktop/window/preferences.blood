@@ -1,0 +1,66 @@
+/// Native preference inputs for Cra's command panel (MIT, see NOTICE.md).
+namespace desktop
+
+/// Cra MainWindowController.swift:266 (MIT). The host rejects off-screen origins.
+@derive(Copy, std.Json)
+priv struct WindowFrame { x: f32, y: f32, width: f32, height: f32 }
+
+/// Discard corrupt frame data independently of the user's saved tabs.
+priv fn checked_frame(frame: Option<WindowFrame>) -> Option<WindowFrame> {
+    let .Some(f) = frame else { return .None }
+    if !f.x.is_finite() || !f.y.is_finite() || !f.width.is_finite() || !f.height.is_finite() {
+        return .None
+    }
+    if f.width < 640.0 || f.height < 420.0 || f.width > 8192.0 || f.height > 8192.0 {
+        return .None
+    }
+    frame
+}
+
+/// Apply Cra's colourless dark pair only to the default gradient. Do not persist a
+/// transient system choice or overwrite a space with its own explicit appearance.
+priv fn project(mut s: State) {
+    s.snap = session.snapshot(s.model, WINDOW)
+    let theme = s.snap.space.theme
+    if !s.system_dark || theme.dark || theme.base_rgb != 0xc7caff { return }
+    if theme.end_rgb != .Some(0xffe5e5) { return }
+    s.snap.space.theme = session.Theme {
+        base_rgb: 0x2c273b, end_rgb: .Some(0x32263a), accent_rgb: 0x010220, dark: true
+    }
+}
+
+/// Re-read on activation without introducing a polling timer in a settled window.
+priv fn refresh_preferences(mut s: State) needs { std.sys.Process, ui.WindowHost } {
+    s.refresh = false
+    s.opaque = !ui.host_capabilities().has(ui.CAP_QUAD_FROST)
+        || preference("com.apple.universalaccess", "reduceTransparency") == "1"
+    s.animate = preference("com.apple.universalaccess", "reduceMotion") != "1"
+    if !s.animate { s.slide = .None }
+    s.system_dark = preference("-g", "AppleInterfaceStyle") == "Dark"
+    project(mut s)
+}
+
+/// Read one fixed macOS preference at the executable boundary. Missing keys are defaults.
+/// Keep the program and argument vector independent of documents and saved sessions.
+priv fn preference(domain: str, key: str) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("/usr/bin/defaults")
+    cmd.args = ["read", domain.clone(), key.clone()]
+    cmd.timeout_ns = 250000000
+    let result = std.sys.Process.run_status(cmd) ?? return ""
+    result.stdout.trim().clone()
+}
+
+/// The macOS renderer can blur a single backing texture below the modal layer.
+priv fn material(dark: bool, reduce: bool) -> ui.Style {
+    let frost = !reduce
+    // Metal blends linear light over the blurred page. Fold HUD attenuation into the
+    // tint so the 0.85 sRGB over HUD endpoints are preserved over the raw texture. Since Blood
+    // 0.0.28 the shadow no longer darkens the page below, so the tint covers that share too.
+    let tint = if dark { ui.Color.from_rgb(0x1a1a1a, if frost { 0.982 } else { 1.0 }) }
+        else { ui.Color.from_rgb(0xffffff, if frost { 0.94 } else { 1.0 }) }
+    ui.Style {
+        overlay: true, blocks_input: false, frost: if frost { 1.0 } else { 0.0 },
+        radius: 12.0, squircle: true, bg: .Some(tint), clip_children: true,
+        shadow_blur: 44.0, shadow_alpha: 0.41, shadow_dy: 24.0
+    }
+}

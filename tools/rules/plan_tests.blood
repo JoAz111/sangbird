@@ -1,0 +1,39 @@
+/// The plan and the workspace share the same cycle detector and execution boundaries.
+namespace rules
+
+test "the plan permits subsets and rejects undeclared or reversed edges" {
+    let text = "${MARKER}engine/text → standard library only\nengine/js → engine/text\n```"
+    let plan = proposed(text) ?? []
+    assert plan.len() == 2
+    assert inspect_policy(plan).is_empty()
+    let js = Member { path: "engine/js", name: "web_js" }
+    assert fits_plan(plan, [js.clone()])
+    let leaf = Member { path: "engine/text", name: "web_text" }
+    js.deps = ["web_text"]
+    assert fits_plan(plan, [leaf.clone(), js.clone()])
+    assert !fits_plan(plan, [js.clone()])
+    js.deps = []
+    leaf.deps = ["web_js"]
+    assert !fits_plan(plan, [leaf, js])
+    assert proposed(text.replace("→", "??")).is_none()
+    assert proposed(text.replace("\n```", "")).is_none()
+    assert proposed("$text$text").is_none()
+    // The separator in a generated name cannot hide a slash in the wrong place.
+    let alias = "${MARKER}engine/a_b → standard library only\nengine/css → engine_a/b\n```"
+    assert proposed(alias).is_none()
+}
+
+test "the design cannot route the VM back to the document or import a tool" {
+    let text = "${MARKER}engine/js → engine/dom\nengine/dom → standard library only\n```"
+    let plan = proposed(text) ?? []
+    let expected: Vec<Finding> = [Finding { rule: .Dependency, path: "engine/js/package.blood" }]
+    assert inspect_policy(plan) == expected
+    assert proposed(text.replace("engine/dom", "tools/check")).is_none()
+    let cyclic = "${MARKER}engine/css → engine/style\nengine/style → engine/css\n```"
+    let looped = proposed(cyclic) ?? []
+    let both: Vec<Finding> = [
+        Finding { rule: .Cycle, path: "engine/css/package.blood" },
+        Finding { rule: .Cycle, path: "engine/style/package.blood" },
+    ]
+    assert inspect_policy(looped) == both
+}

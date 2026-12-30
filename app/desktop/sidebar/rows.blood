@@ -1,0 +1,209 @@
+/// Cra d0fc6914 SidebarRowViews.swift, Theme.swift and SidebarRowLook.swift (MIT, see NOTICE.md).
+namespace desktop
+
+/// Sidebar controls use translucent monochrome ink over the local gradient.
+priv fn tone_color(tone: shell.Tone) -> ui.Color {
+    ui.Color.from_rgb(if tone.white { 0xffffff } else { 0 }, tone.alpha.to_f32())
+}
+
+/// SpaceTheme.ink increases saturation by 0.1 at constant hue and scales brightness by 0.135.
+priv fn title_ink(theme: session.Theme) -> ui.Color {
+    if theme.dark { return ui.Color.from_rgb(0xffffff, 0.92) }
+    let rgb = ui.rgb_bytes(theme.base_rgb)
+    let r = rgb[0].to_f64()
+    let g = rgb[1].to_f64()
+    let b = rgb[2].to_f64()
+    let peak = r.max(g).max(b)
+    let span = peak - r.min(g).min(b)
+    let ratio = if span > 0.0 { (span + 0.1 * peak).min(peak) / span } else { 1.0 }
+    let channels: Vec<u8> = []
+    for value in [r, g, b] {
+        let channel = peak - (peak - value) * ratio
+        channels.push((channel.max(0.0) * 0.135).round().to_u8())
+    }
+    ui.Color.srgb(channels[0], channels[1], channels[2], 1.0)
+}
+
+/// Selection owns the fill even on hover. The outside Gaussian lifts light rows only.
+priv fn row_style(theme: session.Theme, active: bool) -> ui.Style {
+    let hover = if theme.dark { ui.Color.from_rgb(0xffffff, 0.07) } else {
+        ui.Color.from_rgb(0, 0.045)
+    }
+    let selected = ui.Color.from_rgb(0xffffff, if theme.dark { 0.13 } else { 0.74 })
+    let style = ui.Style { radius: 12.0, squircle: true, bg: .Some(ui.Color.clear()) }
+    if active {
+        style.bg = .Some(selected)
+        if theme.dark { return style }
+        style.shadow_blur = shell.SHADOW_SIGMA.to_f32()
+        style.shadow_alpha = shell.SHADOW_OPACITY.to_f32()
+        style.shadow_dy = shell.SHADOW_DROP.to_f32()
+    } else { style.hover_bg = .Some(hover) }
+    style
+}
+
+/// Fit measured text to the title frame without splitting a combining or emoji cluster.
+priv fn end_title(mut v: ui.View<Msg>, title: str, font: ui.Font, width: f32) -> str {
+    if v.measure_text(title, font) <= width { return title.clone() }
+    let room = width - v.measure_text("…", font)
+    if room < 0.0 { return "" }
+    let lo = 0u64
+    let hi = title.len()
+    // Each step halves the remaining byte range. Titles and fallback URLs are at most 4096.
+    for _ in 0..13 {
+        if lo >= hi { break }
+        let mid = lo + (hi - lo + 1) / 2
+        let edge = ui.snap_utf8_cluster(title, 0, title.len(), mid)
+        if v.measure_bytes(title[..edge], font) <= room { lo = mid } else { hi = mid - 1 }
+    }
+    let end = ui.snap_utf8_cluster(title, 0, title.len(), lo)
+    let result = title[..end].clone()
+    result.push("…")
+    result
+}
+
+/// The placeholder square is centered inside a 16-point slot on both rows and tiles.
+priv fn blank_icon(mut v: ui.View<Msg>, theme: session.Theme) {
+    let color = title_ink(theme).scale_alpha(shell.favicon_ink_opacity(theme.dark).to_f32())
+    let side = ui.Sizing.fixed(shell.BLANK_FAVICON_SIDE.to_f32())
+    let style = v.style(ui.Style {
+        radius: shell.BLANK_FAVICON_CORNER.to_f32(), bg: .Some(painted(theme, color))
+    })
+    v.rect("blank", ui.Box { w: side, h: side, style })
+}
+
+/// The close target stays in the same place when moving between row and glyph.
+priv fn row_close(mut v: ui.View<Msg>, p: session.Space, row: session.Item, hovered: bool) {
+    let item = row.id
+    let keeping = session.keep_pin(p, row, false)
+    let name = if keeping { "minus" } else { "xmark" }
+    let color = painted(p.theme, tone_color(shell.sidebar_tones(p.theme.dark).close))
+    let box = ui.Box { w: .Fixed(28.0), h: .Fixed(28.0), align: .Center, justify: .Center }
+    v.row("close", box) { mut v =>
+        if hovered { v.system_symbol("mark", name, 14.0, 11.0, 1, .Color { color }) }
+    }
+    v.on_click(.Act(.RowClose { item }))
+    v.describe_click_label("Close ${row.title}")
+}
+
+/// Row title, icon and close control share the shell's 40-point hit rectangle.
+priv fn tab(mut v: ui.View<Msg>, s: State, entry: shell.Entry, width: f64) {
+    let p = s.snap.space
+    let scale = s.view.scale
+    let row = p.items[entry.index]
+    let item = row.id
+    let key = "tab${item.value}"
+    let hovered = v.hover_within(v.scope_id().child(key))
+    // SpaceListView.swift:949,1009: New Tab takes the open row's highlight only.
+    let active = p.selected == .Some(item) && !shell.placeholder(s.view)
+    let style = painted_style(p.theme, row_style(p.theme, active))
+    if s.animate {
+        style.animate = true
+        style.fade_enter = true
+        style.fade_exit = true
+        style.enter_dy = 8.0
+        style.transition = .Inherit
+    }
+    if hovered && !active { style.bg = style.hover_bg }
+    if s.press is .Some(d) && d.destination == .Some(item) && d.item != item {
+        style.bg = .Some(title_ink(p.theme).with_alpha(0.16))
+    }
+    let indent = (entry.depth.to_f64() * 16.0).min(width - 60.0)
+    let folder = row.kind == .Folder
+    let color = painted(p.theme, title_ink(p.theme))
+    let title = if row.title.trim().is_empty() { row.live_url } else { row.title }
+    let font = ui.Font { size_pt: 14.0 }
+    if folder { font.face = ui.FACE_MEDIUM }
+    let available = width - indent - 36.0 - (if folder { 10.0 } else { 28.0 })
+    let text = end_title(mut v, title, font, available.to_f32())
+    v.row(key, ui.Box { h: .Fixed(40.0), align: .Center, style: v.style(style) }) { mut v =>
+        if s.renaming == .Some(item) {
+            let label = v.style(control(p.theme, true, false))
+            let spec = ui.FieldSpec { h: .Fixed(30.0), style: label }
+            v.text_field("rename", "Rename", s.title, spec, { move c => Msg.Title(move c) })
+            v.on_key(.Enter, ui.Mods {}, .Key(.Return))
+            v.on_key(.Escape, ui.Mods {}, .Key(.Escape))
+            return
+        }
+        let pad = ui.Insets { left: (10.0 + indent).to_f32() }
+        let line = ui.Box { pad, h: .Fill, align: .Center, gap: shell.TAB_TITLE_GAP.to_f32() }
+        v.row("select", line) { mut v =>
+            if folder {
+                v.system_symbol("folder", "folder", 16.0, 14.0, 0, .Color { color })
+            } else {
+                v.row("icon", ui.Box { w: .Fixed(16.0), justify: .Center }) { mut v =>
+                    if loading(s, row.tab) {
+                        v.system_symbol("load", "hourglass", 16.0, 13.0, 1, .Color { color })
+                    } else if !site_icon(mut v, s, row, 16.0) { blank_icon(mut v, p.theme) }
+                }
+            }
+            let top = shell.title_top(11.5, scale).to_f32()
+            v.col("baseline", ui.Box { h: .Fill, pad: ui.Insets { top } }) { mut v =>
+                let label = v.style(ui.Style { color: .Some(color), font })
+                v.text_box("title", text, .Fill, .Fixed(17.0), label)
+            }
+        }
+        v.on_click(.Act(.Select { item }))
+        v.on_drag({ e => .Some(.Drag(item, e)) })
+        v.on_input({ move e =>
+            let at = RowPoint { item, x: e.x+e.rect.x, y: e.rect.y+e.y+12.0 }
+            if e.kind is .Down { button, .. } && (button == .Right || e.mods.ctrl) {
+                return .Send(.Menu(at))
+            }
+            if e.kind is .Move { return .Send(.Hover(at)) }
+            .Pass
+        })
+        v.describe_click_label(title)
+        if !folder { row_close(mut v, p, row, hovered) }
+    }
+}
+
+/// A pane stops reporting loading when Ladybird says so or the page fails.
+priv fn loading(s: State, tab: session.TabId) -> bool {
+    for c in s.cards {
+        if c.source is .Some(k) && k.tab == tab && c.loading { return true }
+    }
+    false
+}
+
+/// The Clear action shares the horizontal rule above Today.
+priv fn divider(mut v: ui.View<Msg>, p: session.Space) {
+    let color = painted(p.theme, tone_color(shell.sidebar_tones(p.theme.dark).today_clear))
+    let rule = if p.theme.dark { ui.Color.from_rgb(0xffffff, 0.12) } else {
+        ui.Color.from_rgb(0, 0.09)
+    }
+    let pad = ui.Insets { left: 10.0 }
+    v.row("divider", ui.Box { pad, h: .Fixed(27.0), gap: 8.0, align: .Center }) { mut v =>
+        let style = v.style(ui.Style { bg: .Some(painted(p.theme, rule)) })
+        v.rect("rule", ui.Box { h: .Fixed(1.0), style })
+        let box = ui.Box { w: .Fixed(60.0), h: .Fixed(26.0), gap: 3.0, align: .Center }
+        v.row("clear", box) { mut v =>
+            v.system_symbol("arrow", "arrow.down", 12.0, 11.0, 1, .Color { color })
+            v.text("label", "Clear", v.style(ui.Style { color: .Some(color) }))
+        }
+        v.on_click(.Key(.CmdShiftK))
+        v.describe_click_label("Clear Today")
+    }
+}
+
+/// New Tab adopts the selected appearance while its command bar is open.
+priv fn new_tab(mut v: ui.View<Msg>, s: State) {
+    let theme = s.snap.space.theme
+    let opened = s.view.bar is .Some(bar) && bar.owner == .NewTab
+    let look = shell.new_tab_row_look(shell.NewTabState { hovered: false, bar_open: opened })
+    let secondary = if theme.dark { ui.Color.from_rgb(0xffffff, 0.6) } else {
+        ui.Color.from_rgb(0, 0.5)
+    }
+    let color = painted(theme, if look.ink == .Primary { title_ink(theme) } else { secondary })
+    let style = v.style(painted_style(theme, row_style(theme, look.lifted)))
+    let box = ui.Box {
+        h: .Fixed(40.0), pad: ui.Insets { left: 10.0 }, gap: shell.NEW_TAB_TITLE_GAP.to_f32(),
+        align: .Center, style
+    }
+    v.row("add", box) { mut v =>
+        v.system_symbol("plus", "plus", 16.0, 13.0, 1, .Color { color })
+        let font = ui.Font { size_pt: 14.0 }
+        v.text("title", "New Tab", v.style(ui.Style { color: .Some(color), font }))
+    }
+    v.on_click(.Key(.CmdT))
+    v.describe_click_label("New Tab")
+}

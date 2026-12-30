@@ -1,0 +1,202 @@
+/// Convert focused Blood control events to portable view commands.
+namespace desktop
+
+/// The current gesture of the window. The page refused a sideways one when `sideways` is set.
+priv struct Scroll { percent: u64 = 100, phase: views.Phase = .None, sideways: bool = false }
+
+/// An event the page consumed. It changes nothing the window draws, so it bypasses `Msg`,
+/// which redraws and would spend a display refresh on an identical frame.
+priv enum PageEvent {
+    Input { pane: u64, command: views.Command, outside: bool = false }
+    Leave
+}
+
+/// Range is checked before any browser child is started.
+priv fn valid_scroll(percent: u64) -> bool { percent >= 50 && percent <= 300 }
+
+/// KeyCode.h uses the virtual key values for navigation and editing.
+priv fn web_key(key: ui.KeyIn) -> Option<u16> {
+    let code: u16 = match key {
+        .Backspace => 8
+        .Tab => 9
+        .Enter => 13
+        .Escape => 27
+        .Space => 32
+        .PageUp => 33
+        .PageDown => 34
+        .End => 35
+        .Home => 36
+        .Left => 37
+        .Up => 38
+        .Right => 39
+        .Down => 40
+        .Delete => 46
+        _ => return .None
+    }
+    .Some(code)
+}
+
+/// Leave shell accelerators and native editing fields to their existing handlers.
+priv fn web_event(pane: u64, event: ui.InputEvent, h: f32) -> Option<PageEvent> {
+    let modifiers = 0u8
+    if event.mods.opt { modifiers += 1 }
+    if event.mods.ctrl { modifiers += 2 }
+    if event.mods.shift { modifiers += 4 }
+    if event.mods.cmd { modifiers += 8 }
+    if event.kind is .Down { .. } | .Up { .. } | .Move | .Wheel { .. } | .Cancel {
+        return pointing(pane, event, h, modifiers)
+    }
+    if event.mods.cmd { return .None }
+    let command: views.Command = match event.kind {
+        .Text { text } => text_command(text, false) ?? return .None
+        .Composing { text, .. } => text_command(text, true) ?? return .None
+        .Leave => return .Some(.Leave)
+        .Key { key, repeat } => {
+            let code = web_key(key) ?? return .None
+            .Key { code, modifiers, repeat, down: true }
+        }
+        .KeyUp { key } => {
+            let code = web_key(key) ?? return .None
+            .Key { code, modifiers, repeat: false, down: false }
+        }
+        _ => return .None
+    }
+    .Some(.Input { pane, command: move command })
+}
+
+/// LibWebCommon/UIEvents/MouseButton.h uses bit masks, including for a changed button.
+priv fn mask(button: ui.Button) -> u8 {
+    match button { .Left => 1, .Right => 2, .Middle => 4 }
+}
+
+/// Keep captured releases outside the card. A fresh press must hit the document.
+priv fn pointing(pane: u64, e: ui.InputEvent, h: f32, modifiers: u8) -> Option<PageEvent> {
+    if !e.x.is_finite() || !e.y.is_finite() { return .None }
+    if e.y < h && (e.kind is .Wheel { .. } | .Down { .. }) { return .None }
+    let x = e.x.max(0.0).min(8191.0).to_u64()
+    let y = (e.y-h).max(0.0).min(8191.0).to_u64()
+    let command: views.Command = match e.kind {
+        .Wheel { dx, dy, precise } => {
+            .Wheel(views.Wheel {
+                x, y, dx: line(dx, precise), dy: line(dy, precise), precise, modifiers,
+                time_ns: e.time_ns
+            })
+        }
+        .Down { button, clicks } => .Mouse {
+            kind: .Down, x, y, button: mask(button), buttons: mask(button), clicks, modifiers
+        }
+        .Up { button } => .Mouse {
+            kind: .Up, x, y, button: mask(button), buttons: 0, modifiers
+        }
+        .Cancel => .Mouse { kind: .Up, x, y, buttons: 0, modifiers, clicks: 0 }
+        .Move => .Mouse { kind: .Move, x, y, buttons: 0, modifiers, clicks: 0 }
+        _ => return .None
+    }
+    let inside = e.y >= h && e.x >= 0.0 && e.x < e.rect.w && e.y < e.rect.h
+    .Some(.Input { pane, command: move command, outside: !inside })
+}
+
+/// macOS slows a gentle wheel click to a tenth of a line. Scroll at least one 40 point line,
+/// as Ladybird does (WheelInput.cpp:63).
+priv fn line(d: f32, precise: bool) -> f64 {
+    if precise || d == 0.0 || d.abs() >= 40.0 { return d.to_f64() }
+    if d < 0.0 { -40.0 } else { 40.0 }
+}
+
+/// Clear the page's hover state and return the cursor to the window's own controls.
+priv fn web_leave(mut s: State) {
+    let pane = s.pointer_pane.take() ?? return
+    if pane >= s.cards.len() { return }
+    enqueue(mut s.cards[pane], .Mouse { kind: .Leave, x: 0, y: 0, buttons: 0, modifiers: 0 })
+}
+
+/// Switch spaces outside `Msg`, which would otherwise animate and redraw.
+priv fn page_swipe(mut s: State, dx: f32) {
+    let (visible, space) = (s.view.side.visible, s.snap.space.id)
+    swipe(mut s, dx)
+    follow_space(mut s, visible, space)
+    s.web_changed = true
+}
+
+/// Take over a gesture whose first step moved nothing on the page, and end it there, so the
+/// compositor does not wait for the rest (WebContentViewMac.mm:74).
+priv fn take_swipe(mut s: State, pane: u64, dx: f32) {
+    if s.scroll.sideways || s.scroll.phase is .None { return }
+    s.scroll.sideways = true
+    enqueue(mut s.cards[pane], .Wheel(views.Wheel { x: 0, y: 0, phase: .End, precise: true }))
+    page_swipe(mut s, dx)
+}
+
+/// Bound the source before it can address a pane that was removed this turn.
+/// Only a drag that began on the page follows the pointer outside it.
+priv fn web_input(mut s: State, pane: u64, move command: views.Command, outside: bool = false) {
+    if pane >= s.cards.len() { return }
+    if command is .Wheel(raw) {
+        let w = raw
+        w.phase = s.scroll.phase
+        if w.phase is .None | .Begin { s.scroll.sideways = false }
+        if s.scroll.sideways {
+            page_swipe(mut s, w.dx.to_f32())
+            return
+        }
+        w.dy *= s.scroll.percent.to_f64()/100.0
+        enqueue(mut s.cards[pane], .Wheel(w))
+        return
+    }
+    if command is .Mouse { kind, x, y, button, clicks, modifiers, .. } {
+        let held = s.cards[pane].held
+        if outside && kind == .Move && held == 0 {
+            web_leave(mut s)
+            return
+        }
+        s.pointer_pane = .Some(pane)
+        let changed = button
+        if kind == .Down {
+            let p = s.snap.space
+            if p.focused_pane != .None && pane < p.panes.len() {
+                act(mut s, .Select { item: p.panes[pane].item })
+                s.web_changed = true
+            }
+            held = held | button
+            s.cards[pane].clicks = clicks
+        }
+        if kind == .Up {
+            if button == 0 {
+                if held == 0 { return }
+                changed = held
+                held = 0
+            } else {
+                held = held & (7-button)
+                s.tools.popup_until = s.now_ms+1000
+            }
+        }
+        s.cards[pane].held = held
+        let count = if clicks == 0 { 0u32 } else { s.cards[pane].clicks }
+        enqueue(mut s.cards[pane], .Mouse {
+            kind, x, y, buttons: held, button: changed, clicks: count, modifiers
+        })
+        return
+    }
+    enqueue(mut s.cards[pane], move command)
+}
+
+/// AK::Variant's small index is a byte. Ignore custom image cursors.
+priv fn web_cursor(data: [u8]) -> views.Cursor {
+    if data.len != 21 || data[16] != 0 { return .Arrow }
+    match std.bytes.load_u32_le(data, 17) {
+        11 => .Hand
+        4 => .Text
+        _ => .Arrow
+    }
+}
+
+/// Restore native chrome's default cursor as soon as the pointer leaves the card.
+priv fn pointer_cursor(s: State) -> ui.PointerCursor {
+    let pane = s.pointer_pane ?? return .Default
+    if pane >= s.cards.len() || s.view.bar.is_some() { return .Default }
+    match s.cards[pane].cursor {
+        .Text => .Text
+        .Hand => .Pointer
+        _ => .Default
+    }
+}

@@ -1,0 +1,54 @@
+/// Cra d0fc6914 PaneBar (MIT, see NOTICE.md).
+namespace desktop
+
+/// Save only synthetic test windows when an explicit output directory is supplied.
+priv fn evidence(mut r: ui.app.Runner<ui.app.Main, Msg>, name: str)
+    needs { ui.WindowHost, std.sys.Env } {
+    let dir = std.os.env("BLOOD_PALETTE_OUT") ?? ""
+    if dir.is_empty() { return }
+    let ok = r.with_window(ui.app.MAIN) { mut w =>
+        assert w.screenshot("$dir/$name.png")
+    }
+    assert ok
+}
+
+@target(os: "macos")
+test "the toolbar transfers controls, resizes the page and edits the shown host" {
+    provide { std.sys.Host, ui.WindowHost, std.Unsafe, hub_macos.Mach, views.Installed } {
+        for mode in ["light", "dark"] {
+            let r = ui.app.Runner.open_headless<ui.app.Main, Msg>(.Retina2x)
+            defer r.close()
+            let s = start(.None)
+            assert settle(mut s, mut r)
+            let rect = shell.panes(s.view, s.snap)[0]
+            let shift = ui.Mods { cmd: true, shift: true }
+            assert press_key(mut r, mut s, .Char { ch: 'd' }, shift)
+            assert settle(mut s, mut r)
+            capture_theme(mut s, mode)
+            r.invalidate(ui.app.MAIN)
+            assert turn(mut s, mut r)
+            let page = shell.panes(s.view, s.snap)[0]
+            assert page.y == rect.y+32.0
+            assert page.height == rect.height-32.0
+            evidence(mut r, "toolbar-$mode")
+            let x = (rect.x+rect.width*0.5).to_f32()
+            let y = rect.y.to_f32()+16.0
+            assert inject(mut r, mut s, .Down { x, y })
+            assert inject(mut r, mut s, .Up { x, y })
+            assert turn(mut s, mut r)
+            assert s.field.selected() == WELCOME
+            assert press_key(mut r, mut s, .Escape, ui.Mods {})
+            assert press_key(mut r, mut s, .Char { ch: 'd' }, shift)
+            assert shell.panes(s.view, s.snap)[0].height == rect.height
+        }
+    }
+}
+
+/// Use the same synthetic dark space for all comparisons, independent of host preferences.
+priv fn capture_theme(mut s: State, mode: str) {
+    if mode == "dark" {
+        s.snap.space.theme.dark = true
+        s.snap.space.theme.base_rgb = 0x1c242b
+        s.snap.space.theme.end_rgb = .Some(0x3a3660)
+    }
+}

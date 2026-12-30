@@ -1,0 +1,75 @@
+/// Iterative strongly connected components for package edges and resolved function calls.
+namespace rules
+
+/// A suspended depth-first search keeps its position without using the machine stack.
+@derive(Copy)
+priv struct Frame { node: u64, next: u64 = 0 }
+
+/// Postorder of the forward graph. Each node enters and leaves the stack exactly once.
+priv fn postorder(edges: Vec<Vec<u64>>) -> Vec<u64> {
+    let seen: Vec<bool> = Vec.filled(edges.len(), false)
+    let order: Vec<u64> = []
+    let stack: Vec<Frame> = []
+    for root in 0..edges.len() {
+        if seen[root] { continue }
+        seen[root] = true
+        stack.push(Frame { node: root })
+        // Ends: consume one edge or finish one node. No node is pushed twice.
+        while !stack.is_empty() {
+            let top = stack.len() - 1
+            let node = stack[top].node
+            let next = stack[top].next
+            if next == edges[node].len() {
+                order.push(node)
+                let _ = stack.pop() ?? break
+                continue
+            }
+            stack[top].next += 1
+            let child = edges[node][next]
+            if seen[child] { continue }
+            seen[child] = true
+            stack.push(Frame { node: child })
+        }
+    }
+    assert order.len() == edges.len()
+    assert stack.is_empty()
+    order
+}
+
+/// Every endpoint is an index into `edges`. Only a self-edge or a component with multiple
+/// members is cyclic. Nodes leading to a cycle, or connecting two cycles, remain unmarked.
+pub fn cycle_members(edges: Vec<Vec<u64>>) -> Vec<bool> {
+    let count = edges.len()
+    let back: Vec<Vec<u64>> = Vec.filled(count, [])
+    for from in 0..count {
+        for to in edges[from] {
+            assert to < count
+            back[to].push(from)
+        }
+    }
+    let order = postorder(edges)
+    let seen: Vec<bool> = Vec.filled(count, false)
+    let cyclic: Vec<bool> = Vec.filled(count, false)
+    for i in 0..count {
+        let root = order[count - 1 - i]
+        if seen[root] { continue }
+        seen[root] = true
+        let component: Vec<u64> = [root]
+        let at: u64 = 0
+        // Ends: each pass consumes one of at most `count` distinct nodes.
+        while at < component.len() {
+            let node = component[at]
+            at += 1
+            for parent in back[node] {
+                if seen[parent] { continue }
+                seen[parent] = true
+                component.push(parent)
+            }
+        }
+        assert component.len() <= count
+        for node in component {
+            cyclic[node] = component.len() > 1 || edges[node].contains(node)
+        }
+    }
+    cyclic
+}

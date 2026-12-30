@@ -1,10 +1,14 @@
 # How the repository checks itself
 
-[Setup](../README.md#check-a-change) · [Architecture](architecture.md) · [Active policy](../tools/check/policy.blood)
+[Setup](../README.md#check-a-change) · [Architecture](architecture.md) · [Active policy](../tools/rules/policy.blood)
 
 The development gate is `blood --frozen run check.main`. It runs from a Git working tree
 with the selected compiler and the locked `verify` dependency already available. A successful
-run covers the development tools. The product graph is still a proposal.
+run covers Sangbird, the packages it shares with the engine, and the development tools.
+`-- --engine` covers the other half: `engine/`, whatever uses it and whatever only it uses,
+with the page goldens. The edges in the policy table decide
+([experiment.blood](../tools/rules/experiment.blood)), so every package is in exactly one half.
+Our rules and lint read the whole repository in both, and CI runs both.
 
 ## Two graphs
 
@@ -21,7 +25,8 @@ run covers the development tools. The product graph is still a proposal.
 To add a package, settle its inputs, outputs, resource limits and test cases first. Review the
 proposed edges. Add the first implementation and test, workspace member, manifest and policy
 row together. Keep helpers under a named subject; callers outside a package can use only its
-root API. Use the folder names as child namespaces. Keep `caps: []` explicit on pure packages
+root API. A file in a folder keeps the package namespace or extends it by every folder name;
+either way other packages cannot use it. Keep `caps: []` explicit on pure packages
 and grants. Review each new external dependency separately.
 
 ## What runs
@@ -29,7 +34,7 @@ and grants. Review each new external dependency separately.
 | Step | What makes it fail |
 |---|---|
 | Git inventory | A non-regular file, file over 1 MiB, disallowed source, a picture outside `assets/` and `docs/images/` or with camera notes inside, private data pattern, unowned source, wrong namespace, missing manifest, unexpected grant or stale exception. The inventory includes untracked, non-ignored files. |
-| Source rules | A Blood line over 100 characters, function over 70 lines, file over 400 lines, unstated loop termination, self-call, combined assertion, discarded error, prohibited host API in pure code or insufficient assertions. See [the rules](../tools/check/rules.blood). |
+| Source rules | A Blood line over 100 characters, function over 70 lines, file over 400 lines, unstated loop termination, self-call, combined assertion, discarded error, prohibited host API in pure code or insufficient assertions. See [the rules](../tools/rules/rules.blood). |
 | Architecture and authority | A bad proposal, dependency cycle, forbidden layer, unexpected toolchain, manifest or lock. Compiler `pkg info` must agree with workspace policy. `tools/models` is the sole permitted consumer of the pinned, capability-free `verify` leaf. |
 | Compiler | `blood check` must succeed. `map --all --json` must cover the working source files and the locked package. Direct `show --callers --kind all` reports must match the requested names, files, kinds and counts. Undeclared references, cross-package access to private namespaces and cyclic function references fail. |
 | Lint, tests and catalog | Any lint finding, including advice, failed test or malformed reference catalog. The checkout test builds a miniature local Git repository. The catalog step never downloads a checkout. |
@@ -49,13 +54,10 @@ The independent Linux job uses `--fast` to add lint to the quick hook checks.
 the first parent (the base of a GitHub pull request merge). The default is HEAD. Untracked
 sources count too. A helper edit can affect every test in its file, so the compiler map
 selects the entire file, including inline tests. Changes in other files are not traced.
-Use `--file app/desktop/failure_tests.blood` instead of `--base` to check one file.
+Use `--file app/desktop/desktop_tests.blood` instead of `--base` to check one file.
 
 Each test runs ten times alone and ten with one busy CPU worker. Seeded tests use seeds
-0 through 19. Loaded runs also set `SANGBIRD_SLOW_INPUT=1`. The Metal stress test
-then waits 255 ms before delivering a wheel event, matching a slow frame in CI. This
-lets the renderers make progress while the window is busy. A stand-in withholds paint
-until teardown so a healthy neighbour must load and scroll while it is still pending.
+0 through 19. Tests in `tools/isolation` first build the page processes they launch.
 Every run requires one execution and zero cached verdicts in Blood's JSON.
 Mixed outcomes mean flaky; any failure, timeout or incomplete check fails the command.
 The limits are 120 seconds and 1 MiB per stream per attempt, and 20 minutes for repeats
@@ -69,7 +71,7 @@ per non-predicate function in each package. Test assertions cannot contribute. C
 input explicitly before asserting internal facts. Review the *meaning* of the assertions,
 the termination argument and resource ceilings. Passing a textual check proves none of those.
 
-An [exception](../tools/check/exceptions.txt) names a specific allowed rule, one path and a
+An [exception](../tools/rules/exceptions.txt) names a specific allowed rule, one path and a
 reason of at least three words. Only line, function or file size, short names and assertion
 density can be waived. The exception must still match a finding. Dependency, authority,
 recursion, privacy and test integrity findings cannot be waived.
@@ -92,7 +94,7 @@ recursion, privacy and test integrity findings cannot be waived.
   used in a derived structure, a stored private function, an undeclared constant, an
   undeclared type and an undeclared use of `verify`. It requires the specific findings and
   the complete count. The repaired version must pass the same hook.
-- [Metadata tests](../tools/check/resolved_tests.blood) substitute a binding, repeat or omit
+- [Metadata tests](../tools/rules/resolved_tests.blood) substitute a binding, repeat or omit
   a target, lose a caller, supply an unknown definition kind, change scope, disagree with
   the file inventory, or change a dependency's origin revision, digest, host access,
   native permission or dependency list.
@@ -123,14 +125,14 @@ Use `blood check --all-errors` with each matching workspace pin. Define `leaf.va
 | Caller inside `team/` lists the same package | Accepted | Accepted |
 | Call a declared package's public `leaf.details` or `leaf.internal` helper | Accepted | Accepted |
 
-An `internal/` **package** and a child namespace are different boundaries. Keep 0.0.25 for
-the current measured baseline. Before changing releases, update the workspace, authority
-checks, lock, CI and metadata fixtures together. Rerun the [library comparisons](blood-probes.md).
+An `internal/` **package** and a child namespace are different boundaries. When changing
+releases, update the workspace, authority checks, lock, CI and metadata fixtures together.
+Rerun the [library comparisons](blood-probes.md).
 
 ## Limits of the evidence
 
 - The pinned compiler's [reference graph][graph] discards edges from a definition to itself.
-  The [source check](../tools/check/self_calls.blood) covers common direct calls, including
+  The [source check](../tools/rules/self_calls.blood) covers common direct calls, including
   receiver syntax. It is conservative for methods with the same name. The compiler can report
   multiple candidate targets for a dot call. Function values count as potential calls even
   when they are only stored. For local traits, the checker cross-checks `--kind calls` against

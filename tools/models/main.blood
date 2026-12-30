@@ -49,7 +49,7 @@ impl verify.Model<u64, u64> for Graphs {
     /// Compare component membership at every vertex with the independent path oracle.
     fn check(m: Self, bits: u64, mut broken: Vec<verify.FailureId>) {
         let edges = expand(bits)
-        let marked = check.cycle_members(edges)
+        let marked = rules.cycle_members(edges)
         if m.broken { marked[0] = false }
         for i in 0..NODES {
             if marked[i] != returns_to(i, edges) {

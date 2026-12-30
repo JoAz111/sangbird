@@ -1,0 +1,54 @@
+/// Exercise the page icon boundary against the tab and committed address that asked for it.
+namespace desktop
+
+/// A two-tone test bitmap, never a compressed or host-decoded image.
+priv fn synthetic_icon(page: Source) -> SiteIcon {
+    let rgba = Vec.filled<u8>(4096, 255)
+    for i in 0..1024 {
+        let red = i%32 > i/32
+        rgba[4*i] = if red { 249 } else { 36 }
+        rgba[4*i+1] = if red { 103 } else { 76 }
+        rgba[4*i+2] = if red { 63 } else { 194 }
+    }
+    SiteIcon { tab: page.tab, url: page.url.clone(), side: 32, rgba }
+}
+
+@target(os: "macos")
+test "favicons reject other tabs and invalid buffers and appear on three surfaces" {
+    provide { std.sys.Host, ui.WindowHost, std.Unsafe, hub_macos.Mach, views.Installed } {
+        let r = ui.app.Runner.open_headless<ui.app.Main, Msg>(.Retina2x)
+        defer r.close()
+        let s = start(.None)
+        let rows = s.snap.space.items.clone()
+        let old: Option<Source> = .None
+        for row in rows {
+            if row.kind == .Folder { continue }
+            act(mut s, .Select { item: row.id })
+            r.invalidate(ui.app.MAIN)
+            assert settle(mut s, mut r)
+            let page = s.cards[0].source.clone() ?? fail views.Failure.Invalid
+            let icon = synthetic_icon(page)
+            let ok = r.with_window(ui.app.MAIN) { mut w =>
+                if old is .Some(prior) {
+                    assert !accept_icon(mut s, mut w, 0, synthetic_icon(prior))
+                }
+                icon.side = 33
+                assert !accept_icon(mut s, mut w, 0, icon)
+                icon.side = 16
+                assert !accept_icon(mut s, mut w, 0, icon)
+                icon.side = 32
+                assert accept_icon(mut s, mut w, 0, icon)
+            }
+            assert ok
+            old = .Some(page)
+        }
+        assert s.icons.len() == 5
+        assert press_key(mut r, mut s, .Char { ch: 't' }, ui.Mods { cmd: true })
+        for mode in ["light", "dark"] {
+            capture_theme(mut s, mode)
+            r.invalidate(ui.app.MAIN)
+            assert turn(mut s, mut r)
+            evidence(mut r, "icons-$mode")
+        }
+    }
+}

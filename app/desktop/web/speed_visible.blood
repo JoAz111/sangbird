@@ -1,0 +1,99 @@
+/// `desktop.main -- --speed --visible` takes the numbers that only a real display has. It
+/// opens a window for half a minute while Apple's xctrace records when each frame was shown.
+/// The offscreen benchmark covers everything else, so ask whoever uses the Mac first.
+namespace desktop
+
+priv const TRACE: str = "out/speed.trace"
+
+/// Attach to this process. The recording covers the machine-driven stages and the hands-on one.
+priv fn record_display() -> Option<std.sys.IoChild> needs { std.sys.Process } {
+    let cmd = std.sys.command("/usr/bin/xcrun")
+    cmd.args = [
+        "xctrace", "record", "--template", "Metal System Trace", "--attach",
+        "${std.os.current_pid()}", "--time-limit", "28s", "--output", TRACE
+    ]
+    cmd.timeout_ns = 0
+    let options = std.sys.SpawnOptions.piped()
+    options.stdout = .Null
+    options.stderr = .Null
+    try std.sys.spawn_io(cmd, options)
+}
+
+/// The owner scrolls with a trackpad and may drag the window to another display. Report
+/// AppKit's gesture and momentum phases in order, and each display the compositor was told of.
+priv fn hands_on(mut rig: Rig, mut s: State) -> bool needs {
+    hub_macos.Mach, views.Engine, std.sys.Clock, std.sys.Fs, ui.WindowHost,
+    std.os.KqueueSys, ui.MacUnsafeHost, std.sys.Stdio
+} {
+    std.sys.Stdio.eprintln("Flick the page with two fingers, then drag the window across displays.")
+    let begin = std.sys.Clock.now()
+    let phase = s.scroll.phase
+    let shown = s.screen.shown
+    let phases: Vec<str> = []
+    // Ends: twelve seconds pass, or the window or Hub fails.
+    while std.sys.Clock.now()-begin < 12000000000 {
+        if !step_rig(mut rig, mut s, 100) { return false }
+        bind_pending(mut s, rig.tabs, mut rig.runner)
+        if s.scroll.phase != phase && phases.len() < 64 {
+            phase = s.scroll.phase
+            phases.push(match phase {
+                .None => "none"
+                .Begin => "begin"
+                .Change => "change"
+                .Momentum => "momentum"
+                .End => "end"
+                .Cancel => "cancel"
+            })
+        }
+        if s.screen.shown.id != shown.id || s.screen.shown.hz != shown.hz {
+            shown = s.screen.shown
+            std.sys.Stdio.eprintln("moved to display=${shown.id} hz=${shown.hz}")
+        }
+    }
+    std.sys.Stdio.eprintln("phases=${std.text.join(phases, " ")}")
+    true
+}
+
+/// About 16 seconds of measured loads, then the hands-on part on the article.
+priv fn visible_cases(mut rig: Rig, mut s: State) -> bool needs {
+    hub_macos.Mach, views.Engine, std.sys.Clock, std.sys.Fs, ui.WindowHost,
+    std.os.KqueueSys, ui.MacUnsafeHost, std.sys.Stdio, std.sys.Process
+} {
+    for (name, load, count, pace) in [
+        ("animation", Load.Animation, 0u64, PERIOD_NS), ("typing", Load.Typing, LETTERS, 40000000),
+        ("article", Load.Article, 360, PERIOD_NS)
+    ] {
+        if !settle_page(mut rig, mut s, load) { return false }
+        let from = std.sys.Clock.now()
+        let run = drive_load(mut rig, mut s, load, count, pace, 3000000000) ?? return false
+        tell(name, run)
+        std.sys.Stdio.eprintln("$name from_ns=$from until_ns=${std.sys.Clock.now()}")
+    }
+    let shown = s.screen.shown
+    std.sys.Stdio.eprintln("display=${shown.id} hz=${shown.hz} scale=${s.view.scale}")
+    hands_on(mut rig, mut s)
+}
+
+priv fn speed_visible(program: str) -> u8 needs {
+    std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock,
+    hub_macos.Mach, views.Engine, ui.WindowHost, ui.MacUnsafeHost, std.os.KqueueSys
+} {
+    if std.sys.Fs.exists(TRACE) ?? true {
+        std.sys.Stdio.eprintln("Move $TRACE away first.")
+        return 2
+    }
+    let s = rig_state()
+    s.frame = .Some(WindowFrame { x: 160.0, y: 120.0, width: 1440.0, height: 900.0 })
+    s.screen = Screen {}
+    let opened = open_rig(mut s, program, true)
+    let .Some(rig) = move opened else { return 2 }
+    let trace = record_display()
+    let done = visible_cases(mut rig, mut s)
+    let clean = close_rig(move rig)
+    let .Some(child) = move trace else { return 1 }
+    // Saving the recording takes a while after the window has gone.
+    let saved = (try child.wait_within(60000000000)) is .Ok(.Some(_))
+    if !saved { child.abort() } else { let _ = try child.wait() }
+    std.sys.Stdio.eprintln("complete=$done clean=$clean recording=$saved $TRACE")
+    if done && clean && saved { 0 } else { 1 }
+}

@@ -1,0 +1,59 @@
+/// Sangbird and our own engine share a repository. This decides which check covers a package.
+namespace rules
+
+/// The experiment is `engine/`, whatever uses it, and whatever nothing else uses.
+priv fn experimental(members: Vec<Member>) -> Vec<bool> {
+    let found: Vec<bool> = [m.path.starts_with("engine/") for m in members]
+    // Every round but the last adds a package.
+    for _ in 0..members.len() {
+        let grew = false
+        for i in 0..members.len() {
+            if found[i] { continue }
+            let uses = false
+            let users: u64 = 0
+            let outside: u64 = 0
+            for k in 0..members.len() {
+                if found[k] && members[i].deps.contains(members[k].name) { uses = true }
+                if !members[k].deps.contains(members[i].name) { continue }
+                users += 1
+                if !found[k] { outside += 1 }
+            }
+            if uses || (users > 0 && outside == 0) {
+                found[i] = true
+                grew = true
+            }
+        }
+        if !grew { break }
+    }
+    found
+}
+
+/// Every package belongs to exactly one half, so the two checks together cover them all.
+priv fn half(members: Vec<Member>, engine: bool) -> Vec<str> {
+    let found = experimental(members)
+    [members[i].path.clone() for i in 0..members.len() if found[i] == engine]
+}
+
+test "the experiment takes its own helpers along and leaves shared packages" {
+    let members: Vec<Member> = [
+        Member { path: "app/desktop", name: "desktop", deps: ["channel"] },
+        Member { path: "app/headless", name: "headless", deps: ["page", "images"] },
+        Member { path: "engine/page", name: "page", deps: ["channel"] },
+        Member { path: "platform/pictures", name: "pictures" },
+        Member { path: "protocol/channel", name: "channel" },
+        Member { path: "services/images", name: "images", deps: ["pictures"] },
+        Member { path: "tools/refs", name: "refs" },
+    ]
+    assert half(members, false) == ["app/desktop", "protocol/channel", "tools/refs"]
+    assert half(members, true) == [
+        "app/headless", "engine/page", "platform/pictures", "services/images",
+    ]
+}
+
+/// An edge from the app to the engine would move the app out of the default check.
+test "Sangbird does not use the engine" {
+    let ours = half(policy(), false)
+    for path in ["app/desktop", "browser/shell", "platform/hub_macos", "tools/rules"] {
+        assert ours.contains(path)
+    }
+}

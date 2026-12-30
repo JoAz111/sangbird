@@ -1,8 +1,8 @@
 # Working on Sangbird
 
 **Direction since 30 December 2026:** Sangbird is a Blood browser window on Ladybird's engine.
-Read [Building on Ladybird](docs/ladybird.md) first. Our own engine under `engine/` is an
-experiment. The rules below apply to all Blood code. Foreign code belongs only in the bridge.
+Read [Building on Ladybird](docs/ladybird.md) first. `app/desktop` shows pages with Ladybird
+only. Our own engine under `engine/` is an experiment with its own app, `app/headless`. The rules below apply to all Blood code. Foreign code belongs only in the bridge.
 
 Read [the architecture](docs/architecture.md) before changing package boundaries, and check
 [the wave checkpoint ledger](docs/waves.md) for active tracks and completed milestones.
@@ -62,6 +62,9 @@ Follow [setup](README.md#check-a-change) once per clone. Run from the repository
 ```sh
 BLOOD_OFFLINE=1 BLOOD_JOBS=2 BLOOD_THREADS=2 nice -n 15 blood --frozen run check.main
 ```
+
+This checks Sangbird and the packages it shares. Add `-- --engine` to check the engine and
+its tools instead, after a change to them or to a package both use. CI runs both.
 
 Start with a failing case. For a checker change, require the exact finding and a passing
 repair. Keep goldens independent of the implementation. For bounded models, check that a
