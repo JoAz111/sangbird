@@ -1,6 +1,20 @@
 /// Wire records for LibWebCommon/Page/InputEvent.ipc:47–61,91–112.
 namespace hub_macos
 
+/// Encode Latin-1 where possible; the count always names UTF-16 code units.
+priv fn text_units(mut data: Vec<u8>, text: str) {
+    let units = std.sys.utf8_to_utf16_nul(text)
+    let n = units.len()-1
+    let latin = true
+    for i in 0..n { if units[i] > 255 { latin = false } }
+    data.push(if latin { 1u8 } else { 0u8 })
+    data.push_u32_le(n.to_u32())
+    for i in 0..n {
+        data.push((units[i] & 255).to_u8())
+        if !latin { data.push((units[i] >> 8).to_u8()) }
+    }
+}
+
 /// Coordinates are measured in device pixels. Wheel steps are precise pixel deltas.
 @derive(Copy)
 pub struct Pointer {

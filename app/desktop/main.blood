@@ -226,7 +226,10 @@ priv fn turn(mut s: State, mut runner: ui.app.Runner<ui.app.Main, Msg>,
     let _ = runner.with_window(ui.app.MAIN) { mut w =>
         changed = if s.installed_hub { reconcile_web(mut s, mut w) }
             else { reconcile(mut s, mut w, mut ids) }
-        if s.installed_hub { let _ = w.set_cursor(pointer_cursor(s)) }
+        if s.installed_hub {
+            let _ = w.set_cursor(pointer_cursor(s))
+            transfer_text(mut s, w)
+        }
         if !s.fullscreen && w.panel_origin() is .Some(pos) {
             let bounds = s.view.bounds
             s.frame = checked_frame(.Some(WindowFrame {

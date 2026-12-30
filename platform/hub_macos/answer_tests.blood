@@ -1,0 +1,78 @@
+/// Independently numbered HubServer goldens. One-byte IDs here have three zero high bytes.
+namespace hub_macos
+
+/// Each expected payload is written in field order, independent of the generated encoders.
+priv fn wire_matches(data: [u8], suffix: str) -> bool {
+    std.enc.hex_str(data) == "c4cc1825$suffix"
+}
+
+test "all unavailable application facilities reply with empty or negative payloads" {
+    let r = "0100000000000000"
+    assert wire_matches(encode_answer_extension_install(1, false), "6c000000${r}00")
+    assert wire_matches(encode_answer_extension_permission_prompt(1, false), "6d000000${r}00")
+    assert wire_matches(encode_notification_failed(1), "6f000000$r")
+    assert wire_matches(encode_geolocation_error(1), "74000000${r}0000000000")
+    assert wire_matches(encode_capture_authorization_changed(1), "760000000102")
+    assert wire_matches(encode_default_browser_make_default_finished(true), "780000000100")
+    assert wire_matches(encode_translator_language_detected(1), "7d000000${r}00")
+    assert wire_matches(encode_translator_target_languages_ready(1), "7e000000${r}00000000")
+    assert wire_matches(encode_translator_translation_finished(1), "7f000000${r}00")
+    assert wire_matches(encode_spell_checker_checked(1), "81000000${r}00000000")
+    assert wire_matches(encode_spell_checker_guessed(1), "82000000${r}00000000")
+    assert wire_matches(encode_spell_checker_suggested(1), "83000000${r}00")
+    assert wire_matches(encode_spell_checker_found_text_replacement(1), "84000000${r}00")
+    assert wire_matches(encode_external_url_handler_resolved(1, false), "85000000${r}000000000000")
+    assert wire_matches(encode_external_url_launched(1, false), "86000000${r}00")
+    assert wire_matches(encode_cancel_download(1), "87000000$r")
+    assert wire_matches(encode_window_request_done(1), "91000000${r}01010000002d00")
+    assert wire_matches(encode_extension_history_search_done(1), "92000000${r}00000000")
+    assert wire_matches(encode_extension_bookmarks_read(1), "95000000${r}020000005b5d")
+    assert wire_matches(encode_extension_closed_tabs_read(1), "96000000${r}020000005b5d")
+    assert wire_matches(encode_extension_closed_tab_restored(1, 0),
+        "97000000${r}01010000002d0000000000000000")
+    assert wire_matches(encode_answer_clipboard_text(1, ""), "99000000${r}0100000000")
+    assert wire_matches(encode_answer_clipboard_item(1), "9a000000${r}00000000")
+    assert wire_matches(encode_answer_download_path(1), "9b000000${r}00")
+}
+
+test "picker cancellation and permission denial keep both identifiers" {
+    let v = "0100000000000000"
+    let r = "${v}0200000000000000"
+    assert wire_matches(encode_view_file_picker_closed(1, 2), "57000000${r}00000000")
+    assert wire_matches(encode_view_answer(1, 2, false), "9e000000${r}00")
+    assert wire_matches(encode_view_answer_permission_request(1, 2), "9f000000${r}02")
+    assert wire_matches(encode_view_answer_passkey_choice(1, 2), "a0000000${r}00")
+    assert wire_matches(encode_view_answer_pin(1, 2), "a1000000${r}00")
+    assert wire_matches(encode_view_alert_closed(1), "e1000000$v")
+    assert wire_matches(encode_view_confirm_closed(1, false), "e2000000${v}00")
+    assert wire_matches(encode_view_prompt_closed(1), "e3000000${v}00")
+    assert wire_matches(encode_view_authentication_closed(1, 2, ""), "e4000000${r}000100000000")
+    assert wire_matches(encode_view_color_picker_update(1, 2), "e5000000${r}0001000000")
+    assert wire_matches(encode_view_date_picker_closed(1, 2), "e6000000${r}00")
+    assert wire_matches(encode_view_select_dropdown_closed(1, 2), "e7000000${r}00")
+    let packet = Vec.filled<u8>(24, 0)
+    std.bytes.store_u32_le_slice(mut packet, 0, 1702371772)
+    packet[4] = 101
+    packet[8] = 1
+    packet[16] = 2
+    for i in 0..24 { assert refusal(packet[..i]).is_none() }
+    assert refusal(packet) == .Some(encode_view_answer_permission_request(1, 2))
+    packet[4] = 255
+    assert refusal(packet).is_none()
+}
+
+test "editing uses UTF16 lengths and distinct navigation commands" {
+    let v = "0100000000000000"
+    assert wire_matches(encode_view_request_selected_text(1, 1), "59000000${v}$v")
+    assert wire_matches(encode_view_find_in_page(1, "A"), "b0000000${v}01010000004100000000")
+    assert wire_matches(encode_view_find_in_page_next_match(1), "d6000000$v")
+    assert wire_matches(encode_view_find_in_page_previous_match(1), "d7000000$v")
+    assert wire_matches(encode_view_find_in_page_end(1), "d8000000$v")
+    assert wire_matches(encode_view_zoom_in(1), "cf000000$v")
+    assert wire_matches(encode_view_zoom_out(1), "d0000000$v")
+    assert wire_matches(encode_view_reset_zoom(1), "d1000000$v")
+    assert wire_matches(encode_view_set_marked_text_from_input_method(1, "日"),
+        "e8000000${v}0001000000e565")
+    assert wire_matches(encode_view_commit_text_from_input_method(1, "é", 0, 0),
+        "e9000000${v}0101000000e90000000000000000")
+}

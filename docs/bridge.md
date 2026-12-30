@@ -23,10 +23,12 @@ produced no frame. HubClient.ipc:511–518 supplies IDs and IOSurface send right
 RemoteView.cpp:269–297 returns the previous front on present. Wikipedia required
 incremental additions. Eight batches per installation, eight images per batch;
 exhaustion fails the probe. Mach owns skipped attachments through message destruction.
-The final 960×640 run copied twelve BGRA frames in 0.533–8.328 ms each including
+One 960×640 run copied twelve BGRA frames in 0.533–8.328 ms each including
 lookup, lock, allocation and unlock, excluding PNG encoding. All three loads
 finished. Hub exited 0; an invalid destination warning during teardown remains.
-The article capture showed a blank thumbnail. A process-table check found only
+The initial article capture showed a blank thumbnail. A repeat with the final
+client showed both images and took 0.501–9.091 ms per copy across twelve frames.
+A process-table check found only
 the pre-existing Ladybird tree. No Qt UI, C++ wrapper or local engine build.
 
 ## Step 2: installed desktop
@@ -46,6 +48,40 @@ displaying them. Keyboard and wheel records follow LibWebCommon/Page/InputEvent.
 Wheel targeting currently uses the center of the page. The navigation arrows
 send history deltas; their enabled state still needs the complete ViewState decoder.
 Real multi-tab gestures and crash recovery need interactive verification.
+
+## Step 3: input and request handling
+
+The focused page receives named keys, marked text and committed UTF-16.
+⌘F opens the find field; Return and Shift-Return move through matches, Escape
+ends the search. ⌘=, ⌘− and ⌘0 control zoom. ⌘C requests a selection from that
+view and accepts one response within 1.5 seconds. ⌘V commits up to 2,000 bytes
+of plain text; the application never answers page clipboard reads with host data.
+One click permits one new tab within a second. Ordinary links use a fresh GET;
+prepared POST requests are excluded. Hub-created views are adopted or destroyed
+(UI/Qt/HubConnection.cpp:203–209). Background and new-window requests currently
+use a foreground tab.
+
+`platform/hub_macos/refuse.blood` sends explicit negative answers to asynchronous
+requests, including prompts, pickers, external applications and credentials.
+Download destinations are declined and newly reported downloads cancelled.
+Permissions are blocked. Both show a dismissible notice. There is no file chooser,
+permission grant UI, rich clipboard, or IME candidate-window positioning yet.
+Unknown event IDs are discarded with all their rights. A changed release requires
+reviewing the asynchronous request list even when no synchronous client method exists.
+
+From the repo root:
+
+```sh
+SANGBIRD_TEST_HUB=1 BLOOD_NO_VERDICT_CACHE=1 blood --frozen test tools/hub --show-output
+```
+
+A missing matching bundle or absent opt-in reports a test skip.
+The test uses a local document: confirm cancellation,
+click, committing 日, Enter and wheel each produced their expected title changes.
+It created two simultaneous views, sent find and zoom commands to the second
+and observed the page report a 2× scale after resize.
+The byte tests include the negative replies. They do not exercise every facility
+in the installed browser. Use `--offline` for the original desktop test renderer.
 
 ## Earlier 4C proposal (superseded for the installed-app path)
 

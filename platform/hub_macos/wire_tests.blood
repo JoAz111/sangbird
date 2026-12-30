@@ -1,6 +1,13 @@
 /// Independent little-endian bytes for the installed 2026.52.1 exchange.
 namespace hub_macos
 
+test "reject a different release and an incomplete pin" {
+    let pin = "2026.52.1 20fa4e74ebbca7b0db7c9ecd9ccc37f28756c649"
+    assert matches_pin(pin, "2026.52.1\n")
+    assert !matches_pin(pin, "2026.52.10")
+    assert !matches_pin("2026.52.1", "2026.52.1")
+}
+
 test "navigation focus and input wire bytes" {
     let v = "0100000000000000"
     assert std.enc.hex_str(encode_view_set_has_system_focus(1, true)) == "c4cc1825c0000000${v}01"

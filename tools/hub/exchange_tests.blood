@@ -1,0 +1,131 @@
+/// Explicit opt-in: normal CI uses only scripted inputs and never starts Ladybird.
+namespace hub
+
+/// Process every packet while waiting for a title, including the two-phase frame swap.
+priv fn until_title(p: hub_macos.Ports, mut stores: hub_macos.Stores, view: u64, goal: str)
+    -> bool needs { hub_macos.Mach, std.sys.Clock, std.sys.Stdio } {
+    let start = std.sys.Clock.now()
+    for _ in 0..1024 {
+        if std.sys.Clock.now()-start > 5000000000 { break }
+        let next = hub_macos.receive(p, 100) ?? return false
+        let .Some(msg) = move next else { continue }
+        if hub_macos.route_view_install_backing_stores(msg.data) == .Some(view) {
+            if !hub_macos.install(mut stores, move msg) { return false }
+            continue
+        }
+        if hub_macos.route_view_add_backing_stores(msg.data) == .Some(view) {
+            if !hub_macos.extend_stores(mut stores, move msg) { return false }
+            continue
+        }
+        defer hub_macos.release(move msg)
+        if hub_macos.refusal(msg.data) is .Some(reply) {
+            if !hub_macos.send(p, reply) { return false }
+        }
+        if hub_macos.route_view_present_backing_store(msg.data) == .Some(view) {
+            if !hub_macos.present(p, mut stores, msg.data, 960, 640, 1.0) { return false }
+        }
+        if hub_macos.route_view_title_change(msg.data) == .Some(view) {
+            if hub_macos.title(msg.data) == .Some(goal.clone()) { return true }
+        }
+    }
+    std.sys.Stdio.eprintln("No title: $goal")
+    false
+}
+
+/// Exercise the real decoder with a private in-memory page and no network requests.
+priv fn actions(p: hub_macos.Ports) -> bool needs {
+    hub_macos.Mach, std.sys.Clock, std.sys.Stdio
+} {
+    if !hub_macos.send(p, hub_macos.encode_initialize()) { return false }
+    let _ = wait_reply(p, 2) ?? return false
+    if !hub_macos.send(p, hub_macos.encode_create_view()) { return false }
+    let id = wait_reply(p, 4) ?? return false
+    defer { let _ = hub_macos.send(p, hub_macos.encode_destroy_view(id)) }
+    let stores = hub_macos.stores()
+    defer hub_macos.dispose(move stores)
+    let html = "<body style='height:3000px'><input style='width:300px;height:80px' "
+    html.push("onclick=\"document.title='click'\" oninput=\"document.title=this.value\" ")
+    html.push("onkeydown=\"if(event.key==='Enter')document.title='key'\"><script>")
+    html.push("onscroll=()=>document.title='scroll';")
+    html.push("onload=()=>{if(!confirm('test'))document.title='ready'}</script>")
+    for command in [
+        hub_macos.encode_view_set_viewport(id, 960, 640, 1.0),
+        hub_macos.encode_view_set_system_visibility_state(id, false),
+        hub_macos.encode_view_set_has_system_focus(id, true),
+        hub_macos.encode_ui_did_start(), hub_macos.encode_view_load_html(id, std.bytes.of_str(html))
+    ] { if !hub_macos.send(p, command) { return false } }
+    if !until_title(p, mut stores, id, "ready") { return false }
+    for k in 0..2 {
+        let e = hub_macos.Pointer { kind: k.to_u8(), x: 20, y: 20 }
+        let press = hub_macos.encode_view_enqueue_mouse_event(id, k+1, e)
+        if !hub_macos.send(p, press) { return false }
+    }
+    if !until_title(p, mut stores, id, "click") { return false }
+    let text = hub_macos.encode_view_commit_text_from_input_method(id, "日", 0, 0)
+    if !hub_macos.send(p, text) || !until_title(p, mut stores, id, "日") { return false }
+    let key = hub_macos.Key { code: 13, down: true }
+    if !hub_macos.send(p, hub_macos.encode_view_enqueue_key_event(id, 3, key)) { return false }
+    if !until_title(p, mut stores, id, "key") { return false }
+    let wheel = hub_macos.Pointer { kind: 5, x: 450, y: 320, dy: 100.0 }
+    if !hub_macos.send(p, hub_macos.encode_view_enqueue_mouse_event(id, 4, wheel)) { return false }
+    if !until_title(p, mut stores, id, "scroll") { return false }
+    second_tab(p, id)
+}
+
+/// Exercise a second concurrent view, a scale change, and return to the original view.
+priv fn second_tab(p: hub_macos.Ports, first: u64) -> bool needs {
+    hub_macos.Mach, std.sys.Clock, std.sys.Stdio
+} {
+    if !hub_macos.send(p, hub_macos.encode_view_set_system_visibility_state(first, true)) {
+        return false
+    }
+    if !hub_macos.send(p, hub_macos.encode_create_view()) { return false }
+    let id = wait_reply(p, 4) ?? return false
+    if id == 0 || id == first { return false }
+    defer { let _ = hub_macos.send(p, hub_macos.encode_destroy_view(id)) }
+    let stores = hub_macos.stores()
+    defer hub_macos.dispose(move stores)
+    let html = "<title>other</title>needle<script>"
+    html.push("onresize=()=>{if(devicePixelRatio===2)document.title='retina'}</script>")
+    for command in [
+        hub_macos.encode_view_set_viewport(id, 960, 640, 1.0),
+        hub_macos.encode_view_set_system_visibility_state(id, false),
+        hub_macos.encode_view_load_html(id, std.bytes.of_str(html))
+    ] { if !hub_macos.send(p, command) { return false } }
+    if !until_title(p, mut stores, id, "other") { return false }
+    for command in [
+        hub_macos.encode_view_find_in_page(id, "needle"),
+        hub_macos.encode_view_find_in_page_next_match(id),
+        hub_macos.encode_view_find_in_page_previous_match(id),
+        hub_macos.encode_view_find_in_page_end(id),
+        hub_macos.encode_view_zoom_in(id), hub_macos.encode_view_zoom_out(id),
+        hub_macos.encode_view_reset_zoom(id),
+        hub_macos.encode_view_set_viewport(id, 1600, 1000, 2.0)
+    ] { if !hub_macos.send(p, command) { return false } }
+    if !until_title(p, mut stores, id, "retina") { return false }
+    hub_macos.send(p, hub_macos.encode_view_set_system_visibility_state(first, false))
+}
+
+test "installed private Hub accepts desktop input" {
+    provide { std.sys.Host, std.Unsafe, hub_macos.Mach } {
+        let pin = std.sys.Fs.read_text("bridge/ladybird.pin")?
+        assert pin.starts_with("2026.52.1 ")
+        if (std.os.env("SANGBIRD_TEST_HUB") ?? "") != "1" {
+            std.r#test.skip("set SANGBIRD_TEST_HUB=1 for installed Hub input")
+            return
+        }
+        let .Some(program) = hub_macos.application() else {
+            std.r#test.skip("matching Ladybird.app unavailable")
+            return
+        }
+        let dir = std.r#test.TempDir.new()?
+        errdefer dir.close_quiet()
+        let root = std.sys.Fs.resolve(dir.path())?
+        let runtime = hub_macos.launch(program, root) ?? fail std.Malformed { at: 1 }
+        let ok = actions(runtime.ports)
+        let stopped = hub_macos.stop(move runtime)
+        dir.close_quiet()
+        assert stopped
+        assert ok
+    }
+}

@@ -14,7 +14,12 @@ priv fn wait_reply(p: hub_macos.Ports, id: u32) -> Option<u64> needs {
         let magic = std.bytes.load_u32_le(msg.data, 0)
         let kind = std.bytes.load_u32_le(msg.data, 4)
         std.sys.Stdio.eprintln("reply $magic/$kind bytes=${msg.data.len()}")
-        if magic == hub_macos.HubClient_MAGIC { continue }
+        if magic == hub_macos.HubClient_MAGIC {
+            if hub_macos.refusal(msg.data) is .Some(answer) {
+                if !hub_macos.send(p, answer) { return .None }
+            }
+            continue
+        }
         if magic != hub_macos.HubServer_MAGIC || id != kind { return .None }
         if msg.data.len() < 16 { return .None }
         return .Some(std.bytes.load_u64_le(msg.data, 8))
@@ -73,6 +78,10 @@ priv fn capture(p: hub_macos.Ports, mut stores: hub_macos.Stores, id: u64, name:
             continue
         }
         defer hub_macos.release(move msg)
+        if hub_macos.refusal(msg.data) is .Some(answer) {
+            if !hub_macos.send(p, answer) { return false }
+            continue
+        }
         if hub_macos.route_view_load_finish(msg.data) == .Some(id) {
             std.sys.Stdio.eprintln("$name finished")
             finish = now

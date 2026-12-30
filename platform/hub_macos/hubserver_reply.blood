@@ -1,0 +1,262 @@
+/// Selected replies from HubServer.ipc.
+namespace hub_macos
+
+/// Encode answer_extension_install in declaration order.
+pub fn encode_answer_extension_install(
+    request_id: u64, accepted: bool
+) -> Vec<u8> {
+    let data = header(HubServer_answer_extension_install)
+    data.push_u64_le(request_id)
+    data.push(if accepted { 1u8 } else { 0u8 })
+    data
+}
+/// Encode answer_extension_permission_prompt in declaration order.
+pub fn encode_answer_extension_permission_prompt(
+    request_id: u64, accepted: bool
+) -> Vec<u8> {
+    let data = header(HubServer_answer_extension_permission_prompt)
+    data.push_u64_le(request_id)
+    data.push(if accepted { 1u8 } else { 0u8 })
+    data
+}
+/// Encode notification_failed in declaration order.
+pub fn encode_notification_failed(
+    id: u64
+) -> Vec<u8> {
+    let data = header(HubServer_notification_failed)
+    data.push_u64_le(id)
+    data
+}
+/// Encode geolocation_error in declaration order.
+pub fn encode_geolocation_error(
+    id: u64
+) -> Vec<u8> {
+    let data = header(HubServer_geolocation_error)
+    data.push_u64_le(id)
+    data.push(0)
+    data.push_u32_le(0)
+    data
+}
+/// Encode capture_authorization_changed in declaration order.
+pub fn encode_capture_authorization_changed(
+    device: u8
+) -> Vec<u8> {
+    let data = header(HubServer_capture_authorization_changed)
+    data.push(device)
+    data.push(2)
+    data
+}
+/// Encode default_browser_make_default_finished in declaration order.
+pub fn encode_default_browser_make_default_finished(
+    failed: bool
+) -> Vec<u8> {
+    let data = header(HubServer_default_browser_make_default_finished)
+    data.push(if failed { 1u8 } else { 0u8 })
+    data.push(0)
+    data
+}
+/// Encode translator_language_detected in declaration order.
+pub fn encode_translator_language_detected(
+    request_id: u64
+) -> Vec<u8> {
+    let data = header(HubServer_translator_language_detected)
+    data.push_u64_le(request_id)
+    data.push(0)
+    data
+}
+/// Encode translator_target_languages_ready in declaration order.
+pub fn encode_translator_target_languages_ready(
+    request_id: u64
+) -> Vec<u8> {
+    let data = header(HubServer_translator_target_languages_ready)
+    data.push_u64_le(request_id)
+    data.push_u32_le(0)
+    data
+}
+/// Encode translator_translation_finished in declaration order.
+pub fn encode_translator_translation_finished(
+    request_id: u64
+) -> Vec<u8> {
+    let data = header(HubServer_translator_translation_finished)
+    data.push_u64_le(request_id)
+    data.push(0)
+    data
+}
+/// Encode spell_checker_checked in declaration order.
+pub fn encode_spell_checker_checked(
+    request_id: u64
+) -> Vec<u8> {
+    let data = header(HubServer_spell_checker_checked)
+    data.push_u64_le(request_id)
+    data.push_u32_le(0)
+    data
+}
+/// Encode spell_checker_guessed in declaration order.
+pub fn encode_spell_checker_guessed(
+    request_id: u64
+) -> Vec<u8> {
+    let data = header(HubServer_spell_checker_guessed)
+    data.push_u64_le(request_id)
+    data.push_u32_le(0)
+    data
+}
+/// Encode spell_checker_suggested in declaration order.
+pub fn encode_spell_checker_suggested(
+    request_id: u64
+) -> Vec<u8> {
+    let data = header(HubServer_spell_checker_suggested)
+    data.push_u64_le(request_id)
+    data.push(0)
+    data
+}
+/// Encode spell_checker_found_text_replacement in declaration order.
+pub fn encode_spell_checker_found_text_replacement(
+    request_id: u64
+) -> Vec<u8> {
+    let data = header(HubServer_spell_checker_found_text_replacement)
+    data.push_u64_le(request_id)
+    data.push(0)
+    data
+}
+/// Encode external_url_handler_resolved in declaration order.
+pub fn encode_external_url_handler_resolved(
+    request_id: u64, is_ladybird: bool
+) -> Vec<u8> {
+    let data = header(HubServer_external_url_handler_resolved)
+    data.push_u64_le(request_id)
+    data.push(0)
+    data.push_u32_le(0)
+    data.push(if is_ladybird { 1u8 } else { 0u8 })
+    data
+}
+/// Encode external_url_launched in declaration order.
+pub fn encode_external_url_launched(
+    request_id: u64, launched: bool
+) -> Vec<u8> {
+    let data = header(HubServer_external_url_launched)
+    data.push_u64_le(request_id)
+    data.push(if launched { 1u8 } else { 0u8 })
+    data
+}
+/// Encode cancel_download in declaration order.
+pub fn encode_cancel_download(
+    id: u64
+) -> Vec<u8> {
+    let data = header(HubServer_cancel_download)
+    data.push_u64_le(id)
+    data
+}
+/// Encode window_request_done in declaration order.
+pub fn encode_window_request_done(
+    request_id: u64
+) -> Vec<u8> {
+    let data = header(HubServer_window_request_done)
+    data.push_u64_le(request_id)
+    data.push_bytes([1u8, 1, 0, 0, 0, 45])
+    data.push(0)
+    data
+}
+/// Encode extension_history_search_done in declaration order.
+pub fn encode_extension_history_search_done(
+    search_id: u64
+) -> Vec<u8> {
+    let data = header(HubServer_extension_history_search_done)
+    data.push_u64_le(search_id)
+    data.push_u32_le(0)
+    data
+}
+/// Encode extension_bookmarks_read in declaration order.
+pub fn encode_extension_bookmarks_read(
+    request_id: u64
+) -> Vec<u8> {
+    let data = header(HubServer_extension_bookmarks_read)
+    data.push_u64_le(request_id)
+    data.push_bytes([2u8, 0, 0, 0, 91, 93])
+    data
+}
+/// Encode extension_closed_tabs_read in declaration order.
+pub fn encode_extension_closed_tabs_read(
+    request_id: u64
+) -> Vec<u8> {
+    let data = header(HubServer_extension_closed_tabs_read)
+    data.push_u64_le(request_id)
+    data.push_bytes([2u8, 0, 0, 0, 91, 93])
+    data
+}
+/// Encode extension_closed_tab_restored in declaration order.
+pub fn encode_extension_closed_tab_restored(
+    request_id: u64, tab_id: u64
+) -> Vec<u8> {
+    let data = header(HubServer_extension_closed_tab_restored)
+    data.push_u64_le(request_id)
+    data.push_bytes([1u8, 1, 0, 0, 0, 45])
+    data.push_u64_le(tab_id)
+    data
+}
+/// Encode answer_clipboard_text in declaration order.
+pub fn encode_answer_clipboard_text(
+    request_id: u64, text: str
+) -> Vec<u8> {
+    let data = header(HubServer_answer_clipboard_text)
+    data.push_u64_le(request_id)
+    text_units(mut data, text)
+    data
+}
+/// Encode answer_clipboard_item in declaration order.
+pub fn encode_answer_clipboard_item(
+    request_id: u64
+) -> Vec<u8> {
+    let data = header(HubServer_answer_clipboard_item)
+    data.push_u64_le(request_id)
+    data.push_u32_le(0)
+    data
+}
+/// Encode answer_download_path in declaration order.
+pub fn encode_answer_download_path(
+    request_id: u64
+) -> Vec<u8> {
+    let data = header(HubServer_answer_download_path)
+    data.push_u64_le(request_id)
+    data.push(0)
+    data
+}
+/// Encode view_answer in declaration order.
+pub fn encode_view_answer(
+    view_id: u64, answer_id: u64, answer: bool
+) -> Vec<u8> {
+    let data = header(HubServer_view_answer)
+    data.push_u64_le(view_id)
+    data.push_u64_le(answer_id)
+    data.push(if answer { 1u8 } else { 0u8 })
+    data
+}
+/// Encode view_answer_permission_request in declaration order.
+pub fn encode_view_answer_permission_request(
+    view_id: u64, answer_id: u64
+) -> Vec<u8> {
+    let data = header(HubServer_view_answer_permission_request)
+    data.push_u64_le(view_id)
+    data.push_u64_le(answer_id)
+    data.push(2)
+    data
+}
+/// Encode view_answer_passkey_choice in declaration order.
+pub fn encode_view_answer_passkey_choice(
+    view_id: u64, answer_id: u64
+) -> Vec<u8> {
+    let data = header(HubServer_view_answer_passkey_choice)
+    data.push_u64_le(view_id)
+    data.push_u64_le(answer_id)
+    data.push(0)
+    data
+}
+/// Encode view_answer_pin in declaration order.
+pub fn encode_view_answer_pin(
+    view_id: u64, answer_id: u64
+) -> Vec<u8> {
+    let data = header(HubServer_view_answer_pin)
+    data.push_u64_le(view_id)
+    data.push_u64_le(answer_id)
+    data.push(0)
+    data
+}

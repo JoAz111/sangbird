@@ -31,6 +31,8 @@ priv fn web_event(pane: u64, event: ui.InputEvent, h: f32) -> Option<Msg> {
     if event.mods.shift { modifiers += 4 }
     if event.mods.cmd { return .None }
     let command: views.Command = match event.kind {
+        .Text { text } => text_command(text, false) ?? return .None
+        .Composing { text, .. } => text_command(text, true) ?? return .None
         .Move => {
             if event.y < h || event.x < 0.0 || event.x >= 8192.0 || event.y >= 8192.0 {
                 return .Some(.WebLeave)

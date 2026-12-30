@@ -80,6 +80,7 @@ priv struct State {
     installed_hub: bool = false
     web_changed: bool = false
     pointer_pane: Option<u64> = .None
+    tools: WebTools = WebTools {}
     inbox: views.Inbox = views.inbox()
     mounted: Vec<channel.Route> = []
     installed: Option<font_store.Catalog> = .None
@@ -171,6 +172,7 @@ priv enum Msg {
     PageWheel { pane: u64, dy: f64 }
     WebInput { pane: u64, command: views.Command }
     WebLeave
+    PageTool(WebAction)
     Dwell
     Split
     Wake
@@ -369,9 +371,13 @@ priv fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .Resize(info) => resize_window(mut s, info)
         .Motion { x, y } => dwell(mut s, x, y, mut cmds)
         .PageWheel { pane, dy } => wheel(mut s, pane, dy)
-        .PageClick { pane, x, y } => page_press(mut s, pane, x, y)
+        .PageClick { pane, x, y } => {
+            if s.installed_hub { s.tools.popup_until = s.now_ms+1000 }
+            page_press(mut s, pane, x, y)
+        }
         .WebInput { pane, command } => web_input(mut s, pane, move command)
         .WebLeave => s.pointer_pane = .None
+        .PageTool(action) => page_tool(mut s, move action, mut cmds)
         .Dwell => {
             if s.view.side.since_ms != .None {
                 route(mut s, .Pointer { phase: .Move, x: 0.0, y: 0.0 })

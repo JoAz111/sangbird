@@ -40,16 +40,65 @@ priv fn codec(mut out: str, endpoint: str, method: str, line: str) -> bool {
         "view_answer", "view_answer_permission_request", "view_answer_passkey_choice",
         "view_answer_pin", "view_alert_closed", "view_confirm_closed", "view_prompt_closed",
         "view_date_picker_closed", "view_select_dropdown_closed", "view_file_picker_closed",
-        "view_authentication_closed", "view_zoom_in", "view_zoom_out", "view_reset_zoom"
+        "view_authentication_closed", "view_zoom_in", "view_zoom_out", "view_reset_zoom",
+        "view_set_marked_text_from_input_method", "view_commit_text_from_input_method",
+        "view_request_selected_text", "view_find_in_page", "view_find_in_page_next_match",
+        "view_find_in_page_previous_match", "view_find_in_page_end", "view_color_picker_update",
+        "answer_download_path", "answer_clipboard_text", "answer_clipboard_item",
+        "answer_extension_install", "answer_extension_permission_prompt", "external_url_launched",
+        "external_url_handler_resolved", "notification_failed", "geolocation_error",
+        "translator_language_detected", "translator_target_languages_ready",
+        "translator_translation_finished", "spell_checker_checked", "spell_checker_guessed",
+        "spell_checker_suggested", "spell_checker_found_text_replacement", "window_request_done",
+        "extension_history_search_done", "extension_bookmarks_read", "extension_closed_tabs_read",
+        "extension_closed_tab_restored", "capture_authorization_changed",
+        "default_browser_make_default_finished", "cancel_download"
     ]
     if !selected.contains(method) { return true }
     emit(mut out, method, fields)
+}
+
+/// Fixed responses for unavailable facilities: no files, credentials, devices or grants.
+priv fn fallback(mut body: str, kind: str, key: str) -> bool {
+    if key == "error" && kind == "Optional<String>" {
+        body.push("    data.push_bytes([1u8, 1, 0, 0, 0, 45])\n")
+        return true
+    }
+    match kind {
+        "Optional<String>" | "Optional<ByteString>" | "Optional<u64>" | "Optional<Color>" |
+        "Optional<Web::WritingSuggestion>" | "Optional<Web::TextReplacement>" |
+        "Optional<Vector<Web::TranslationRun>>" => body.push("    data.push(0)\n"),
+        "Vector<Web::SpellingError>" | "Vector<Utf16String>" |
+        "Web::Clipboard::SystemClipboardItem" |
+        "Vector<WebView::Translator::TargetLanguage>" | "Vector<WebView::ExtensionHistoryPage>" |
+        "AK::CaseSensitivity" => body.push("    data.push_u32_le(0)\n"),
+        "Web::HTML::ColorPickerUpdateState" => body.push("    data.push_u32_le(1)\n"),
+        "WebView::CaptureAuthorization" => body.push("    data.push(2)\n"),
+        "Core::GeolocationError" => body.push("    data.push(0)\n    data.push_u32_le(0)\n"),
+        "String" => {
+            if key == "application_name" { body.push("    data.push_u32_le(0)\n") }
+            else { body.push("    data.push_bytes([2u8, 0, 0, 0, 91, 93])\n") }
+        }
+        _ => return false,
+    }
+    true
 }
 
 /// Keep field order independent of the subset selected for this release.
 priv fn emit(mut out: str, method: str, fields: str) -> bool {
     let args: Vec<str> = []
     let body = "    let data = header(HubServer_$method)\n"
+    if !encode_fields(mut body, mut args, fields) { return false }
+    out.push("/// Encode $method in declaration order.\n")
+    let parameters = std.text.join(args, ", ")
+    if parameters.is_empty() { out.push("pub fn encode_$method() -> Vec<u8> {\n") }
+    else { out.push("pub fn encode_$method(\n    $parameters\n) -> Vec<u8> {\n") }
+    out.push("${body}    data\n}\n")
+    true
+}
+
+/// Reject any new wire type until its representation has been reviewed.
+priv fn encode_fields(mut body: str, mut args: Vec<str>, fields: str) -> bool {
     for field in fields.split(", ") {
         if field.is_empty() { continue }
         let pair = field.split(" ")
@@ -77,9 +126,16 @@ priv fn emit(mut out: str, method: str, fields: str) -> bool {
                 args.push("event: Key")
                 body.push("    keyboard(mut data, event, input_id)\n")
             }
-            "WebView::BypassCache" | "Optional<u32>" | "Optional<String>" |
+            "WebView::BypassCache" | "Optional<u32>" |
             "Optional<Utf16String>" => body.push("    data.push(0)\n"),
-            "Utf16String" => body.push("    data.push(1)\n    data.push_u32_le(0)\n"),
+            "Utf16String" => {
+                args.push("$key: str")
+                body.push("    text_units(mut data, $key)\n")
+            }
+            "WebView::CaptureDevice" => {
+                args.push("device: u8")
+                body.push("    data.push(device)\n")
+            }
             "Vector<Web::HTML::SelectedFile>" => body.push("    data.push_u32_le(0)\n"),
             "Web::Permissions::PromptOutcome" => body.push("    data.push(2)\n"),
             "Web::DevicePixelSize" => {
@@ -103,19 +159,14 @@ priv fn emit(mut out: str, method: str, fields: str) -> bool {
                 args.push("hidden: bool")
                 body.push("    data.push(if hidden { 1u8 } else { 0u8 })\n")
             }
-            _ => return false,
+            _ => if !fallback(mut body, pair[0], key) { return false },
         }
     }
-    out.push("/// Encode $method in declaration order.\n")
-    let parameters = std.text.join(args, ", ")
-    if parameters.is_empty() { out.push("pub fn encode_$method() -> Vec<u8> {\n") }
-    else { out.push("pub fn encode_$method(\n    $parameters\n) -> Vec<u8> {\n") }
-    out.push("${body}    data\n}\n")
     true
 }
 
 /// Every synchronous request consumes a second ID for its response.
-priv fn generate(name: str, schema: str, mut methods: str) -> Option<str> {
+priv fn generate(name: str, schema: str, mut methods: str, mut replies: str) -> Option<str> {
     let root = schema.split("endpoint $name\n{")
     if root.len() != 2 { return .None }
     let out = "/// Generated by hubgen from $name.ipc. Do not renumber by hand.\n"
@@ -134,7 +185,9 @@ priv fn generate(name: str, schema: str, mut methods: str) -> Option<str> {
         }
         id += 1
         out.push("pub const ${name}_$method: u32 = $id\n")
-        if !codec(mut methods, name, method, line) { return .None }
+        if name == "HubServer" && id >= 90 && id < 162 {
+            if !codec(mut replies, name, method, line) { return .None }
+        } else if !codec(mut methods, name, method, line) { return .None }
         if line.contains(") =>") {
             if name == "HubClient" { return .None }
             id += 1
@@ -151,10 +204,14 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     for name in ["HubServer", "HubClient"] {
         let src = std.sys.Fs.read_text("${args[0]}/Services/Hub/$name.ipc") ?? return 2
         let methods = "/// Selected codecs from $name.ipc.\nnamespace hub_macos\n\n"
-        let output = generate(name, src, mut methods) ?? return 3
+        let replies = "/// Selected replies from $name.ipc.\nnamespace hub_macos\n\n"
+        let output = generate(name, src, mut methods, mut replies) ?? return 3
         let file = "platform/hub_macos/${std.text.ascii_lower_str(name)}"
         if (try std.sys.write_text("$file.blood", output)) is .Err(_) { return 4 }
         if (try std.sys.write_text("${file}_codec.blood", methods)) is .Err(_) { return 4 }
+        if name == "HubServer" {
+            if (try std.sys.write_text("${file}_reply.blood", replies)) is .Err(_) { return 4 }
+        }
         std.sys.Stdio.eprintln("$name magic=${magic(name)}")
     }
     0

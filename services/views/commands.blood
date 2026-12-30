@@ -23,6 +23,11 @@ pub fn Commands.enqueue(mut q: Commands, move cmd: Command) -> bool {
     for back in 0..count {
         let i = count - back - 1
         match q.items[i] {
+            .Mouse { kind: .Move, .. } => {
+                if !(cmd is .Mouse { kind: .Move, .. }) { break }
+                q.items[i] = move cmd
+                return true
+            }
             .Resize { .. } => if cmd is .Resize { .. } {
                 q.items[i] = move cmd
                 return true

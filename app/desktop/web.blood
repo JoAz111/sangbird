@@ -12,6 +12,7 @@ priv linear struct WebTab {
     accepted: Vec<u8> = []
     focused: bool = false
     input: u64 = 0
+    selection: Option<u64> = .None
     url: str
     title: str = ""
     loading: bool = true
@@ -132,6 +133,17 @@ priv fn web_pump(mut s: State, p: hub_macos.Ports, mut tabs: Vec<WebTab>, mut re
             hub_macos.release(move msg)
             return false
         }
+        if hub_macos.refusal(msg.data) is .Some(answer) {
+            defer hub_macos.release(move msg)
+            blocked_notice(mut s, msg.data)
+            if !hub_macos.send(p, answer) { return false }
+            continue
+        }
+        if new_tab_event(msg.data) {
+            defer hub_macos.release(move msg)
+            if !open_from_hub(mut s, p, mut tabs, msg.data) { return false }
+            continue
+        }
         if !deliver_web(mut s, p, mut tabs, move msg) { return false }
     }
     if !ready { return true }
@@ -160,6 +172,7 @@ priv fn web_loop(mut s: State, mut session: hub_macos.Session, options: Options,
     }
     if !hub_macos.send(session.ports, hub_macos.encode_initialize()) { return 1 }
     let ready = false
+    let waiting_since = 0u64
     let start = std.sys.Clock.now()
     let uploaded = false
     // Ends: window close; startup and test screenshots have independent deadlines.
@@ -179,6 +192,10 @@ priv fn web_loop(mut s: State, mut session: hub_macos.Session, options: Options,
         }
         if !hub_macos.running(mut session) { return 1 }
         if !web_pump(mut s, session.ports, mut tabs, mut ready) { return 1 }
+        if !tabs.is_empty() && tabs[tabs.len()-1].id == 0 {
+            if waiting_since == 0 { waiting_since = elapsed }
+            if elapsed-waiting_since > 10000000000 { return 1 }
+        } else { waiting_since = 0 }
         if uploaded || s.web_changed {
             runner.invalidate(ui.app.MAIN)
             s.web_changed = false

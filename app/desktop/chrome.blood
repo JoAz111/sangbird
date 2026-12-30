@@ -285,7 +285,8 @@ priv fn card(mut v: ui.View<Msg>, s: State, r: shell.Rect, i: u64) {
                 v.text("problem", page_card.problem, v.style(control(p.theme, false, false)))
             }
         }
-        let native = s.installed_hub && s.view.bar.is_none() && s.renaming.is_none()
+        let native = s.installed_hub && s.view.bar.is_none() && s.renaming.is_none() &&
+            !s.tools.finding
         v.on_input({ move event =>
             if native && web_event(i, event, h) is .Some(message) { return .Send(move message) }
             if event.y < h { return .Pass }
@@ -324,7 +325,10 @@ priv fn draw(s: State, mut v: ui.View<Msg>) {
             v.key(.Char { ch: 'r' }, ui.Mods { cmd: true, shift: true }, .Rename(id))
         }
         if s.view.bar is .Some(bar) { overlay(mut v, s, bar) }
-        else { shortcuts(mut v, false, s.snap.destinations.len()) }
+        else {
+            if s.installed_hub && s.renaming.is_none() { web_tools(mut v, s) }
+            if !s.tools.finding { shortcuts(mut v, false, s.snap.destinations.len()) }
+        }
     }
     if !s.view.side.visible && s.view.bar == .None {
         v.on_input({ move event =>

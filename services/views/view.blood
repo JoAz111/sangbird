@@ -58,7 +58,7 @@ pub enum Command {
     Scroll { dx: i64, dy: i64, phase: Phase },
     Key { code: u16, down: bool, modifiers: u8, repeat: bool },
     Text { marked: bool, text: str, start_utf16: i32, length_utf16: i32 },
-    Tick(u64)
+    Copy, Find(str), FindNext(bool), Zoom(i32), Tick(u64)
 }
 
 /// Effects returned to the trusted driver. A scripted operation needs no process.
@@ -161,6 +161,8 @@ priv fn valid_command(command: Command) -> bool {
         .Open(size) => valid_size(size)
         .Resize { size, viewport } => valid_size(size) && viewport > 0
         .Navigate(url) => valid_url(url)
+        .Find(text) => text.len() <= 1024 && printable(text)
+        .Zoom(step) => step >= -1 && step <= 1
         .Mouse { x, y, buttons, modifiers, .. } =>
             x < 8192 && y < 8192 && buttons < 8 && modifiers < 16
         .Key { modifiers, .. } => modifiers < 16

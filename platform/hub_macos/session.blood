@@ -1,6 +1,13 @@
 /// A single privately launched Hub. The caller owns the temporary directory until stop.
 namespace hub_macos
 
+/// Fail closed if the pin is missing the revision or the release string differs.
+priv fn matches_pin(pin: str, version: str) -> bool {
+    let parts = pin.trim().split(" ")
+    if parts.len() != 2 || parts[1].len() != 40 || parts[0].is_empty() { return false }
+    parts[0] == version.trim()
+}
+
 /// Reject mismatched releases before any Ladybird executable runs.
 pub fn application() -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let app = std.os.env("SANGBIRD_LADYBIRD") ?? "/Applications/Ladybird.app"
@@ -9,7 +16,7 @@ pub fn application() -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Pro
     let cmd = std.sys.command("/usr/bin/plutil")
     cmd.args = ["-extract", "CFBundleShortVersionString", "raw", "$app/Contents/Info.plist"]
     let result = std.sys.Process.run(cmd) ?? return .None
-    if result.stdout.trim() != pin.split(" ")[0] { return .None }
+    if !matches_pin(pin, result.stdout) { return .None }
     .Some("$app/Contents/MacOS/ladybird-hub")
 }
 

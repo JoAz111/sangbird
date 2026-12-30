@@ -1,0 +1,84 @@
+/// Asynchronous requests use explicit HubServer completion messages, even on cancellation.
+namespace hub_macos
+
+/// Never authorize a system action based on a page message. Decode only correlation IDs.
+priv fn app_answer(kind: u32, data: [u8]) -> Option<Vec<u8>> {
+    if kind == HubClient_default_browser_make_default {
+        return .Some(encode_default_browser_make_default_finished(true))
+    }
+    if kind == HubClient_capture_request_authorization {
+        if data.len != 9 || data[8] > 1 { return .None }
+        return .Some(encode_capture_authorization_changed(data[8]))
+    }
+    if data.len < 16 { return .None }
+    let id = std.bytes.load_u64_le(data, 8)
+    let bytes = match kind {
+        HubClient_app_read_clipboard_item => encode_answer_clipboard_item(id)
+        HubClient_app_read_clipboard_text => encode_answer_clipboard_text(id, "")
+        HubClient_app_ask_user_for_download_path => encode_answer_download_path(id)
+        HubClient_download_added => encode_cancel_download(id)
+        HubClient_external_url_resolve_handler => encode_external_url_handler_resolved(id, false)
+        HubClient_external_url_launch => {
+            if data.len < 24 { return .None }
+            encode_external_url_launched(std.bytes.load_u64_le(data, 16), false)
+        }
+        HubClient_window_request => {
+            if data.len < 17 { return .None }
+            encode_window_request_done(std.bytes.load_u64_le(data, 9))
+        }
+        HubClient_extension_install_prompt => encode_answer_extension_install(id, false)
+        HubClient_extension_permission_prompt =>
+            encode_answer_extension_permission_prompt(id, false)
+        HubClient_extension_history_search => encode_extension_history_search_done(id)
+        HubClient_extension_bookmarks_read => encode_extension_bookmarks_read(id)
+        HubClient_extension_sessions_request => {
+            if data.len < 17 { return .None }
+            if data[16] == 0 { encode_extension_closed_tabs_read(id) }
+            else { encode_extension_closed_tab_restored(id, 0) }
+        }
+        HubClient_notification_show => encode_notification_failed(id)
+        HubClient_geolocation_request_position | HubClient_geolocation_start_watching =>
+            encode_geolocation_error(id)
+        HubClient_translator_detect_language => encode_translator_language_detected(id)
+        HubClient_translator_target_languages => encode_translator_target_languages_ready(id)
+        HubClient_translator_translate => encode_translator_translation_finished(id)
+        HubClient_spell_checker_check => encode_spell_checker_checked(id)
+        HubClient_spell_checker_guesses => encode_spell_checker_guessed(id)
+        HubClient_spell_checker_suggest => encode_spell_checker_suggested(id)
+        HubClient_spell_checker_find_text_replacement =>
+            encode_spell_checker_found_text_replacement(id)
+        _ => return .None
+    }
+    .Some(move bytes)
+}
+
+/// No picker, prompt or credential UI is available. Return the protocol's negative result.
+pub fn refusal(data: [u8]) -> Option<Vec<u8>> {
+    if data.len < 8 || std.bytes.load_u32_le(data, 0) != HubClient_MAGIC { return .None }
+    let kind = std.bytes.load_u32_le(data, 4)
+    if app_answer(kind, data) is .Some(answer) { return .Some(move answer) }
+    if data.len < 16 { return .None }
+    let view = std.bytes.load_u64_le(data, 8)
+    if kind == HubClient_view_request_alert { return .Some(encode_view_alert_closed(view)) }
+    if kind == HubClient_view_request_confirm {
+        return .Some(encode_view_confirm_closed(view, false))
+    }
+    if kind == HubClient_view_request_prompt { return .Some(encode_view_prompt_closed(view)) }
+    if data.len < 24 { return .None }
+    let id = std.bytes.load_u64_le(data, 16)
+    let bytes = match kind {
+        HubClient_view_request_permission => encode_view_answer_permission_request(view, id)
+        HubClient_view_request_external_url_confirmation | HubClient_view_request_before_unload |
+        HubClient_view_request_security_key_prompt | HubClient_view_request_paste_confirmation =>
+            encode_view_answer(view, id, false)
+        HubClient_view_request_passkey_choice => encode_view_answer_passkey_choice(view, id)
+        HubClient_view_request_pin => encode_view_answer_pin(view, id)
+        HubClient_view_request_file_picker => encode_view_file_picker_closed(view, id)
+        HubClient_view_request_color_picker => encode_view_color_picker_update(view, id)
+        HubClient_view_request_date_picker => encode_view_date_picker_closed(view, id)
+        HubClient_view_request_select_dropdown => encode_view_select_dropdown_closed(view, id)
+        HubClient_view_request_authentication => encode_view_authentication_closed(view, id, "")
+        _ => return .None
+    }
+    .Some(move bytes)
+}

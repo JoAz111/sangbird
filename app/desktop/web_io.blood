@@ -8,7 +8,8 @@ priv fn window_url(s: State, text: str) -> Option<address.Address> {
     let url = address.parse(text) ?? return .None
     if !url.username().is_empty() || !url.password().is_empty() { return .None }
     if url.href().len() > 4000 { return .None }
-    if policy.network(url) || (url.scheme() == "blood" && policy.offline(url)) {
+    if policy.network(url) || (url.scheme() == "blood" && policy.offline(url)) ||
+        text == "about:blank" {
         return .Some(move url)
     }
     .None
@@ -39,6 +40,7 @@ priv fn web_load(p: hub_macos.Ports, id: u64, text: str) -> bool
         if !url.password().is_empty() || !url.username().is_empty() { return false }
         return hub_macos.send(p, hub_macos.encode_view_load(id, text))
     }
+    if text == "about:blank" { return hub_macos.send(p, hub_macos.encode_view_load_html(id, [])) }
     if url.scheme() != "blood" { return false }
     let bytes = local_bytes(url) ?? return false
     return hub_macos.send(p, hub_macos.encode_view_load_html(id, bytes))
@@ -96,7 +98,7 @@ priv fn web_command(p: hub_macos.Ports, mut tab: WebTab, move cmd: views.Command
             }
             hub_macos.encode_view_enqueue_key_event(id, tab.input, key)
         }
-        _ => return false
+        _ => editing_command(mut tab, command) ?? return false
     }
     hub_macos.send(p, bytes)
 }
@@ -116,6 +118,7 @@ priv fn update_web(mut s: State, p: hub_macos.Ports, mut tab: WebTab)
         width: (key.width*scale+500)/1000, height: (key.height*scale+500)/1000, scale_milli: scale
     }
     if tab.size != size || !tab.visible {
+        if tab.size != size { tab.accepted = [] }
         let resize = views.Command.Resize { size, viewport: s.cards[i].viewport }
         if !web_command(p, mut tab, move resize) { return false }
     }
@@ -135,7 +138,7 @@ priv fn update_web(mut s: State, p: hub_macos.Ports, mut tab: WebTab)
     }
     let selected = s.snap.space.selected ?? return false
     let index = session.find(s.snap.space, selected) ?? return false
-    let focus = s.view.bar.is_none() && s.renaming.is_none() &&
+    let focus = !s.tools.finding && s.view.bar.is_none() && s.renaming.is_none() &&
         s.snap.space.items[index].tab == key.tab
     if focus != tab.focused {
         if !web_command(p, mut tab, .Focus(focus)) { return false }
@@ -223,6 +226,9 @@ priv fn deliver_web(mut s: State, p: hub_macos.Ports, mut tabs: Vec<WebTab>,
     }
     defer hub_macos.release(move msg)
     let data = msg.data.view_of()
+    if std.bytes.load_u32_le(data, 4) == hub_macos.HubClient_view_selected_text {
+        selection_reply(mut s, mut tabs[i], data)
+    }
     if hub_macos.route_view_present_backing_store(data) == .Some(id) {
         let size = tabs[i].size
         return hub_macos.present(p, mut tabs[i].stores, data, size.width.to_u32(),

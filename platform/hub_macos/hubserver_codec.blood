@@ -36,44 +36,13 @@ pub fn encode_view_file_picker_closed(
     data.push_u32_le(0)
     data
 }
-/// Encode view_answer in declaration order.
-pub fn encode_view_answer(
-    view_id: u64, answer_id: u64, answer: bool
+/// Encode view_request_selected_text in declaration order.
+pub fn encode_view_request_selected_text(
+    view_id: u64, request_id: u64
 ) -> Vec<u8> {
-    let data = header(HubServer_view_answer)
+    let data = header(HubServer_view_request_selected_text)
     data.push_u64_le(view_id)
-    data.push_u64_le(answer_id)
-    data.push(if answer { 1u8 } else { 0u8 })
-    data
-}
-/// Encode view_answer_permission_request in declaration order.
-pub fn encode_view_answer_permission_request(
-    view_id: u64, answer_id: u64
-) -> Vec<u8> {
-    let data = header(HubServer_view_answer_permission_request)
-    data.push_u64_le(view_id)
-    data.push_u64_le(answer_id)
-    data.push(2)
-    data
-}
-/// Encode view_answer_passkey_choice in declaration order.
-pub fn encode_view_answer_passkey_choice(
-    view_id: u64, answer_id: u64
-) -> Vec<u8> {
-    let data = header(HubServer_view_answer_passkey_choice)
-    data.push_u64_le(view_id)
-    data.push_u64_le(answer_id)
-    data.push(0)
-    data
-}
-/// Encode view_answer_pin in declaration order.
-pub fn encode_view_answer_pin(
-    view_id: u64, answer_id: u64
-) -> Vec<u8> {
-    let data = header(HubServer_view_answer_pin)
-    data.push_u64_le(view_id)
-    data.push_u64_le(answer_id)
-    data.push(0)
+    data.push_u64_le(request_id)
     data
 }
 /// Encode destroy_view in declaration order.
@@ -144,6 +113,16 @@ pub fn encode_view_load_html(
     data.push_bytes(html)
     data
 }
+/// Encode view_find_in_page in declaration order.
+pub fn encode_view_find_in_page(
+    view_id: u64, query: str
+) -> Vec<u8> {
+    let data = header(HubServer_view_find_in_page)
+    data.push_u64_le(view_id)
+    text_units(mut data, query)
+    data.push_u32_le(0)
+    data
+}
 /// Encode view_set_system_visibility_state in declaration order.
 pub fn encode_view_set_system_visibility_state(
     view_id: u64, hidden: bool
@@ -203,6 +182,30 @@ pub fn encode_view_reset_zoom(
     data.push_u64_le(view_id)
     data
 }
+/// Encode view_find_in_page_next_match in declaration order.
+pub fn encode_view_find_in_page_next_match(
+    view_id: u64
+) -> Vec<u8> {
+    let data = header(HubServer_view_find_in_page_next_match)
+    data.push_u64_le(view_id)
+    data
+}
+/// Encode view_find_in_page_previous_match in declaration order.
+pub fn encode_view_find_in_page_previous_match(
+    view_id: u64
+) -> Vec<u8> {
+    let data = header(HubServer_view_find_in_page_previous_match)
+    data.push_u64_le(view_id)
+    data
+}
+/// Encode view_find_in_page_end in declaration order.
+pub fn encode_view_find_in_page_end(
+    view_id: u64
+) -> Vec<u8> {
+    let data = header(HubServer_view_find_in_page_end)
+    data.push_u64_le(view_id)
+    data
+}
 /// Encode view_alert_closed in declaration order.
 pub fn encode_view_alert_closed(
     view_id: u64
@@ -231,14 +234,24 @@ pub fn encode_view_prompt_closed(
 }
 /// Encode view_authentication_closed in declaration order.
 pub fn encode_view_authentication_closed(
-    view_id: u64, request_id: u64
+    view_id: u64, request_id: u64, password: str
 ) -> Vec<u8> {
     let data = header(HubServer_view_authentication_closed)
     data.push_u64_le(view_id)
     data.push_u64_le(request_id)
     data.push(0)
-    data.push(1)
-    data.push_u32_le(0)
+    text_units(mut data, password)
+    data
+}
+/// Encode view_color_picker_update in declaration order.
+pub fn encode_view_color_picker_update(
+    view_id: u64, picker_id: u64
+) -> Vec<u8> {
+    let data = header(HubServer_view_color_picker_update)
+    data.push_u64_le(view_id)
+    data.push_u64_le(picker_id)
+    data.push(0)
+    data.push_u32_le(1)
     data
 }
 /// Encode view_date_picker_closed in declaration order.
@@ -259,5 +272,25 @@ pub fn encode_view_select_dropdown_closed(
     data.push_u64_le(view_id)
     data.push_u64_le(request_id)
     data.push(0)
+    data
+}
+/// Encode view_set_marked_text_from_input_method in declaration order.
+pub fn encode_view_set_marked_text_from_input_method(
+    view_id: u64, text: str
+) -> Vec<u8> {
+    let data = header(HubServer_view_set_marked_text_from_input_method)
+    data.push_u64_le(view_id)
+    text_units(mut data, text)
+    data
+}
+/// Encode view_commit_text_from_input_method in declaration order.
+pub fn encode_view_commit_text_from_input_method(
+    view_id: u64, text: str, replacement_start: u32, replacement_length: u32
+) -> Vec<u8> {
+    let data = header(HubServer_view_commit_text_from_input_method)
+    data.push_u64_le(view_id)
+    text_units(mut data, text)
+    data.push_u32_le(replacement_start)
+    data.push_u32_le(replacement_length)
     data
 }
