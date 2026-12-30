@@ -7,7 +7,7 @@ Thanks for looking. Sangbird is young, so please open an issue before a large ch
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"
 git config --local core.hooksPath .githooks
-blood pkg fetch --frozen
+blood pkg fetch
 blood --frozen run check.main
 ```
 

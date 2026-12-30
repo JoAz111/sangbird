@@ -35,6 +35,6 @@ jobs:
             "https://raw.githubusercontent.com/anomalyco/blood/$BLOOD_COMMIT/tools/install/install.sh"
           sh "$RUNNER_TEMP/install.sh" --version "$BLOOD_VERSION"
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
-      - run: blood pkg fetch --frozen
+      - run: blood pkg fetch
       - run: blood --frozen run check.main
       - run: git diff --exit-code -- package.lock goldens

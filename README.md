@@ -23,7 +23,7 @@ You need a Mac with Apple silicon, Git and
 git clone https://github.com/JoAz111/sangbird.git
 cd sangbird
 export PATH="$HOME/.blood/bin:$PATH"
-blood pkg fetch --frozen
+blood pkg fetch
 blood --frozen build renderer.main -o out/renderer
 blood --frozen build desktop.main -o out/desktop
 ./out/desktop
