@@ -28,13 +28,13 @@
 
 Sangbird puts your tabs in a sidebar and gives the rest of the window to the page, in the spirit of
 Arc and [Cra](https://github.com/crabrowser/cra). The window is written in
-[Blood](https://github.com/anomalyco/blood). The web will come from the engine of
+[Blood](https://github.com/anomalyco/blood). Web pages run on the engine of
 [Ladybird](https://ladybird.org), an independent browser that is not based on Chrome, Safari or
 Firefox.
 
 > [!IMPORTANT]
-> Sangbird is a few days old and **cannot open websites yet**. The window works with pages on your
-> own Mac. Connecting it to Ladybird's engine is what we are building right now.
+> Sangbird is a few days old. The window can open websites with a matching installed Ladybird.
+> Use test pages only. Downloads and site permissions are blocked.
 
 ## What it does
 
@@ -43,13 +43,15 @@ Firefox.
 - **Command bar:** open tabs, pages you visited and commands in one place, with ⌘ T
 - **Split view:** two pages side by side
 - **Second thoughts:** bring back a closed tab, or undo clearing them all
-- **Isolation:** every page runs in its own process, without access to your files or the network
+- **Web pages:** each window starts its own Ladybird Hub with a temporary profile
+- **Offline mode:** the experimental renderer runs local pages in sandboxed processes
 
-Not there yet: websites, downloads, passwords, extensions and an installer.
+Not there yet: saving downloads, passwords, extensions and an installer.
 
 ## Get started
 
-You need a Mac with Apple silicon.
+You need a Mac with Apple silicon. For websites, install [the pinned Ladybird release](bridge/ladybird.pin)
+at `/Applications/Ladybird.app` or set `SANGBIRD_LADYBIRD` to the absolute path of the app bundle.
 
 1. [Install Blood](https://github.com/anomalyco/blood#get-started), version 0.0.25.
 2. Get Sangbird and start it. The first build can take a few minutes:
@@ -63,7 +65,8 @@ You need a Mac with Apple silicon.
    ./out/desktop
    ```
 
-To open a page of your own, add `--input page.html` to the last line.
+Run from the repository root. Try `./out/desktop --input https://example.com/`. Without Ladybird,
+use `./out/desktop --offline`. To open a local page, use `./out/desktop --input page.html`.
 
 ## Keys
 
@@ -71,6 +74,8 @@ To open a page of your own, add `--input page.html` to the last line.
 | --- | --- |
 | ⌘ T | New tab |
 | ⌘ L | Change the address |
+| ⌘ F | Find in a web page |
+| ⌘ =, ⌘ −, ⌘ 0 | Zoom in, zoom out, reset zoom |
 | ⌘ W | Close the tab |
 | ⇧ ⌘ T | Bring back the last closed tab |
 | ⌘ S | Hide or show the sidebar |
@@ -87,8 +92,8 @@ To open a page of your own, add `--input page.html` to the last line.
 
 | Part | Where it comes from | Today |
 | --- | --- | --- |
-| **The window:** tabs, spaces, command bar | Ours, in Blood | Works with local pages |
-| **The engine:** pages, scripts, video | [Ladybird](docs/ladybird.md) | Being connected |
+| **The window:** tabs, spaces, command bar | Ours, in Blood | Displays web and local pages |
+| **The engine:** pages, scripts, video | [Ladybird](docs/ladybird.md) | [Installed Hub connection](docs/bridge.md) |
 | **An engine from scratch** | Ours, in Blood | An experiment, and what you see above |
 
 Ladybird stays a separate part that we update, so its fixes keep reaching Sangbird. Blood takes over
@@ -97,7 +102,7 @@ measurably safer or faster. [The plan](docs/ladybird.md) has the order and the r
 
 ## Your data
 
-Sangbird has no server and collects nothing. Today it opens only pages on your own Mac. Please don't
+Sangbird has no server. Websites you visit and their resources receive network requests. Please don't
 trust it with anything private yet. If you find a security problem, [tell us in
 private](SECURITY.md).
 
