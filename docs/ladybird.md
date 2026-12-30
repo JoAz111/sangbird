@@ -32,6 +32,23 @@ it into Blood would not by itself make it faster or safer.
 
 Step 2 decides the project. If it fails, we have lost little.
 
+## Inheriting Ladybird's updates
+
+Ladybird stays a dependency that we update, never a copy that drifts away. Blood takes over from
+the outside in: first the window, then one part at a time.
+
+- [ladybird.pin](../bridge/ladybird.pin) names the exact release we build. Our changes are separate
+  [patches](../bridge/README.md), applied on top at build time.
+- Every Monday [ladybird-update.yml](../.github/workflows/ladybird-update.yml) looks for a newer
+  release, opens a pull request with the new pin and starts both checks on it. A person merges it.
+  Start it by hand for a security release.
+- If a patch no longer applies, or the bridge no longer compiles, the build fails in that pull
+  request. The last working version stays on `main`.
+- When Blood replaces a part, we choose it at a boundary and leave Ladybird's version in place.
+  Its updates still arrive, both versions run the same tests, and we can switch back.
+- A replaced part stops receiving Ladybird's fixes in practice, so whoever replaces it also
+  follows the upstream changes to that part. This cost counts in the decision.
+
 ## Rules for the bridge
 
 - One Blood service describes what the window needs from an engine. Ladybird and our own engine
@@ -40,12 +57,11 @@ Step 2 decides the project. If it fails, we have lost little.
 - Page titles, addresses, sizes and messages are untrusted input, even when Ladybird sends them.
 - C++ and Rust stay in the bridge directory. The checker refuses them everywhere else.
 - Keep changes to Ladybird as small numbered patches, each with a reason and an upstream link.
-- Move the pin on purpose, at least for each Ladybird security release, with the tests rerun.
 - Ship under our own name and icon. Ladybird's name and logo belong to Ladybird.
 
 ## Building the engine
 
-[engine.yml](../.github/workflows/engine.yml) builds the pinned commit. GitHub's free Mac runners have
+[engine.yml](../.github/workflows/engine.yml) builds the pinned commit with our patches. GitHub's free Mac runners have
 3 cores, 7 GB of memory and a limit of 6 hours, far less than Ladybird's own builders. Each
 run therefore saves its compiler caches, and the next one continues from them. Start it by hand
 from the Actions tab until a run succeeds.

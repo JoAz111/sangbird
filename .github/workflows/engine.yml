@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
-    paths: [.github/workflows/engine.yml]
+    paths: [.github/workflows/engine.yml, bridge/ladybird.pin, bridge/patches/**]
 
 permissions:
   contents: read
@@ -12,10 +12,6 @@ permissions:
 concurrency:
   group: engine
   cancel-in-progress: false
-
-env:
-  # Ladybird 2026.52.1. A tag could move.
-  LADYBIRD_COMMIT: 20fa4e74ebbca7b0db7c9ecd9ccc37f28756c649
 
 jobs:
   macos:
@@ -30,9 +26,27 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
+      # The commit decides. The release name is for people, because a tag could move.
+      - name: Read the pin
+        run: |
+          read -r tag commit < bridge/ladybird.pin
+          [[ "$commit" =~ ^[0-9a-f]{40}$ ]]
+          echo "Ladybird $tag at $commit"
+          echo "LADYBIRD_COMMIT=$commit" >> "$GITHUB_ENV"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
           repository: LadybirdBrowser/ladybird
           ref: ${{ env.LADYBIRD_COMMIT }}
+          path: ladybird
           persist-credentials: false
+      - name: Apply our patches
+        run: |
+          shopt -s nullglob
+          for patch in "$PWD"/bridge/patches/*.patch; do
+            basename "$patch"
+            git -C ladybird apply "$patch"
+          done
       - name: Free disk space
         run: |
           df -h /
@@ -43,10 +57,10 @@ jobs:
           brew install autoconf autoconf-archive automake ccache coreutils libtool make nasm \
             ninja pkg-config sccache
           echo "$(brew --prefix make)/libexec/gnubin" >> "$GITHUB_PATH"
-          python3 Meta/Utils/python_environment.py --print-bin >> "$GITHUB_PATH"
+          python3 ladybird/Meta/Utils/python_environment.py --print-bin >> "$GITHUB_PATH"
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: Build/caches/vcpkg-binary-cache
+          path: ladybird/Build/caches/vcpkg-binary-cache
           key: vcpkg-${{ env.LADYBIRD_COMMIT }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: vcpkg-
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -59,17 +73,17 @@ jobs:
       # Stops early enough to save what it finished. The next run continues from there.
       - name: Build
         timeout-minutes: 315
-        run: python3 Meta/ladybird.py build ladybird
+        run: python3 ladybird/Meta/ladybird.py build ladybird
       - name: Draw a page with it
         run: |
-          app="$(find Build -name Ladybird.app -type d -prune | head -n 1)"
+          app="$(find ladybird/Build -name Ladybird.app -type d -prune | head -n 1)"
           echo '<h1 style="color:crimson">Sangbird engine check</h1>' > "$RUNNER_TEMP/page.html"
           "$app/Contents/MacOS/ladybird" --headless=screenshot --screenshot-delay 5 \
             --screenshot-path "$RUNNER_TEMP/page.png" "file://$RUNNER_TEMP/page.html"
           test -s "$RUNNER_TEMP/page.png"
       - name: Pack the app
         run: |
-          app="$(find Build -name Ladybird.app -type d -prune | head -n 1)"
+          app="$(find ladybird/Build -name Ladybird.app -type d -prune | head -n 1)"
           test -n "$app"
           tar -czf "$RUNNER_TEMP/ladybird-macos-arm64.tar.gz" -C "$(dirname "$app")" Ladybird.app
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -85,12 +99,12 @@ jobs:
         run: |
           ccache -s || true
           sccache --stop-server || true
-          du -sh .ccache .sccache Build/caches/vcpkg-binary-cache || true
+          du -sh .ccache .sccache ladybird/Build/caches/vcpkg-binary-cache || true
           df -h /
       - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: always()
         with:
-          path: Build/caches/vcpkg-binary-cache
+          path: ladybird/Build/caches/vcpkg-binary-cache
           key: vcpkg-${{ env.LADYBIRD_COMMIT }}-${{ github.run_id }}-${{ github.run_attempt }}
       - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: always()

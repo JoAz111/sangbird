@@ -1,0 +1,58 @@
+name: ladybird-update
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "17 4 * * 1"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ladybird-update
+
+jobs:
+  propose:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write # push the update branch
+      pull-requests: write # open the pull request
+      actions: write # start both checks, which a bot's push does not do
+    env:
+      GH_TOKEN: ${{ github.token }}
+      BRANCH: ladybird-update
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+      - name: Propose the newest release
+        run: |
+          set -euo pipefail
+          upstream=repos/LadybirdBrowser/ladybird
+          tag="$(gh api "$upstream/releases/latest" --jq .tag_name)"
+          [[ "$tag" =~ ^[0-9]{4}\.[0-9]{1,2}\.[0-9]{1,3}$ ]]
+          commit="$(gh api "$upstream/commits/$tag" --jq .sha)"
+          [[ "$commit" =~ ^[0-9a-f]{40}$ ]]
+          read -r old_tag old_commit < bridge/ladybird.pin
+          if [ "$commit" = "$old_commit" ]; then echo "Already on $tag"; exit 0; fi
+          newest="$(printf '%s\n%s\n' "$old_tag" "$tag" | sort -V | tail -n 1)"
+          if [ "$newest" != "$tag" ]; then echo "$tag is older than $old_tag"; exit 1; fi
+          if git fetch -q origin "$BRANCH" 2>/dev/null &&
+            [ "$(git show FETCH_HEAD:bridge/ladybird.pin)" = "$tag $commit" ]; then
+            echo "$tag is already proposed"; exit 0
+          fi
+          echo "$tag $commit" > bridge/ladybird.pin
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git switch -c "$BRANCH"
+          git commit -qm "Update Ladybird from $old_tag to $tag" bridge/ladybird.pin
+          git push --force origin "$BRANCH"
+          title="Update Ladybird to $tag"
+          body="[Changes since $old_tag](https://github.com/LadybirdBrowser/ladybird/compare/$old_commit...$commit). Merge once **check** and **engine** pass on this branch."
+          if [ -n "$(gh pr list --head "$BRANCH" --state open --json number --jq '.[].number')" ]; then
+            gh pr edit "$BRANCH" --title "$title" --body "$body"
+          else
+            gh pr create --base main --head "$BRANCH" --title "$title" --body "$body"
+          fi
+          gh workflow run check.yml --ref "$BRANCH"
+          gh workflow run engine.yml --ref "$BRANCH"
